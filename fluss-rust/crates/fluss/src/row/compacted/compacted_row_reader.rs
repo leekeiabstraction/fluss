@@ -16,16 +16,22 @@
 // under the License.
 
 use crate::error::Error::IllegalArgument;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::metadata::{DataType, RowType};
 use crate::row::compacted::compacted_row::calculate_bit_set_width_in_bytes;
-use crate::row::compacted::compacted_row_writer::CompactedRowWriter;
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::{Datum, Decimal, FlussArray, GenericRow};
-use crate::util::varint::{read_unsigned_varint_at, read_unsigned_varint_u64_at};
+use crate::util::varint::{
+    MAX_VARINT_LEN_U32, MAX_VARINT_LEN_U64, read_unsigned_varint_at, read_unsigned_varint_u64_at,
+};
 use std::borrow::Cow;
 use std::str::from_utf8;
 use std::sync::Arc;
+
+#[cfg(verus_only)]
+use crate::util::varint_spec::*;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -239,7 +245,11 @@ impl<'a> CompactedRowDeserializer<'a> {
 
 // Reference implementation:
 // https://github.com/apache/fluss/blob/main/fluss-common/src/main/java/org/apache/fluss/row/compacted/CompactedRowReader.java
+//
+// The reader is verified with Verus (see fluss-rust/VERIFICATION.md): for any segment bytes,
+// no method panics and no read goes past `limit`.
 #[allow(dead_code)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct CompactedRowReader<'a> {
     segment: &'a [u8],
     offset: usize,
@@ -247,8 +257,44 @@ pub struct CompactedRowReader<'a> {
     header_size_in_bytes: usize,
 }
 
-#[allow(dead_code)]
+#[cfg(verus_only)]
+verus! {
+
 impl<'a> CompactedRowReader<'a> {
+    /// Holds for every reader: the row's limit lies inside the segment.
+    #[verifier::type_invariant]
+    pub closed spec fn inv(&self) -> bool {
+        self.limit <= self.segment@.len()
+    }
+
+    /// The bytes the reader was created over.
+    pub closed spec fn spec_segment(&self) -> Seq<u8> {
+        self.segment@
+    }
+
+    /// One past the last byte of the row.
+    pub closed spec fn spec_limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Width of the null bitmap in bytes.
+    pub closed spec fn spec_header_size(&self) -> usize {
+        self.header_size_in_bytes
+    }
+}
+
+} // verus!
+
+#[allow(dead_code)]
+#[cfg_attr(verus_only, verus_verify)]
+impl<'a> CompactedRowReader<'a> {
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires
+            offset + length <= data@.len(),
+        ensures
+            r.spec_segment() == data@,
+            r.spec_limit() == offset + length,
+    ))]
     pub fn new(field_count: usize, data: &'a [u8], offset: usize, length: usize) -> Self {
         let header_size_in_bytes = calculate_bit_set_width_in_bytes(field_count);
         let limit = offset + length;
@@ -265,43 +311,70 @@ impl<'a> CompactedRowReader<'a> {
     }
 
     fn initial_position(&self) -> usize {
-        self.offset + self.header_size_in_bytes
+        // Saturating: a position past the end makes every read fail its bounds check.
+        self.offset.saturating_add(self.header_size_in_bytes)
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(next) ==> next == pos + width && next <= self.spec_limit()
+                && next <= self.spec_segment().len(),
+    ))]
     fn checked_pos(&self, pos: usize, width: usize, context: &str) -> Result<usize> {
-        let next = pos.checked_add(width).ok_or_else(|| IllegalArgument {
-            message: format!("Overflow while reading {context}: pos={pos}, width={width}"),
-        })?;
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let next = match pos.checked_add(width) {
+            Some(next) => next,
+            None => return Err(overflow_error(context, pos, width)),
+        };
         if next > self.limit {
-            return Err(IllegalArgument {
-                message: format!(
-                    "Out-of-bounds while reading {context}: pos={pos}, width={width}, limit={}",
-                    self.limit
-                ),
-            });
+            return Err(out_of_bounds_error(context, pos, width, self.limit));
         }
         Ok(next)
     }
 
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            (col_pos >> 3) < self.spec_header_size(),
+    ))]
     pub fn is_null_at(&self, col_pos: usize) -> Result<bool> {
         let byte_index = col_pos >> 3;
         let bit = col_pos & 7;
         debug_assert!(byte_index < self.header_size_in_bytes);
-        let idx = self.offset + byte_index;
-        self.checked_pos(idx, 1, "null bitmap")?;
-        Ok((self.segment[idx] & (1u8 << bit)) != 0)
+        #[cfg(verus_only)]
+        proof! {
+            assert(col_pos & 7 < 8) by (bit_vector);
+        }
+        // `end` is one past the bitmap byte for this column.
+        let end = self.checked_pos(self.offset, byte_index + 1, "null bitmap")?;
+        Ok((self.segment[end - 1] & (1u8 << bit)) != 0)
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, next)) ==> next == pos + 1 && next <= self.spec_limit(),
+    ))]
     pub fn read_boolean(&self, pos: usize) -> Result<(bool, usize)> {
         let (val, next) = self.read_byte(pos)?;
         Ok((val != 0, next))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((value, next)) ==> next == pos + 1 && next <= self.spec_limit()
+                && value == self.spec_segment()[pos as int],
+    ))]
     pub fn read_byte(&self, pos: usize) -> Result<(u8, usize)> {
         let next = self.checked_pos(pos, 1, "byte")?;
         Ok((self.segment[pos], next))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, next)) ==> next == pos + 2 && next <= self.spec_limit(),
+    ))]
     pub fn read_short(&self, pos: usize) -> Result<(i16, usize)> {
         let next_pos = self.checked_pos(pos, 2, "short")?;
         let mut arr = [0u8; 2];
@@ -309,24 +382,58 @@ impl<'a> CompactedRowReader<'a> {
         Ok((i16::from_ne_bytes(arr), next_pos))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((value, next)) ==> pos < next <= self.spec_limit()
+                && decode32(self.spec_segment(), pos as int, 0, 0, 5) == Some(
+                (value as u32, next as int),
+            ),
+    ))]
     pub fn read_int(&self, pos: usize) -> Result<(i32, usize)> {
-        match read_unsigned_varint_at(self.segment, pos, CompactedRowWriter::MAX_INT_SIZE) {
-            Ok((value, next_pos)) => Ok((value as i32, next_pos)),
-            Err(e) => Err(IllegalArgument {
-                message: format!("Invalid VarInt32 input stream at pos {pos}: {e}"),
-            }),
+        match read_unsigned_varint_at(self.segment, pos, MAX_VARINT_LEN_U32) {
+            Ok((value, next_pos)) => {
+                #[cfg(verus_only)]
+                proof! {
+                    lemma_decode32_bounds(self.segment@, pos as int, 0, 0, 5);
+                    assert((value as i32) as u32 == value) by (bit_vector);
+                }
+                if next_pos > self.limit {
+                    return Err(out_of_bounds_error("int", pos, next_pos - pos, self.limit));
+                }
+                Ok((value as i32, next_pos))
+            }
+            Err(e) => Err(varint_error("VarInt32", pos, e)),
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((value, next)) ==> pos < next <= self.spec_limit()
+                && decode64(self.spec_segment(), pos as int, 0, 0, 10) == Some(
+                (value as u64, next as int),
+            ),
+    ))]
     pub fn read_long(&self, pos: usize) -> Result<(i64, usize)> {
-        match read_unsigned_varint_u64_at(self.segment, pos, CompactedRowWriter::MAX_LONG_SIZE) {
-            Ok((value, next_pos)) => Ok((value as i64, next_pos)),
-            Err(e) => Err(IllegalArgument {
-                message: format!("Invalid VarInt64 input stream at pos {pos}: {e}"),
-            }),
+        match read_unsigned_varint_u64_at(self.segment, pos, MAX_VARINT_LEN_U64) {
+            Ok((value, next_pos)) => {
+                #[cfg(verus_only)]
+                proof! {
+                    lemma_decode64_bounds(self.segment@, pos as int, 0, 0, 10);
+                    assert((value as i64) as u64 == value) by (bit_vector);
+                }
+                if next_pos > self.limit {
+                    return Err(out_of_bounds_error("long", pos, next_pos - pos, self.limit));
+                }
+                Ok((value as i64, next_pos))
+            }
+            Err(e) => Err(varint_error("VarInt64", pos, e)),
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, next)) ==> next == pos + 4 && next <= self.spec_limit(),
+    ))]
     pub fn read_float(&self, pos: usize) -> Result<(f32, usize)> {
         let next_pos = self.checked_pos(pos, 4, "float")?;
         let mut arr = [0u8; 4];
@@ -334,6 +441,10 @@ impl<'a> CompactedRowReader<'a> {
         Ok((f32::from_ne_bytes(arr), next_pos))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, next)) ==> next == pos + 8 && next <= self.spec_limit(),
+    ))]
     pub fn read_double(&self, pos: usize) -> Result<(f64, usize)> {
         let next_pos = self.checked_pos(pos, 8, "double")?;
         let mut arr = [0u8; 8];
@@ -341,25 +452,80 @@ impl<'a> CompactedRowReader<'a> {
         Ok((f64::from_ne_bytes(arr), next_pos))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((bytes, next)) ==> pos < next <= self.spec_limit()
+                && bytes@ == self.spec_segment().subrange(next - bytes@.len(), next as int),
+    ))]
     pub fn read_binary(&self, pos: usize) -> Result<(&'a [u8], usize)> {
         self.read_bytes(pos)
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((bytes, next)) ==> pos < next <= self.spec_limit()
+                && bytes@ == self.spec_segment().subrange(next - bytes@.len(), next as int),
+    ))]
     pub fn read_bytes(&self, pos: usize) -> Result<(&'a [u8], usize)> {
         let (len, data_pos) = self.read_int(pos)?;
-        let len = usize::try_from(len).map_err(|_| IllegalArgument {
-            message: format!("Negative length while reading bytes at pos {pos}: {len}"),
-        })?;
+        let len = match usize::try_from(len) {
+            Ok(len) => len,
+            Err(_) => return Err(negative_length_error(pos, len)),
+        };
         let next_pos = self.checked_pos(data_pos, len, "bytes payload")?;
         Ok((&self.segment[data_pos..next_pos], next_pos))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, next)) ==> pos < next <= self.spec_limit(),
+    ))]
     pub fn read_string(&self, pos: usize) -> Result<(&'a str, usize)> {
         let (bytes, next_pos) = self.read_bytes(pos)?;
-        let s = from_utf8(bytes).map_err(|e| IllegalArgument {
-            message: format!("Invalid UTF-8 when reading string at pos {pos}: {e}"),
-        })?;
-        Ok((s, next_pos))
+        match from_utf8(bytes) {
+            Ok(s) => Ok((s, next_pos)),
+            Err(e) => Err(invalid_utf8_error(pos, e)),
+        }
+    }
+}
+
+// Error construction is kept out of the verified methods: Verus does not model `format!`.
+// These only build a message and cannot affect what the reader returns on success.
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn overflow_error(context: &str, pos: usize, width: usize) -> Error {
+    IllegalArgument {
+        message: format!("Overflow while reading {context}: pos={pos}, width={width}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn out_of_bounds_error(context: &str, pos: usize, width: usize, limit: usize) -> Error {
+    IllegalArgument {
+        message: format!(
+            "Out-of-bounds while reading {context}: pos={pos}, width={width}, limit={limit}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn varint_error(kind: &str, pos: usize, e: std::io::Error) -> Error {
+    IllegalArgument {
+        message: format!("Invalid {kind} input stream at pos {pos}: {e}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn negative_length_error(pos: usize, len: i32) -> Error {
+    IllegalArgument {
+        message: format!("Negative length while reading bytes at pos {pos}: {len}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_utf8_error(pos: usize, e: std::str::Utf8Error) -> Error {
+    IllegalArgument {
+        message: format!("Invalid UTF-8 when reading string at pos {pos}: {e}"),
     }
 }
 
@@ -573,5 +739,21 @@ mod row_type_tests {
                 1_769_163_227_123,
             );
         });
+    }
+
+    #[test]
+    fn varint_reads_do_not_pass_the_row_limit() {
+        // The row is the first byte (its null bitmap); the bytes after it belong to something else.
+        let data = [0u8, 7, 7];
+        let reader = CompactedRowReader::new(1, &data, 0, 1);
+        assert!(reader.read_byte(1).is_err());
+        assert!(reader.read_int(1).is_err());
+        assert!(reader.read_long(1).is_err());
+        assert!(reader.read_bytes(1).is_err());
+
+        // The same bytes are readable when they are inside the row.
+        let reader = CompactedRowReader::new(1, &data, 0, 3);
+        assert_eq!(reader.read_int(1).unwrap(), (7, 2));
+        assert_eq!(reader.read_long(2).unwrap(), (7, 3));
     }
 }

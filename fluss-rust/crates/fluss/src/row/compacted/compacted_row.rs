@@ -25,6 +25,10 @@ use crate::row::view::{ArrayView, MapView, RowView};
 use crate::row::{DataGetters, Decimal, GenericRow, InternalRow};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_only, verus_spec)]
 pub fn calculate_bit_set_width_in_bytes(arity: usize) -> usize {
     arity.div_ceil(8)
 }

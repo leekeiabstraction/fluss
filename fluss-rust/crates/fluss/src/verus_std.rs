@@ -40,4 +40,30 @@ pub assume_specification<E>[ std::io::Error::new ](kind: std::io::ErrorKind, err
     where E: std::convert::Into<std::boxed::Box<dyn std::error::Error + Send + Sync>>,
 ;
 
+/// The crate's error type, opaque to Verus.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExFlussError(crate::error::Error);
+
+/// `std::str::Utf8Error`, opaque to Verus.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExUtf8Error(std::str::Utf8Error);
+
+/// `std::str::from_utf8` returns without panicking. Nothing is assumed about its result.
+pub assume_specification<'a>[ std::str::from_utf8 ](v: &'a [u8]) -> Result<&'a str, std::str::Utf8Error>;
+
+/// `usize::div_ceil` panics only on a zero divisor.
+pub assume_specification[ usize::div_ceil ](lhs: usize, rhs: usize) -> usize
+    requires
+        rhs != 0,
+;
+
+/// `from_ne_bytes` reinterprets bytes and cannot panic. Nothing is assumed about the value.
+pub assume_specification[ i16::from_ne_bytes ](bytes: [u8; 2]) -> i16;
+
+pub assume_specification[ f32::from_ne_bytes ](bytes: [u8; 4]) -> f32;
+
+pub assume_specification[ f64::from_ne_bytes ](bytes: [u8; 8]) -> f64;
+
 } // verus!

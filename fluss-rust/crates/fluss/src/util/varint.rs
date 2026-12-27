@@ -30,9 +30,11 @@ use crate::util::varint_spec::*;
 use vstd::prelude::*;
 
 /// The longest encoding of a `u32`, in bytes.
-const MAX_VARINT_LEN_U32: usize = 5;
+#[cfg_attr(verus_only, verus_verify)]
+pub const MAX_VARINT_LEN_U32: usize = 5;
 /// The longest encoding of a `u64`, in bytes.
-const MAX_VARINT_LEN_U64: usize = 10;
+#[cfg_attr(verus_only, verus_verify)]
+pub const MAX_VARINT_LEN_U64: usize = 10;
 
 /// Write an unsigned integer in variable-length format.
 ///
