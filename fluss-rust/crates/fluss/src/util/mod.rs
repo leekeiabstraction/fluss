@@ -18,6 +18,8 @@
 pub mod murmur_hash;
 pub mod partition;
 pub mod varint;
+#[cfg(verus_only)]
+pub mod varint_spec;
 
 use crate::TableId;
 use crate::metadata::TableBucket;

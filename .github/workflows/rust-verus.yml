@@ -1,0 +1,97 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+# Formal verification of the Rust client with Verus. See fluss-rust/VERIFICATION.md.
+name: Rust Verus Verification
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'fluss-rust/crates/fluss/**'
+      - 'fluss-rust/Cargo.toml'
+      - 'fluss-rust/Cargo.lock'
+      - '.github/workflows/rust-verus.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'fluss-rust/crates/fluss/**'
+      - 'fluss-rust/Cargo.toml'
+      - 'fluss-rust/Cargo.lock'
+      - '.github/workflows/rust-verus.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # A Verus release, the Rust toolchain it requires and the `vstd` version in
+  # fluss-rust/crates/fluss/Cargo.toml move together. To upgrade, change all of
+  # them in one PR; `verus --version` prints the toolchain a release needs and
+  # `cargo verus new` the matching vstd version.
+  VERUS_VERSION: 0.2026.12.20.7c69201
+  VERUS_TOOLCHAIN: 1.100.1
+  VERUS_SHA256_ARM64_LINUX: 56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa
+
+defaults:
+  run:
+    working-directory: fluss-rust
+
+jobs:
+  verus:
+    name: "Verus (advisory)"
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04-arm
+    # Advisory while verification is being introduced: a failure is reported on
+    # the job but does not fail the workflow. Remove once proofs have been
+    # stable across a few Verus upgrades.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Verus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="verus-${VERUS_VERSION}-arm64-linux.zip"
+          gh release download "release/${VERUS_VERSION}" --repo verus-lang/verus \
+            --pattern "${asset}" --dir "${RUNNER_TEMP}"
+          echo "${VERUS_SHA256_ARM64_LINUX}  ${RUNNER_TEMP}/${asset}" | sha256sum --check
+          unzip -q "${RUNNER_TEMP}/${asset}" -d "${RUNNER_TEMP}/verus"
+          echo "${RUNNER_TEMP}/verus/verus-arm64-linux" >> "${GITHUB_PATH}"
+
+      - name: Install the toolchain Verus requires
+        run: rustup toolchain install "${VERUS_TOOLCHAIN}" --profile minimal
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fluss-rust
+          # Verus builds with its own toolchain and flags; keep its cache apart.
+          prefix-key: verus-${{ env.VERUS_VERSION }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Verus version
+        run: verus --version
+
+      - name: Verify
+        run: cargo verus verify -p fluss-rs --features verus --locked

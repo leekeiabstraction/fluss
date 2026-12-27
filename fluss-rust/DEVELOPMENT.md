@@ -116,6 +116,10 @@ cargo test -p fluss-rs --features kv-snapshot,integration_tests --test test_flus
 ```
 
 
+### Formal verification (Verus)
+
+Parts of `fluss-rs` are formally verified with Verus. This is optional for most changes; if you touch a function carrying a `verus_spec` annotation, see [VERIFICATION.md](VERIFICATION.md) for how to run the verifier.
+
 ### License check (cargo-deny)
 
 We use [cargo-deny](https://embarkstudios.github.io/cargo-deny/) to ensure all dependency licenses are Apache-compatible. When present, configuration lives in a `deny.toml` file at the repo root and should enforce an Apache-compatible license policy.

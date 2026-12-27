@@ -24,6 +24,16 @@
 use bytes::BufMut;
 use std::io::{self, Read, Write};
 
+#[cfg(verus_only)]
+use crate::util::varint_spec::*;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+/// The longest encoding of a `u32`, in bytes.
+const MAX_VARINT_LEN_U32: usize = 5;
+/// The longest encoding of a `u64`, in bytes.
+const MAX_VARINT_LEN_U64: usize = 10;
+
 /// Write an unsigned integer in variable-length format.
 ///
 /// The encoding uses 7 bits per byte with the MSB set to 1 if more bytes follow.
@@ -46,13 +56,10 @@ pub fn write_unsigned_varint<W: Write>(value: u32, writer: &mut W) -> io::Result
 
 /// Write an unsigned integer in variable-length format to a buffer.
 pub fn write_unsigned_varint_buf(value: u32, buf: &mut impl BufMut) {
-    let mut v = value;
-
-    while (v & !0x7F) != 0 {
-        buf.put_u8(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    buf.put_u8(v as u8);
+    // Encode with the verified slice writer; `BufMut` itself is outside Verus.
+    let mut encoded = [0u8; MAX_VARINT_LEN_U32];
+    let len = write_unsigned_varint_to_slice(value, &mut encoded);
+    buf.put_slice(&encoded[..len]);
 }
 
 /// Read an unsigned integer stored in variable-length format.
@@ -107,7 +114,33 @@ pub fn read_unsigned_varint<R: Read>(reader: &mut R) -> io::Result<u32> {
 }
 
 /// Read an unsigned integer from a byte slice in variable-length format.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        match r {
+            Ok((value, next)) => decode32(bytes@, 0, 0, 0, 5) == Some((value, next as int)),
+            Err(_) => decode32(bytes@, 0, 0, 0, 5) is None,
+        },
+))]
 pub fn read_unsigned_varint_bytes(bytes: &[u8]) -> io::Result<(u32, usize)> {
+    #[cfg(verus_only)]
+    proof! {
+        reveal_with_fuel(decode32, 6);
+        if bytes.len() > 0 {
+            lemma_byte_as_i8(bytes[0]);
+        }
+        if bytes.len() > 1 {
+            lemma_byte_as_i8(bytes[1]);
+        }
+        if bytes.len() > 2 {
+            lemma_byte_as_i8(bytes[2]);
+        }
+        if bytes.len() > 3 {
+            lemma_byte_as_i8(bytes[3]);
+        }
+        if bytes.len() > 4 {
+            lemma_byte_as_i8(bytes[4]);
+        }
+    }
     if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -197,7 +230,16 @@ pub fn read_unsigned_varint_bytes(bytes: &[u8]) -> io::Result<(u32, usize)> {
 /// - `38 = 32 + 6` (6 accounts for ceiling in division)
 /// - `74899 = 2^19 / 7` (enables division by 7 via multiply + shift)
 /// - `leading_zeros >> 5` adds 1 when value is 0 (minimum 1 byte)
+#[cfg_attr(verus_only, verus_spec(n =>
+    ensures
+        n == encode(value as u64).len(),
+))]
 pub fn size_of_unsigned_varint(value: u32) -> usize {
+    #[cfg(verus_only)]
+    proof! {
+        lemma_size_formula32(value);
+        lemma_encode_len(value as u64);
+    }
     let leading_zeros = value.leading_zeros();
     let leading_zeros_below_38_divided_by_7 = ((38 - leading_zeros) * 0b10010010010010011) >> 19;
     (leading_zeros_below_38_divided_by_7 + (leading_zeros >> 5)) as usize
@@ -214,7 +256,16 @@ pub fn size_of_unsigned_varint(value: u32) -> usize {
 /// - `74899 = 2^19 / 7` (enables division by 7 via multiply + shift)
 /// - `leading_zeros >> 6` adds 1 when value is 0 (minimum 1 byte)
 #[allow(dead_code)]
+#[cfg_attr(verus_only, verus_spec(n =>
+    ensures
+        n == encode(value).len(),
+))]
 pub fn size_of_unsigned_varint_u64(value: u64) -> usize {
+    #[cfg(verus_only)]
+    proof! {
+        lemma_size_formula64(value);
+        lemma_encode_len(value);
+    }
     let leading_zeros = value.leading_zeros();
     let leading_zeros_below_70_divided_by_7 = ((70 - leading_zeros) * 0b10010010010010011) >> 19;
     (leading_zeros_below_70_divided_by_7 + (leading_zeros >> 6)) as usize
@@ -223,12 +274,10 @@ pub fn size_of_unsigned_varint_u64(value: u64) -> usize {
 /// Write an unsigned 64-bit integer in variable-length format to a buffer.
 #[allow(dead_code)]
 pub fn write_unsigned_varint_u64_buf(value: u64, buf: &mut impl BufMut) {
-    let mut v = value;
-    while (v & !0x7F) != 0 {
-        buf.put_u8(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    buf.put_u8(v as u8);
+    // Encode with the verified slice writer; `BufMut` itself is outside Verus.
+    let mut encoded = [0u8; MAX_VARINT_LEN_U64];
+    let len = write_unsigned_varint_u64_to_slice(value, &mut encoded);
+    buf.put_slice(&encoded[..len]);
 }
 
 /// Write directly to a mutable byte slice, returning the number of bytes written.
@@ -238,16 +287,53 @@ pub fn write_unsigned_varint_u64_buf(value: u64, buf: &mut impl BufMut) {
 /// Panics if the slice is too small to hold the encoded varint.
 /// The slice must have at least 5 bytes available (the maximum size for a u32 varint).
 /// Use [`size_of_unsigned_varint`] to calculate the required size beforehand.
+#[cfg_attr(verus_only, verus_spec(n =>
+    requires
+        old(slice).len() >= encode(value as u64).len(),
+    ensures
+        n == encode(value as u64).len(),
+        final(slice).len() == old(slice).len(),
+        final(slice)@.subrange(0, n as int) == encode(value as u64),
+        forall|j: int| n <= j < old(slice).len() ==> final(slice)@[j] == old(slice)@[j],
+))]
 pub fn write_unsigned_varint_to_slice(value: u32, slice: &mut [u8]) -> usize {
     let mut v = value;
     let mut written = 0;
 
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            slice.len() == old(slice).len(),
+            encode(value as u64).len() <= slice.len(),
+            written + encode(v as u64).len() == encode(value as u64).len(),
+            slice@.subrange(0, written as int).add(encode(v as u64)) == encode(value as u64),
+            forall|j: int| written <= j < slice.len() ==> slice@[j] == old(slice)@[j],
+        decreases v,
+    ))]
     while (v & !0x7F) != 0 {
+        #[cfg(verus_only)]
+        proof! {
+            lemma_encode_step32(v);
+            lemma_encode_len(v as u64);
+            lemma_encode_len((v >> 7) as u64);
+        }
         slice[written] = ((v as u8) & 0x7F) | 0x80;
         written += 1;
         v >>= 7;
+        #[cfg(verus_only)]
+        proof! {
+            assert(slice@.subrange(0, written as int).add(encode(v as u64))
+                =~= encode(value as u64));
+        }
+    }
+    #[cfg(verus_only)]
+    proof! {
+        lemma_encode_last32(v);
     }
     slice[written] = v as u8;
+    #[cfg(verus_only)]
+    proof! {
+        assert(slice@.subrange(0, written + 1) =~= encode(value as u64));
+    }
     written + 1
 }
 
@@ -256,42 +342,104 @@ pub fn write_unsigned_varint_to_slice(value: u32, slice: &mut [u8]) -> usize {
 /// # Panics
 /// Panics if the slice is too small to hold the encoded varint.
 /// The slice must have at least 10 bytes available (the maximum size for a u64 varint).
+#[cfg_attr(verus_only, verus_spec(n =>
+    requires
+        old(slice).len() >= encode(value).len(),
+    ensures
+        n == encode(value).len(),
+        final(slice).len() == old(slice).len(),
+        final(slice)@.subrange(0, n as int) == encode(value),
+        forall|j: int| n <= j < old(slice).len() ==> final(slice)@[j] == old(slice)@[j],
+))]
 pub fn write_unsigned_varint_u64_to_slice(value: u64, slice: &mut [u8]) -> usize {
     let mut v = value;
     let mut written = 0;
 
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            slice.len() == old(slice).len(),
+            encode(value).len() <= slice.len(),
+            written + encode(v).len() == encode(value).len(),
+            slice@.subrange(0, written as int).add(encode(v)) == encode(value),
+            forall|j: int| written <= j < slice.len() ==> slice@[j] == old(slice)@[j],
+        decreases v,
+    ))]
     while (v & !0x7F) != 0 {
+        #[cfg(verus_only)]
+        proof! {
+            lemma_encode_step64(v);
+            lemma_encode_len(v);
+            lemma_encode_len(v >> 7);
+        }
         slice[written] = ((v as u8) & 0x7F) | 0x80;
         written += 1;
         v >>= 7;
+        #[cfg(verus_only)]
+        proof! {
+            assert(slice@.subrange(0, written as int).add(encode(v))
+                =~= encode(value));
+        }
+    }
+    #[cfg(verus_only)]
+    proof! {
+        lemma_encode_last64(v);
     }
     slice[written] = v as u8;
+    #[cfg(verus_only)]
+    proof! {
+        assert(slice@.subrange(0, written + 1) =~= encode(value));
+    }
     written + 1
 }
 
 /// Read unsigned varint from a slice starting at given position.
 /// Returns (value, next_position).
 /// Used by CompactedRowReader which manages positions.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        max_bytes <= 5,
+    ensures
+        match r {
+            Ok((value, next)) => decode32(slice@, pos as int, 0, 0, max_bytes as nat) == Some(
+                (value, next as int),
+            ),
+            Err(_) => decode32(slice@, pos as int, 0, 0, max_bytes as nat) is None,
+        },
+))]
 pub fn read_unsigned_varint_at(
     slice: &[u8],
-    mut pos: usize,
+    pos: usize,
     max_bytes: usize,
 ) -> io::Result<(u32, usize)> {
     let mut result: u32 = 0;
     let mut shift = 0;
+    let mut cur = pos;
 
-    for _ in 0..max_bytes {
-        if pos >= slice.len() {
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            max_bytes <= 5,
+            shift == 7 * _i,
+            cur == pos + _i,
+            decode32(slice@, pos as int, 0, 0, max_bytes as nat) == decode32(
+                slice@,
+                cur as int,
+                result,
+                shift as u32,
+                (max_bytes - _i) as nat,
+            ),
+    ))]
+    for _i in 0..max_bytes {
+        if cur >= slice.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Unexpected end of varint",
             ));
         }
-        let b = slice[pos];
-        pos += 1;
+        let b = slice[cur];
+        cur += 1;
         result |= ((b & 0x7F) as u32) << shift;
         if (b & 0x80) == 0 {
-            return Ok((result, pos));
+            return Ok((result, cur));
         }
         shift += 7;
     }
@@ -303,26 +451,51 @@ pub fn read_unsigned_varint_at(
 }
 
 /// Read unsigned 64-bit varint from a slice starting at given position.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        max_bytes <= 10,
+    ensures
+        match r {
+            Ok((value, next)) => decode64(slice@, pos as int, 0, 0, max_bytes as nat) == Some(
+                (value, next as int),
+            ),
+            Err(_) => decode64(slice@, pos as int, 0, 0, max_bytes as nat) is None,
+        },
+))]
 pub fn read_unsigned_varint_u64_at(
     slice: &[u8],
-    mut pos: usize,
+    pos: usize,
     max_bytes: usize,
 ) -> io::Result<(u64, usize)> {
     let mut result: u64 = 0;
     let mut shift = 0;
+    let mut cur = pos;
 
-    for _ in 0..max_bytes {
-        if pos >= slice.len() {
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            max_bytes <= 10,
+            shift == 7 * _i,
+            cur == pos + _i,
+            decode64(slice@, pos as int, 0, 0, max_bytes as nat) == decode64(
+                slice@,
+                cur as int,
+                result,
+                shift as u64,
+                (max_bytes - _i) as nat,
+            ),
+    ))]
+    for _i in 0..max_bytes {
+        if cur >= slice.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Unexpected end of varint",
             ));
         }
-        let b = slice[pos];
-        pos += 1;
+        let b = slice[cur];
+        cur += 1;
         result |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
-            return Ok((result, pos));
+            return Ok((result, cur));
         }
         shift += 7;
     }
@@ -331,6 +504,62 @@ pub fn read_unsigned_varint_u64_at(
         io::ErrorKind::InvalidData,
         "Invalid VarInt64 input stream",
     ))
+}
+
+/// End-to-end statement of what the proofs above add up to, checked by Verus
+/// and absent from normal builds: a `u32` written with
+/// [`write_unsigned_varint_to_slice`] occupies exactly
+/// [`size_of_unsigned_varint`] bytes and is read back unchanged by both
+/// [`read_unsigned_varint_at`] and [`read_unsigned_varint_bytes`].
+#[cfg(verus_only)]
+#[verus_spec(
+    requires
+        buf.len() >= 5,
+)]
+fn verified_roundtrip_u32(value: u32, buf: &mut [u8]) {
+    proof! {
+        lemma_encode_len(value as u64);
+    }
+    let size = size_of_unsigned_varint(value);
+    let written = write_unsigned_varint_to_slice(value, buf);
+    proof! {
+        assert(written == size);
+    }
+    proof! {
+        lemma_decode32_roundtrip(buf@, 0, value, 5);
+    }
+    let at = read_unsigned_varint_at(buf, 0, 5);
+    proof! {
+        assert(at matches Ok((v, next)) && v == value && next == written);
+    }
+    let bytes = read_unsigned_varint_bytes(buf);
+    proof! {
+        assert(bytes matches Ok((v, next)) && v == value && next == written);
+    }
+}
+
+/// The `u64` counterpart of [`verified_roundtrip_u32`].
+#[cfg(verus_only)]
+#[verus_spec(
+    requires
+        buf.len() >= 10,
+)]
+fn verified_roundtrip_u64(value: u64, buf: &mut [u8]) {
+    proof! {
+        lemma_encode_len(value);
+    }
+    let size = size_of_unsigned_varint_u64(value);
+    let written = write_unsigned_varint_u64_to_slice(value, buf);
+    proof! {
+        assert(written == size);
+    }
+    proof! {
+        lemma_decode64_roundtrip(buf@, 0, value, 10);
+    }
+    let at = read_unsigned_varint_u64_at(buf, 0, 10);
+    proof! {
+        assert(at matches Ok((v, next)) && v == value && next == written);
+    }
 }
 
 #[cfg(test)]

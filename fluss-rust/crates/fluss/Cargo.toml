@@ -42,6 +42,10 @@ storage-s3 = ["opendal/services-s3", "dep:reqwest"]
 storage-oss = ["opendal/services-oss", "dep:reqwest"]
 integration_tests = []
 kv-snapshot = ["dep:rocksdb"]
+# Formal verification with Verus. Development only: it changes no runtime
+# behaviour and is meant to be enabled by `cargo verus verify`, not by users.
+# See fluss-rust/VERIFICATION.md.
+verus = ["dep:vstd"]
 
 [dependencies]
 arrow = { workspace = true }
@@ -83,6 +87,10 @@ strum_macros = "0.26"
 rocksdb = { version = "0.24", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-native-certs = "0.8"
+# Verus standard library, needed only by `cargo verus verify` (see the `verus`
+# feature). The version is tied to the Verus release pinned in
+# .github/workflows/rust-verus.yml; bump both together.
+vstd = { version = "=0.0.0-2026-12-20-0236", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 jiff = { workspace = true, features = ["js"] }
@@ -94,3 +102,12 @@ fluss-test-cluster = { path = "../fluss-test-cluster" }
 # workspace `full` feature set; enable it for tests so the
 # `last_poll_seconds_ago` ticker loop can be driven deterministically.
 tokio = { workspace = true, features = ["test-util"] }
+
+# Opt this crate in to `cargo verus verify`. See fluss-rust/VERIFICATION.md.
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+# `verus_only` is set by Verus during verification and gates every Verus
+# annotation in this crate; declare it so rustc does not warn.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

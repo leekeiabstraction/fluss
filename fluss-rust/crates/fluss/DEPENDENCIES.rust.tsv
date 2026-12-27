@@ -61,6 +61,7 @@ colorchoice@1.0.5	X									X
 const-oid@0.9.6	X									X			
 const-random@0.1.18	X									X			
 const-random-macro@0.1.16	X									X			
+convert_case@0.4.0										X			
 core-foundation@0.10.1	X									X			
 core-foundation-sys@0.8.7	X									X			
 cpufeatures@0.2.17	X									X			
@@ -327,6 +328,12 @@ uuid@1.23.0	X									X
 value-bag@1.12.0	X									X			
 vcpkg@0.2.15	X									X			
 version_check@0.9.5	X									X			
+verus_builtin@0.0.0-2026-12-13-1030										X			
+verus_builtin_macros@0.0.0-2026-12-20-0236										X			
+verus_prettyplease@0.0.0-2026-12-06-0432	X									X			
+verus_state_machines_macros@0.0.0-2026-12-06-0432										X			
+verus_syn@0.0.0-2026-12-06-0432	X									X			
+vstd@0.0.0-2026-12-20-0236										X			
 want@0.3.1										X			
 wasi@0.11.1+wasi-snapshot-preview1	X	X								X			
 wasip2@1.0.2+wasi-0.2.9	X	X								X			

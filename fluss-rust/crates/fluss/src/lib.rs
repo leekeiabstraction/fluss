@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Verus loop invariants are attribute macros on statements, which the
+// Verus-pinned toolchain only accepts with this feature. Never set in a normal build.
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+
 //! Apache Fluss Official Rust Client
 //!
 //! Official Rust client library for [Apache Fluss](https://fluss.apache.org/).
@@ -141,6 +145,8 @@ pub use util::partition::{convert_value_of_type, parse_value_of_type};
 mod compression;
 pub mod io;
 mod util;
+#[cfg(verus_only)]
+mod verus_std;
 
 #[cfg(test)]
 mod test_utils;
