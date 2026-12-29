@@ -33,11 +33,17 @@ use serde::Serialize;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+#[cfg(verus_only)]
+use crate::verus_std::bytes_view;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 /// A Fluss binary map, wire-compatible with Java's `BinaryMap`.
 ///
 /// Stores entries as two parallel binary arrays (keys and values) within a single
 /// byte buffer.
 #[derive(Clone)]
+#[cfg_attr(verus_only, verus_verify, verifier::external_derive)]
 pub struct FlussMap {
     data: Bytes,
     key_array: FlussArray,
@@ -45,6 +51,24 @@ pub struct FlussMap {
     key_type: DataType,
     value_type: DataType,
 }
+
+#[cfg(verus_only)]
+verus! {
+
+impl FlussMap {
+    /// Holds for every map: there is one value for each key.
+    #[verifier::type_invariant]
+    pub closed spec fn inv(&self) -> bool {
+        self.key_array.spec_size() == self.value_array.spec_size()
+    }
+
+    /// The number of entries.
+    pub closed spec fn spec_size(&self) -> usize {
+        self.key_array.spec_size()
+    }
+}
+
+} // verus!
 
 impl fmt::Debug for FlussMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -96,85 +120,65 @@ impl Serialize for FlussMap {
     }
 }
 
+#[cfg_attr(verus_only, verus_spec)]
 fn check_no_null_keys(key_array: &FlussArray) -> Result<()> {
     for i in 0..key_array.size() {
         if key_array.is_null_at(i) {
-            return Err(IllegalArgument {
-                message: "FlussMap keys cannot be null".to_string(),
-            });
+            return Err(null_key_error());
         }
     }
     Ok(())
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl FlussMap {
     /// Validates the raw bytes and extracts the sub-arrays.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((key_array, value_array)) ==> key_array.spec_size()
+                == value_array.spec_size(),
+    ))]
     fn validate(
         data: &[u8],
         key_type: &DataType,
         value_type: &DataType,
     ) -> Result<(FlussArray, FlussArray)> {
         if data.len() < 4 {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap data too short: need at least 4 bytes, got {}",
-                    data.len()
-                ),
-            });
+            return Err(too_short_error(data.len()));
         }
-        let raw_key_size = i32::from_le_bytes(data[0..4].try_into().unwrap());
+        let raw_key_size = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if raw_key_size < 0 {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap key array size must be non-negative, got {}",
-                    raw_key_size
-                ),
-            });
+            return Err(negative_key_size_error(raw_key_size));
         }
         let key_size = raw_key_size as usize;
         if 4 + key_size > data.len() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap key array size {} exceeds remaining payload {}",
-                    key_size,
-                    data.len() - 4
-                ),
-            });
+            return Err(key_size_exceeds_payload_error(key_size, data.len() - 4));
         }
 
         let key_bytes = &data[4..4 + key_size];
-        let value_bytes = &data[4 + key_size..];
+        let value_bytes = &data[4 + key_size..data.len()];
 
-        let key_array = FlussArray::from_bytes(key_bytes).map_err(|e| IllegalArgument {
-            message: format!("Invalid key array in FlussMap: {}", e),
-        })?;
+        let key_array = match FlussArray::from_bytes(key_bytes) {
+            Ok(array) => array,
+            Err(e) => return Err(invalid_key_array_error(e)),
+        };
 
-        let value_array = FlussArray::from_bytes(value_bytes).map_err(|e| IllegalArgument {
-            message: format!("Invalid value array in FlussMap: {}", e),
-        })?;
+        let value_array = match FlussArray::from_bytes(value_bytes) {
+            Ok(array) => array,
+            Err(e) => return Err(invalid_value_array_error(e)),
+        };
 
         if key_array.size() != value_array.size() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap key array size ({}) does not match value array size ({})",
-                    key_array.size(),
-                    value_array.size()
-                ),
-            });
+            return Err(size_mismatch_error(key_array.size(), value_array.size()));
         }
 
-        // Strict trailing byte check: ensure the total reach of key and value arrays
-        // plus the 4-byte header matches the provided data length exactly.
+        // Strict trailing byte check: each array must occupy exactly its own region. Comparing
+        // only the total would let stray bytes after the keys be offset by a value that claims
+        // bytes past the end of the value array.
         let key_extent = key_array.extent(key_type)?;
         let value_extent = value_array.extent(value_type)?;
-        let expected_len = 4 + key_extent + value_extent;
-        if expected_len != data.len() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap binary validation failed: expected {expected_len} bytes, got {}",
-                    data.len()
-                ),
-            });
+        if key_extent != key_size || value_extent != value_bytes.len() {
+            return Err(length_mismatch_error(key_extent, value_extent, data.len()));
         }
 
         check_no_null_keys(&key_array)?;
@@ -224,29 +228,11 @@ impl FlussMap {
         value_type: &DataType,
     ) -> Result<Self> {
         if key_array.size() != value_array.size() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussMap key array size ({}) does not match value array size ({})",
-                    key_array.size(),
-                    value_array.size()
-                ),
-            });
+            return Err(size_mismatch_error(key_array.size(), value_array.size()));
         }
         check_no_null_keys(key_array)?;
 
-        let key_bytes = key_array.as_bytes();
-        let value_bytes = value_array.as_bytes();
-
-        let mut data = Vec::with_capacity(4 + key_bytes.len() + value_bytes.len());
-        // Write the key array size (4 bytes)
-        // Java's BinaryMap uses memory segment methods which write in LE
-        data.extend_from_slice(&(key_bytes.len() as i32).to_le_bytes());
-        // Write key array bytes
-        data.extend_from_slice(key_bytes);
-        // Write value array bytes
-        data.extend_from_slice(value_bytes);
-
-        let data = Bytes::from(data);
+        let data = concat_map_bytes(key_array.as_bytes(), value_array.as_bytes());
         Ok(FlussMap {
             data,
             key_array: key_array.clone(),
@@ -257,6 +243,10 @@ impl FlussMap {
     }
 
     /// Returns the number of entries in the map.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r == self.spec_size(),
+    ))]
     pub fn size(&self) -> usize {
         self.key_array.size()
     }
@@ -284,6 +274,7 @@ impl FlussMap {
         &self.value_type
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn entries(&self) -> Entries<'_> {
         Entries {
             map: self,
@@ -292,6 +283,7 @@ impl FlussMap {
     }
 
     /// O(n) linear scan; the binary format carries no key index.
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get<'a>(&'a self, key: &Datum<'_>) -> Result<Option<Datum<'a>>> {
         for entry in self.entries() {
             let (k, v) = entry?;
@@ -300,6 +292,91 @@ impl FlussMap {
             }
         }
         Ok(None)
+    }
+}
+
+/// Lays out a map: the key array's length, the key array, then the value array.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn concat_map_bytes(key_bytes: &[u8], value_bytes: &[u8]) -> Bytes {
+    let mut data = Vec::with_capacity(4 + key_bytes.len() + value_bytes.len());
+    // Write the key array size (4 bytes)
+    // Java's BinaryMap uses memory segment methods which write in LE
+    data.extend_from_slice(&(key_bytes.len() as i32).to_le_bytes());
+    // Write key array bytes
+    data.extend_from_slice(key_bytes);
+    // Write value array bytes
+    data.extend_from_slice(value_bytes);
+    Bytes::from(data)
+}
+
+// Error construction is kept out of the verified code: Verus does not model `format!`.
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn null_key_error() -> crate::error::Error {
+    IllegalArgument {
+        message: "FlussMap keys cannot be null".to_string(),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn too_short_error(len: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("FlussMap data too short: need at least 4 bytes, got {len}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn negative_key_size_error(raw_key_size: i32) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("FlussMap key array size must be non-negative, got {raw_key_size}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn key_size_exceeds_payload_error(key_size: usize, remaining: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "FlussMap key array size {key_size} exceeds remaining payload {remaining}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_key_array_error(e: crate::error::Error) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("Invalid key array in FlussMap: {e}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_value_array_error(e: crate::error::Error) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("Invalid value array in FlussMap: {e}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn size_mismatch_error(key_size: usize, value_size: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "FlussMap key array size ({key_size}) does not match value array size ({value_size})"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn length_mismatch_error(
+    key_extent: usize,
+    value_extent: usize,
+    len: usize,
+) -> crate::error::Error {
+    let expected_len = 4usize
+        .saturating_add(key_extent)
+        .saturating_add(value_extent);
+    IllegalArgument {
+        message: format!(
+            "FlussMap binary validation failed: expected {expected_len} bytes, got {len}"
+        ),
     }
 }
 
@@ -467,6 +544,25 @@ mod tests {
     use crate::metadata::DataTypes;
     use crate::row::binary_array::FlussArrayWriter;
     use crate::row::datum::TimestampNtz;
+
+    #[test]
+    fn stray_key_bytes_cannot_be_offset_by_an_out_of_range_value() {
+        let mut data = Vec::new();
+        // The key region is a 16-byte INT array followed by 8 stray bytes.
+        data.extend_from_slice(&24i32.to_le_bytes());
+        data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&[0xAA; 8]);
+        // The value array is 16 bytes, and its STRING slot claims 8 bytes at offset 16. That
+        // makes its extent 8 too long, which cancels the stray bytes in the total.
+        data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&((16u64 << 32) | 8).to_le_bytes());
+
+        let err = FlussMap::from_bytes(&data, &DataTypes::int(), &DataTypes::string()).unwrap_err();
+        assert!(
+            err.to_string().contains("binary validation failed"),
+            "got: {err}"
+        );
+    }
 
     #[test]
     fn fluss_map_dispatches_through_internal_map_trait() {

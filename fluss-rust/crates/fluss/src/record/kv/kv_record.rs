@@ -29,11 +29,20 @@ use std::io;
 
 use crate::row::RowDecoder;
 use crate::row::compacted::CompactedRow;
+use crate::util::slice_bytes;
 use crate::util::varint::{
     read_unsigned_varint_bytes, size_of_unsigned_varint, write_unsigned_varint_buf,
 };
 
+#[cfg(verus_only)]
+use crate::util::varint_spec::*;
+#[cfg(verus_only)]
+use crate::verus_std::*;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 /// Length field size in bytes
+#[cfg_attr(verus_only, verus_verify)]
 pub const LENGTH_LENGTH: usize = 4;
 
 /// A key-value record containing raw key and value bytes.
@@ -52,12 +61,14 @@ pub const LENGTH_LENGTH: usize = 4;
 /// Reference implementation:
 /// <https://github.com/apache/fluss/blob/main/fluss-common/src/main/java/org/apache/fluss/record/KvRecord.java>
 #[derive(Debug, Clone)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct KvRecord {
     key: Bytes,
     value_bytes: Option<Bytes>,
     size_in_bytes: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl KvRecord {
     /// Get the key bytes.
     pub fn key(&self) -> &Bytes {
@@ -73,6 +84,7 @@ impl KvRecord {
     /// Decode the value bytes into a typed row using the provided decoder.
     /// This creates a lightweight CompactedRow view over the raw bytes.
     /// Actual field parsing is lazy (on first access).
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn row<'a>(&'a self, decoder: &dyn RowDecoder) -> Option<CompactedRow<'a>> {
         self.value_bytes.as_ref().map(|bytes| {
             // Decode on-demand - CompactedRow<'a> lifetime tied to &'a self
@@ -82,7 +94,7 @@ impl KvRecord {
 
     /// Calculate the total size of the record when serialized (including length prefix).
     pub fn size_of(key: &[u8], value: Option<&[u8]>) -> usize {
-        Self::size_without_length(key, value) + LENGTH_LENGTH
+        Self::size_without_length(key, value).saturating_add(LENGTH_LENGTH)
     }
 
     /// Calculate the size without the length prefix.
@@ -102,6 +114,7 @@ impl KvRecord {
     /// Write a KV record to a buffer.
     ///
     /// Returns the number of bytes written.
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn write_to_buf(buf: &mut BytesMut, key: &[u8], value: Option<&[u8]>) -> io::Result<usize> {
         let size_in_bytes = Self::size_without_length(key, value);
 
@@ -129,6 +142,12 @@ impl KvRecord {
     ///
     /// Returns the KvRecord and the number of bytes consumed.
     /// The record contains only raw bytes; use `row()` with a RowDecoder to decode the value.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((_, size)) ==> size >= LENGTH_LENGTH
+                && position + size <= bytes_view(*bytes).len()
+                && position + size <= usize::MAX,
+    ))]
     pub fn read_from(bytes: &Bytes, position: usize) -> io::Result<(Self, usize)> {
         if bytes.len() < position.saturating_add(LENGTH_LENGTH) {
             return Err(io::Error::new(
@@ -145,29 +164,19 @@ impl KvRecord {
         ]);
 
         if size_in_bytes_i32 < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid record length: {size_in_bytes_i32}"),
-            ));
+            return Err(invalid_record_length_error(size_in_bytes_i32));
         }
 
         let size_in_bytes = size_in_bytes_i32 as usize;
 
-        let total_size = size_in_bytes.checked_add(LENGTH_LENGTH).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Record size overflow: {size_in_bytes} + {LENGTH_LENGTH}"),
-            )
-        })?;
+        let total_size = match size_in_bytes.checked_add(LENGTH_LENGTH) {
+            Some(total_size) => total_size,
+            None => return Err(record_size_overflow_error(size_in_bytes)),
+        };
 
         let available = bytes.len().saturating_sub(position);
         if available < total_size {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "Not enough bytes to read record: expected {total_size}, available {available}"
-                ),
-            ));
+            return Err(record_truncated_error(total_size, available));
         }
 
         let mut current_offset = position + LENGTH_LENGTH;
@@ -176,23 +185,33 @@ impl KvRecord {
         // Read key length as unsigned varint (bounded by record end)
         let (key_len, varint_size) =
             read_unsigned_varint_bytes(&bytes[current_offset..record_end])?;
+        #[cfg(verus_only)]
+        proof! {
+            lemma_decode32_bounds(
+                bytes_view(*bytes).subrange(current_offset as int, record_end as int),
+                0,
+                0,
+                0,
+                5,
+            );
+        }
         current_offset += varint_size;
 
-        // Read key bytes
-        let key_end = current_offset + key_len as usize;
-        if key_end > position + total_size {
+        // Read key bytes. Compared against the bytes left so the sum cannot overflow.
+        if key_len as usize > record_end - current_offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Key length exceeds record size",
             ));
         }
-        let key = bytes.slice(current_offset..key_end);
+        let key_end = current_offset + key_len as usize;
+        let key = slice_bytes(bytes, current_offset, key_end);
         current_offset = key_end;
 
         // Read value bytes directly (don't decode yet - will decode on-demand)
         let value_bytes = if current_offset < record_end {
             // Value is present: all remaining bytes are the value
-            Some(bytes.slice(current_offset..record_end))
+            Some(slice_bytes(bytes, current_offset, record_end))
         } else {
             // No remaining bytes: this is a deletion record
             None
@@ -217,6 +236,32 @@ impl KvRecord {
     pub fn is_deletion(&self) -> bool {
         self.value_bytes.is_none()
     }
+}
+
+// Error construction is kept out of the verified code: Verus does not model `format!`.
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_record_length_error(length: i32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Invalid record length: {length}"),
+    )
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn record_size_overflow_error(size_in_bytes: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Record size overflow: {size_in_bytes} + {LENGTH_LENGTH}"),
+    )
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn record_truncated_error(total_size: usize, available: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("Not enough bytes to read record: expected {total_size}, available {available}"),
+    )
 }
 
 #[cfg(test)]

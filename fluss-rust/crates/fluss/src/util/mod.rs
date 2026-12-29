@@ -29,6 +29,24 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(verus_only)]
+use crate::verus_std::bytes_view;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+/// `bytes.slice(start..end)`. Kept as a function so its contract can be stated for Verus, which
+/// does not model `Bytes::slice`'s generic range argument.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        start <= end <= bytes_view(*bytes).len(),
+    ensures
+        bytes_view(r) == bytes_view(*bytes).subrange(start as int, end as int),
+))]
+pub(crate) fn slice_bytes(bytes: &bytes::Bytes, start: usize, end: usize) -> bytes::Bytes {
+    bytes.slice(start..end)
+}
+
 /// Java Float/Double comparison treats every NaN as one largest value while
 /// distinguishing signed zeros. Widening an f32 to f64 preserves this ordering.
 pub(crate) fn compare_floats(a: f64, b: f64) -> std::cmp::Ordering {

@@ -38,31 +38,55 @@ use crate::error::Result;
 use crate::record::kv::{KvRecord, ReadContext};
 use crate::row::RowDecoder;
 
+#[cfg(verus_only)]
+use crate::verus_std::*;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 // Field lengths in bytes
+#[cfg_attr(verus_only, verus_verify)]
 pub const LENGTH_LENGTH: usize = 4;
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAGIC_LENGTH: usize = 1;
+#[cfg_attr(verus_only, verus_verify)]
 pub const CRC_LENGTH: usize = 4;
+#[cfg_attr(verus_only, verus_verify)]
 pub const SCHEMA_ID_LENGTH: usize = 2;
+#[cfg_attr(verus_only, verus_verify)]
 pub const ATTRIBUTE_LENGTH: usize = 1;
+#[cfg_attr(verus_only, verus_verify)]
 pub const WRITE_CLIENT_ID_LENGTH: usize = 8;
+#[cfg_attr(verus_only, verus_verify)]
 pub const BATCH_SEQUENCE_LENGTH: usize = 4;
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORDS_COUNT_LENGTH: usize = 4;
 
 // Field offsets
+#[cfg_attr(verus_only, verus_verify)]
 pub const LENGTH_OFFSET: usize = 0;
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAGIC_OFFSET: usize = LENGTH_OFFSET + LENGTH_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const CRC_OFFSET: usize = MAGIC_OFFSET + MAGIC_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const SCHEMA_ID_OFFSET: usize = CRC_OFFSET + CRC_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const ATTRIBUTES_OFFSET: usize = SCHEMA_ID_OFFSET + SCHEMA_ID_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const WRITE_CLIENT_ID_OFFSET: usize = ATTRIBUTES_OFFSET + ATTRIBUTE_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const BATCH_SEQUENCE_OFFSET: usize = WRITE_CLIENT_ID_OFFSET + WRITE_CLIENT_ID_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORDS_COUNT_OFFSET: usize = BATCH_SEQUENCE_OFFSET + BATCH_SEQUENCE_LENGTH;
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORDS_OFFSET: usize = RECORDS_COUNT_OFFSET + RECORDS_COUNT_LENGTH;
 
 /// Total header size
+#[cfg_attr(verus_only, verus_verify)]
 pub const RECORD_BATCH_HEADER_SIZE: usize = RECORDS_OFFSET;
 
 /// Overhead of the batch (length field)
+#[cfg_attr(verus_only, verus_verify)]
 pub const KV_OVERHEAD: usize = LENGTH_OFFSET + LENGTH_LENGTH;
 
 /// A KV record batch.
@@ -70,11 +94,13 @@ pub const KV_OVERHEAD: usize = LENGTH_OFFSET + LENGTH_LENGTH;
 /// This struct provides read access to a serialized KV record batch.
 // Reference implementation:
 // https://github.com/apache/fluss/blob/main/fluss-common/src/main/java/org/apache/fluss/record/KvRecordBatch.java
+#[cfg_attr(verus_only, verus_verify)]
 pub struct KvRecordBatch {
     data: Bytes,
     position: usize,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl KvRecordBatch {
     /// Create a new KvRecordBatch pointing to the given data at the specified position.
     pub fn new(data: Bytes, position: usize) -> Self {
@@ -97,10 +123,7 @@ impl KvRecordBatch {
         ]);
 
         if length_i32 < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid batch length: {length_i32}"),
-            ));
+            return Err(invalid_batch_length_error(length_i32));
         }
 
         let length = length_i32 as usize;
@@ -156,21 +179,31 @@ impl KvRecordBatch {
     }
 
     /// Returns the batch size, failing if it is shorter than the header or runs past the data.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(size) ==> size >= RECORD_BATCH_HEADER_SIZE
+                && self.spec_position() + size <= bytes_view(self.spec_data()).len()
+                && self.spec_position() + size <= usize::MAX,
+    ))]
     fn checked_size(&self) -> io::Result<usize> {
         let size = self.size_in_bytes()?;
         if size < RECORD_BATCH_HEADER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Batch size {size} is less than header size {RECORD_BATCH_HEADER_SIZE}"),
-            ));
+            return Err(batch_shorter_than_header_error(size));
         }
         if self.position.saturating_add(size) > self.data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("Batch size {size} exceeds the available bytes"),
-            ));
+            return Err(batch_truncated_error(size));
         }
         Ok(size)
+    }
+
+    /// Returns where the records of this batch start and end in the data.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((start, end)) ==> start <= end <= bytes_view(self.spec_data()).len(),
+    ))]
+    fn records_span(&self) -> io::Result<(usize, usize)> {
+        let size = self.checked_size()?;
+        Ok((self.position + RECORDS_OFFSET, self.position + size))
     }
 
     /// Get the schema ID.
@@ -263,8 +296,9 @@ impl KvRecordBatch {
     /// the CRC, call [`Self::is_valid`] first.
     ///
     /// Mirrors: KvRecordBatch.records(ReadContext)
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn records(&self, read_context: &dyn ReadContext) -> Result<KvRecords> {
-        let size = self.checked_size()?;
+        let (start, end) = self.records_span()?;
         let count = self.record_count()?;
         let schema_id = self.schema_id()?;
 
@@ -281,13 +315,68 @@ impl KvRecordBatch {
         Ok(KvRecords {
             iter: KvRecordIterator {
                 data: self.data.clone(),
-                position: self.position + RECORDS_OFFSET,
-                end: self.position + size,
+                position: start,
+                end,
                 remaining_count: count,
             },
             row_decoder,
         })
     }
+}
+
+#[cfg(verus_only)]
+verus! {
+
+impl KvRecordBatch {
+    /// The bytes the batch was created over.
+    pub closed spec fn spec_data(&self) -> Bytes {
+        self.data
+    }
+
+    /// Where the batch starts in the data.
+    pub closed spec fn spec_position(&self) -> usize {
+        self.position
+    }
+}
+
+impl KvRecordIterator {
+    /// Where the next record starts in the data.
+    pub closed spec fn spec_position(&self) -> usize {
+        self.position
+    }
+
+    /// One past the last byte of the batch.
+    pub closed spec fn spec_end(&self) -> usize {
+        self.end
+    }
+}
+
+} // verus!
+
+// Error construction is kept out of the verified code: Verus does not model `format!`.
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_batch_length_error(length: i32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Invalid batch length: {length}"),
+    )
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn batch_shorter_than_header_error(size: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Batch size {size} is less than header size {RECORD_BATCH_HEADER_SIZE}"),
+    )
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn batch_truncated_error(size: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("Batch size {size} exceeds the available bytes"),
+    )
 }
 
 /// Iterable collection of KV records with associated decoder.
@@ -328,6 +417,7 @@ impl IntoIterator for KvRecords {
 }
 
 /// Iterator over records in a KV record batch.
+#[cfg_attr(verus_only, verus_verify)]
 pub struct KvRecordIterator {
     data: Bytes,
     position: usize,
@@ -335,16 +425,31 @@ pub struct KvRecordIterator {
     remaining_count: i32,
 }
 
-impl Iterator for KvRecordIterator {
-    type Item = io::Result<KvRecord>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+#[cfg_attr(verus_only, verus_verify)]
+impl KvRecordIterator {
+    // The body of `Iterator::next`. It is an inherent method so that Verus checks it without
+    // the iterator laws `vstd` attaches to `Iterator::next`.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            final(self).spec_end() == old(self).spec_end(),
+            r matches Some(Ok(_)) ==> old(self).spec_position() < final(self).spec_position()
+                <= final(self).spec_end(),
+    ))]
+    fn next_record(&mut self) -> Option<io::Result<KvRecord>> {
         if self.remaining_count <= 0 || self.position >= self.end {
             return None;
         }
 
         match KvRecord::read_from(&self.data, self.position) {
             Ok((record, size)) => {
+                // `read_from` bounds the record by the data, which may continue past this batch.
+                if size > self.end - self.position {
+                    self.remaining_count = 0;
+                    return Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Record extends past the end of its batch",
+                    )));
+                }
                 self.position += size;
                 self.remaining_count -= 1;
                 Some(Ok(record))
@@ -354,6 +459,14 @@ impl Iterator for KvRecordIterator {
                 Some(Err(e))
             }
         }
+    }
+}
+
+impl Iterator for KvRecordIterator {
+    type Item = io::Result<KvRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_record()
     }
 }
 
@@ -485,5 +598,32 @@ mod tests {
         let batch = KvRecordBatch::new(Bytes::from(padded), 0);
         let mut records = batch.records(&read_context).unwrap().into_iter();
         assert_eq!(records.next().unwrap().unwrap().key().as_ref(), b"key");
+    }
+
+    #[test]
+    fn test_record_must_end_inside_its_batch() {
+        let mut builder = KvRecordBatchBuilder::new(42, 4096, KvFormat::COMPACTED);
+        builder.append_row(b"key", None).unwrap();
+        let mut bytes = builder.build().unwrap().to_vec();
+        // Bytes after the batch that do not belong to it.
+        bytes.extend_from_slice(&[0xAA; 8]);
+        // Grow the record's own length so that it claims those bytes as well.
+        let record_length = i32::from_le_bytes(
+            bytes[RECORDS_OFFSET..RECORDS_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        bytes[RECORDS_OFFSET..RECORDS_OFFSET + 4]
+            .copy_from_slice(&(record_length + 8).to_le_bytes());
+
+        let batch = KvRecordBatch::new(Bytes::from(bytes), 0);
+        let read_context = TestReadContext::compacted(vec![DataTypes::bytes()]);
+        let mut records = batch.records(&read_context).unwrap().into_iter();
+        let err = records.next().unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("past the end of its batch"),
+            "{err}"
+        );
+        assert!(records.next().is_none());
     }
 }

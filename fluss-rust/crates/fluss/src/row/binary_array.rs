@@ -38,23 +38,55 @@ use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::field_getter::FieldGetter;
 use crate::row::view::ArrayView;
 use crate::row::{DataGetters, InternalArray, InternalRow};
+use crate::util::slice_bytes;
 use bytes::Bytes;
 use serde::Serialize;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+#[cfg(verus_only)]
+use crate::verus_std::bytes_view;
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_only, verus_verify)]
 const MAX_FIX_PART_DATA_SIZE: usize = 7;
+#[cfg_attr(verus_only, verus_verify)]
 const HIGHEST_FIRST_BIT: u64 = 0x80_u64 << 56;
+#[cfg_attr(verus_only, verus_verify)]
 const HIGHEST_SECOND_TO_EIGHTH_BIT: u64 = 0x7F_u64 << 56;
+
+#[cfg(verus_only)]
+verus! {
+
+/// The header size of an array with `n` elements: the element count, then the null bits rounded
+/// up to whole 4-byte words.
+pub open spec fn spec_header_in_bytes(n: usize) -> int {
+    4 + ((n as int + 31) / 32) * 4
+}
+
+} // verus!
 
 /// Calculates the header size in bytes: 4 (for element count) + null bits (4-byte word aligned).
 /// Matches Java's `BinaryArray.calculateHeaderInBytes(numFields)`.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        num_elements <= i32::MAX as usize,
+    ensures
+        r as int == spec_header_in_bytes(num_elements),
+))]
 pub fn calculate_header_in_bytes(num_elements: usize) -> usize {
     4 + num_elements.div_ceil(32) * 4
 }
 
 /// Calculates the fixed-length part size per element for a given data type.
 /// Matches Java's `BinaryArray.calculateFixLengthPartSize(DataType)`.
+// Trusted by Verus: `DataType` is opaque to it. Every arm is between 1 and 8.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        1 <= r <= 8,
+))]
 pub fn calculate_fix_length_part_size(element_type: &DataType) -> usize {
     match element_type {
         DataType::Boolean(_) | DataType::TinyInt(_) => 1,
@@ -78,10 +110,28 @@ pub fn calculate_fix_length_part_size(element_type: &DataType) -> usize {
 
 /// Rounds a byte count up to the nearest 8-byte word boundary.
 /// Matches Java's `roundNumberOfBytesToNearestWord`.
+#[cfg_attr(verus_only, verus_verify(external))]
 fn round_to_nearest_word(num_bytes: usize) -> usize {
     (num_bytes + 7) & !7
 }
 
+/// [`round_to_nearest_word`] in 64 bits, for sizes read from untrusted data.
+#[cfg_attr(verus_only, verus_spec(r =>
+    requires
+        num_bytes <= u64::MAX - 7,
+    ensures
+        num_bytes <= r <= num_bytes + 7,
+))]
+fn round_to_nearest_word_u64(num_bytes: u64) -> u64 {
+    #[cfg(verus_only)]
+    proof! {
+        assert(num_bytes <= u64::MAX - 7 ==> num_bytes <= ((num_bytes + 7) as u64 & !7u64)
+            && ((num_bytes + 7) as u64 & !7u64) <= num_bytes + 7) by (bit_vector);
+    }
+    (num_bytes + 7) & !7
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
 fn is_variable_length_type(dt: &DataType) -> bool {
     match dt {
         DataType::Char(_)
@@ -99,6 +149,14 @@ fn is_variable_length_type(dt: &DataType) -> bool {
     }
 }
 
+/// Non-compact timestamps pack `nanoOfMillisecond` in the low word of their slot (not a byte
+/// length) and store a fixed 8-byte millisecond value in the variable section (see
+/// `write_timestamp_ntz`).
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn is_timestamp_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Timestamp(_) | DataType::TimestampLTz(_))
+}
+
 /// A Fluss binary array, wire-compatible with Java's `BinaryArray`.
 ///
 /// Stores elements in a flat byte buffer with a header (element count + null bitmap)
@@ -108,11 +166,49 @@ fn is_variable_length_type(dt: &DataType) -> bool {
 // TODO: FlussArray currently exposes only fallible getters. Infallible
 // fast-path variants may be added later as non-breaking extensions.
 #[derive(Clone)]
+#[cfg_attr(verus_only, verus_verify, verifier::external_derive)]
 pub struct FlussArray {
     data: Bytes,
     size: usize,
     element_offset: usize,
 }
+
+#[cfg(verus_only)]
+verus! {
+
+impl FlussArray {
+    /// Holds for every array: the element count came from a non-negative `i32`, and the header
+    /// it implies lies inside the data.
+    #[verifier::type_invariant]
+    pub closed spec fn inv(&self) -> bool {
+        &&& self.size <= i32::MAX as usize
+        &&& self.element_offset as int == spec_header_in_bytes(self.size)
+        &&& self.element_offset <= bytes_view(self.data).len()
+    }
+
+    /// The array's complete binary representation.
+    pub closed spec fn spec_data(&self) -> Seq<u8> {
+        bytes_view(self.data)
+    }
+
+    /// The number of elements.
+    pub closed spec fn spec_size(&self) -> usize {
+        self.size
+    }
+
+    /// Where the fixed-length slots start.
+    pub closed spec fn spec_element_offset(&self) -> usize {
+        self.element_offset
+    }
+}
+
+/// The derived `Clone` copies every field, so a clone has the same element count.
+pub assume_specification[ <FlussArray as Clone>::clone ](array: &FlussArray) -> (r: FlussArray)
+    ensures
+        r.spec_size() == array.spec_size(),
+;
+
+} // verus!
 
 impl fmt::Debug for FlussArray {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -164,38 +260,36 @@ impl Serialize for FlussArray {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl FlussArray {
     /// Validates the raw bytes and computes derived fields (size, element_offset).
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((size, element_offset)) ==> size <= i32::MAX as usize
+                && element_offset as int == spec_header_in_bytes(size)
+                && element_offset <= data@.len(),
+    ))]
     fn validate(data: &[u8]) -> Result<(usize, usize)> {
         if data.len() < 4 {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussArray data too short: need at least 4 bytes, got {}",
-                    data.len()
-                ),
-            });
+            return Err(too_short_error(data.len()));
         }
-        let raw_size = i32::from_le_bytes(data[0..4].try_into().unwrap());
+        let raw_size = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if raw_size < 0 {
-            return Err(IllegalArgument {
-                message: format!("FlussArray size must be non-negative, got {raw_size}"),
-            });
+            return Err(negative_size_error(raw_size));
         }
         let size = raw_size as usize;
         let element_offset = calculate_header_in_bytes(size);
         if element_offset > data.len() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "FlussArray header exceeds payload: header={}, payload={}",
-                    element_offset,
-                    data.len()
-                ),
-            });
+            return Err(header_exceeds_payload_error(element_offset, data.len()));
         }
         Ok((size, element_offset))
     }
 
     /// Creates a FlussArray from a byte slice (copies data).
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(array) ==> array.spec_data() == data@,
+    ))]
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let (size, element_offset) = Self::validate(data)?;
         Ok(FlussArray {
@@ -206,8 +300,12 @@ impl FlussArray {
     }
 
     /// Creates a FlussArray from an owned `Vec<u8>` without copying.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(array) ==> array.spec_data() == data@,
+    ))]
     pub fn from_vec(data: Vec<u8>) -> Result<Self> {
-        let (size, element_offset) = Self::validate(&data)?;
+        let (size, element_offset) = Self::validate(data.as_slice())?;
         Ok(FlussArray {
             data: Bytes::from(data),
             size,
@@ -216,6 +314,10 @@ impl FlussArray {
     }
 
     /// Creates a FlussArray from owned bytes without copying.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(array) ==> array.spec_data() == bytes_view(data),
+    ))]
     fn from_owned_bytes(data: Bytes) -> Result<Self> {
         let (size, element_offset) = Self::validate(&data)?;
         Ok(FlussArray {
@@ -226,6 +328,10 @@ impl FlussArray {
     }
 
     /// Returns the number of elements.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r == self.spec_size(),
+    ))]
     pub fn size(&self) -> usize {
         self.size
     }
@@ -236,63 +342,120 @@ impl FlussArray {
     }
 
     /// Returns true if the element at position `pos` is null.
+    ///
+    /// `pos` must be less than [`Self::size`]. A larger `pos` reads past the null bits and may
+    /// panic; use [`DataGetters::is_null_at`] for a checked read.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            pos < self.spec_size(),
+    ))]
     pub fn is_null_at(&self, pos: usize) -> bool {
         let byte_index = pos >> 3;
         let bit = pos & 7;
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+            assert(pos & 7 < 8) by (bit_vector);
+            assert(pos >> 3 == pos / 8) by (bit_vector);
+        }
         (self.data[4 + byte_index] & (1u8 << bit)) != 0
+    }
+
+    /// [`Self::is_null_at`] with the position checked against the element count.
+    fn checked_is_null_at(&self, pos: usize) -> Result<bool> {
+        if pos >= self.size {
+            return Err(element_index_error("null bit", pos, self.size));
+        }
+        Ok(self.is_null_at(pos))
     }
 
     /// Returns the logically occupied bytes of this array, including the variable-length part.
     /// This is used to detect trailing garbage in binary containers.
     pub fn extent(&self, element_type: &DataType) -> Result<usize> {
-        let header_size = calculate_header_in_bytes(self.size);
-        let element_size = calculate_fix_length_part_size(element_type);
-        let fixed_part_size = round_to_nearest_word(header_size + self.size * element_size);
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        // Computed in 64 bits: the offsets and lengths come from the data, and their sums can
+        // exceed a 32-bit `usize`.
+        let header_size = calculate_header_in_bytes(self.size) as u64;
+        let element_size = calculate_fix_length_part_size(element_type) as u64;
+        let size = self.size as u64;
+        #[cfg(verus_only)]
+        proof! {
+            assert(size * element_size <= 0x7FFF_FFFF * 8) by (nonlinear_arith)
+                requires
+                    size <= 0x7FFF_FFFF,
+                    element_size <= 8,
+            ;
+        }
+        let fixed_part_size = round_to_nearest_word_u64(header_size + size * element_size);
 
         if !is_variable_length_type(element_type) {
-            return Ok(fixed_part_size);
+            return extent_to_usize(fixed_part_size);
         }
 
+        let is_timestamp = is_timestamp_type(element_type);
         let mut max_extent = fixed_part_size;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                max_extent <= 0x10_0000_0000u64,
+        ))]
         for i in 0..self.size {
             if self.is_null_at(i) {
                 continue;
             }
             let packed = self.read_i64(i, "extent calculation")? as u64;
-            let offset = (packed >> 32) as usize;
-            let var_len = match element_type {
-                // Non-compact timestamps pack `nanoOfMillisecond` in the low word
-                // (not a byte length) and store a fixed 8-byte millisecond value
-                // in the variable section (see `write_timestamp_ntz`).
-                DataType::Timestamp(_) | DataType::TimestampLTz(_) => round_to_nearest_word(8),
-                _ => {
-                    if packed & HIGHEST_FIRST_BIT != 0 {
-                        continue;
-                    }
-                    (packed & 0xFFFF_FFFF) as usize
+            let offset = packed >> 32;
+            let var_len = if is_timestamp {
+                8
+            } else {
+                if packed & HIGHEST_FIRST_BIT != 0 {
+                    continue;
                 }
+                packed & 0xFFFF_FFFF
             };
-            max_extent = max_extent.max(offset + var_len);
+            #[cfg(verus_only)]
+            proof! {
+                assert(packed >> 32 <= 0xFFFF_FFFF) by (bit_vector);
+                assert(packed & 0xFFFF_FFFF <= 0xFFFF_FFFF) by (bit_vector);
+            }
+            let end = offset + var_len;
+            if end > max_extent {
+                max_extent = end;
+            }
         }
 
-        Ok(round_to_nearest_word(max_extent))
+        extent_to_usize(round_to_nearest_word_u64(max_extent))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(slice) ==> start + len <= self.spec_data().len()
+                && start + len <= usize::MAX
+                && slice@ == self.spec_data().subrange(start as int, start + len),
+    ))]
     fn checked_slice(&self, start: usize, len: usize, context: &str) -> Result<&[u8]> {
-        let end = start.checked_add(len).ok_or_else(|| IllegalArgument {
-            message: format!("Overflow while reading {context}: start={start}, len={len}"),
-        })?;
+        let end = match start.checked_add(len) {
+            Some(end) => end,
+            None => return Err(slice_overflow_error(context, start, len)),
+        };
         if end > self.data.len() {
-            return Err(IllegalArgument {
-                message: format!(
-                    "Out-of-bounds while reading {context}: start={start}, len={len}, payload={}",
-                    self.data.len()
-                ),
-            });
+            return Err(slice_out_of_bounds_error(
+                context,
+                start,
+                len,
+                self.data.len(),
+            ));
         }
         Ok(&self.data[start..end])
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(offset) ==> pos < self.spec_size()
+                && offset == self.spec_element_offset() + pos * element_size,
+    ))]
     fn checked_element_offset(
         &self,
         pos: usize,
@@ -300,28 +463,27 @@ impl FlussArray {
         context: &str,
     ) -> Result<usize> {
         if pos >= self.size {
-            return Err(IllegalArgument {
-                message: format!(
-                    "Array element index out of bounds while reading {context}: pos={pos}, size={}",
-                    self.size
-                ),
-            });
+            return Err(element_index_error(context, pos, self.size));
         }
-        let rel = pos.checked_mul(element_size).ok_or_else(|| IllegalArgument {
-            message: format!(
-                "Overflow while calculating array element offset for {context}: pos={pos}, element_size={element_size}"
-            ),
-        })?;
-        self.element_offset
-            .checked_add(rel)
-            .ok_or_else(|| IllegalArgument {
-                message: format!(
-                    "Overflow while adding base offset for {context}: base={}, rel={rel}",
-                    self.element_offset
-                ),
-            })
+        let rel = match pos.checked_mul(element_size) {
+            Some(rel) => rel,
+            None => return Err(element_offset_overflow_error(context, pos, element_size)),
+        };
+        match self.element_offset.checked_add(rel) {
+            Some(offset) => Ok(offset),
+            None => Err(base_offset_overflow_error(
+                context,
+                self.element_offset,
+                rel,
+            )),
+        }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok(slice) ==> slice@.len() == len && pos < self.spec_size()
+                && self.spec_element_offset() + pos * len + len <= self.spec_data().len(),
+    ))]
     fn read_fixed_bytes(&self, pos: usize, len: usize, context: &str) -> Result<&[u8]> {
         let offset = self.checked_element_offset(pos, len, context)?;
         self.checked_slice(offset, len, context)
@@ -337,6 +499,11 @@ impl FlussArray {
         Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r is Ok ==> pos < self.spec_size()
+                && self.spec_element_offset() + pos * 8 + 8 <= self.spec_data().len(),
+    ))]
     fn read_i64(&self, pos: usize, context: &str) -> Result<i64> {
         let bytes = self.read_fixed_bytes(pos, 8, context)?;
         let mut buf = [0_u8; 8];
@@ -351,6 +518,11 @@ impl FlussArray {
         Ok(i64::from_le_bytes(buf))
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Ok((start, len)) ==> start + len <= self.spec_data().len()
+                && start + len <= usize::MAX,
+    ))]
     fn read_var_len_span(&self, pos: usize) -> Result<(usize, usize)> {
         let field_offset = self.checked_element_offset(pos, 8, "variable-length array element")?;
         let packed = self.read_i64(pos, "variable-length array element")? as u64;
@@ -364,11 +536,7 @@ impl FlussArray {
         } else {
             let len = ((packed & HIGHEST_SECOND_TO_EIGHTH_BIT) >> 56) as usize;
             if len > MAX_FIX_PART_DATA_SIZE {
-                return Err(IllegalArgument {
-                    message: format!(
-                        "Inline array element length must be <= {MAX_FIX_PART_DATA_SIZE}, got {len}"
-                    ),
-                });
+                return Err(inline_length_error(len));
             }
             // Java stores inline bytes in the 8-byte slot itself.
             // On little-endian, bytes start at field_offset; on big-endian they start at +1.
@@ -429,15 +597,20 @@ impl FlussArray {
 
     pub fn get_string(&self, pos: usize) -> Result<&str> {
         let bytes = self.read_var_len_bytes(pos)?;
-        std::str::from_utf8(bytes).map_err(|e| IllegalArgument {
-            message: format!("Invalid UTF-8 in array element at position {pos}: {e}"),
-        })
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(invalid_utf8_error(pos, e)),
+        }
     }
 
     pub fn get_binary(&self, pos: usize) -> Result<&[u8]> {
         self.read_var_len_bytes(pos)
     }
 
+    // The getters below are not verified: they hand the bytes to types Verus does not model.
+    // Each one locates its bytes through the verified, bounds-checked reads above.
+
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_decimal(&self, pos: usize, precision: u32, scale: u32) -> Result<Decimal> {
         if Decimal::is_compact_precision(precision) {
             let unscaled = self.get_long(pos)?;
@@ -449,14 +622,17 @@ impl FlussArray {
         }
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_date(&self, pos: usize) -> Result<Date> {
         Ok(Date::new(self.get_int(pos)?))
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_time(&self, pos: usize) -> Result<Time> {
         Ok(Time::new(self.get_int(pos)?))
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_timestamp_ntz(&self, pos: usize, precision: u32) -> Result<TimestampNtz> {
         if TimestampNtz::is_compact(precision) {
             Ok(TimestampNtz::new(self.get_long(pos)?))
@@ -467,6 +643,7 @@ impl FlussArray {
         }
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_timestamp_ltz(&self, pos: usize, precision: u32) -> Result<TimestampLtz> {
         if TimestampLtz::is_compact(precision) {
             Ok(TimestampLtz::new(self.get_long(pos)?))
@@ -479,9 +656,10 @@ impl FlussArray {
 
     pub fn get_array(&self, pos: usize) -> Result<FlussArray> {
         let (start, len) = self.read_var_len_span(pos)?;
-        FlussArray::from_owned_bytes(self.data.slice(start..start + len))
+        FlussArray::from_owned_bytes(slice_bytes(&self.data, start, start + len))
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_map(
         &self,
         pos: usize,
@@ -492,6 +670,7 @@ impl FlussArray {
         FlussMap::from_owned_bytes(self.data.slice(start..start + len), key_type, value_type)
     }
 
+    #[cfg_attr(verus_only, verus_verify(external))]
     pub fn get_row<'a>(&'a self, pos: usize, row_type: &'a RowType) -> Result<CompactedRow<'a>> {
         let bytes = self.read_var_len_bytes(pos)?;
         let header_size = calculate_bit_set_width_in_bytes(row_type.fields().len());
@@ -508,6 +687,103 @@ impl FlussArray {
             });
         }
         Ok(CompactedRow::from_bytes(row_type, bytes))
+    }
+}
+
+/// Converts an extent computed in 64 bits. It can fail only where `usize` is narrower.
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn extent_to_usize(extent: u64) -> Result<usize> {
+    usize::try_from(extent).map_err(|_| IllegalArgument {
+        message: format!("FlussArray extent {extent} does not fit in usize"),
+    })
+}
+
+// Error construction is kept out of the verified code: Verus does not model `format!`.
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn too_short_error(len: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("FlussArray data too short: need at least 4 bytes, got {len}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn negative_size_error(raw_size: i32) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("FlussArray size must be non-negative, got {raw_size}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn header_exceeds_payload_error(header: usize, payload: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("FlussArray header exceeds payload: header={header}, payload={payload}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn slice_overflow_error(context: &str, start: usize, len: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("Overflow while reading {context}: start={start}, len={len}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn slice_out_of_bounds_error(
+    context: &str,
+    start: usize,
+    len: usize,
+    payload: usize,
+) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "Out-of-bounds while reading {context}: start={start}, len={len}, payload={payload}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn element_index_error(context: &str, pos: usize, size: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "Array element index out of bounds while reading {context}: pos={pos}, size={size}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn element_offset_overflow_error(
+    context: &str,
+    pos: usize,
+    element_size: usize,
+) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "Overflow while calculating array element offset for {context}: pos={pos}, element_size={element_size}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn base_offset_overflow_error(context: &str, base: usize, rel: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("Overflow while adding base offset for {context}: base={base}, rel={rel}"),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn inline_length_error(len: usize) -> crate::error::Error {
+    IllegalArgument {
+        message: format!(
+            "Inline array element length must be <= {MAX_FIX_PART_DATA_SIZE}, got {len}"
+        ),
+    }
+}
+
+#[cfg_attr(verus_only, verus_verify(external_body))]
+fn invalid_utf8_error(pos: usize, e: std::str::Utf8Error) -> crate::error::Error {
+    IllegalArgument {
+        message: format!("Invalid UTF-8 in array element at position {pos}: {e}"),
     }
 }
 
@@ -770,7 +1046,7 @@ impl InternalArray for FlussArray {
 
 impl DataGetters for FlussArray {
     fn is_null_at(&self, pos: usize) -> Result<bool> {
-        Ok(FlussArray::is_null_at(self, pos))
+        FlussArray::checked_is_null_at(self, pos)
     }
 
     fn get_boolean(&self, pos: usize) -> Result<bool> {
@@ -844,6 +1120,22 @@ mod tests {
 
     /// Java reserves a fixed 16 bytes per non-compact decimal in arrays as well
     /// as rows, so a short unscaled value must not shorten the stride.
+    #[test]
+    fn checked_null_read_rejects_position_past_the_size() {
+        // One INT element: the count, one word of null bits, then the slot padded to 8 bytes.
+        let data = [1u8, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        let array = FlussArray::from_bytes(&data).unwrap();
+        assert!(!DataGetters::is_null_at(&array, 0).unwrap());
+        // Position 40 would read a bit of the element's own bytes; 1000 is past the data.
+        for pos in [1, 40, 1000] {
+            let err = DataGetters::is_null_at(&array, pos).unwrap_err();
+            assert!(
+                err.to_string().contains("index out of bounds"),
+                "pos={pos}, got: {err}"
+            );
+        }
+    }
+
     #[test]
     fn non_compact_decimals_take_a_fixed_sixteen_byte_stride() {
         use bigdecimal::BigDecimal;
