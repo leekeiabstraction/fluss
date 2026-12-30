@@ -23,11 +23,18 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_only, verus_verify)]
 struct InFlightBatch {
     batch_sequence: i32,
     batch_id: i64,
 }
 
+/// The idempotence state of one bucket. All of its logic is in the methods below, which take no
+/// lock and are verified with Verus; `IdempotenceManager` holds the lock and delegates.
+#[cfg_attr(verus_only, verus_verify)]
 struct BucketEntry {
     writer_id: i64,
     next_sequence: i32,
@@ -36,7 +43,38 @@ struct BucketEntry {
     reset_batch_ids: HashSet<i64>,
 }
 
+#[cfg(verus_only)]
+verus! {
+
 impl BucketEntry {
+    /// The state every operation keeps: in-flight batches are in strictly increasing sequence
+    /// order, and each of their sequences has been handed out and is not negative.
+    spec fn wf(&self) -> bool {
+        &&& 0 <= self.next_sequence
+        &&& forall|i: int|
+            0 <= i < self.in_flight@.len() ==> 0 <= (#[trigger] self.in_flight@[i]).batch_sequence
+                < self.next_sequence
+        &&& forall|i: int, j: int|
+            0 <= i < j < self.in_flight@.len() ==> (#[trigger] self.in_flight@[i]).batch_sequence
+                < (#[trigger] self.in_flight@[j]).batch_sequence
+    }
+
+    /// Whether some in-flight batch has this sequence.
+    spec fn has_sequence(&self, batch_sequence: i32) -> bool {
+        exists|i: int|
+            0 <= i < self.in_flight@.len() && (#[trigger] self.in_flight@[i]).batch_sequence
+                == batch_sequence
+    }
+}
+
+} // verus!
+
+#[cfg_attr(verus_only, verus_verify)]
+impl BucketEntry {
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.wf(),
+    ))]
     fn new() -> Self {
         Self {
             writer_id: NO_WRITER_ID,
@@ -44,6 +82,204 @@ impl BucketEntry {
             last_acked_sequence: -1,
             in_flight: Vec::new(),
             reset_batch_ids: HashSet::new(),
+        }
+    }
+
+    /// Hands out the next sequence. It is above every in-flight sequence.
+    #[cfg_attr(verus_only, verus_spec(seq =>
+        requires
+            old(self).wf(),
+            old(self).next_sequence < i32::MAX,
+        ensures
+            final(self).wf(),
+            seq == old(self).next_sequence,
+            final(self).next_sequence == seq + 1,
+            !final(self).has_sequence(seq),
+    ))]
+    fn take_next_sequence(&mut self) -> i32 {
+        let seq = self.next_sequence;
+        self.next_sequence += 1;
+        seq
+    }
+
+    /// Tracks a batch, keeping the in-flight batches sorted by sequence.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+            0 <= batch_sequence < old(self).next_sequence,
+            !old(self).has_sequence(batch_sequence),
+        ensures
+            final(self).wf(),
+            final(self).in_flight@.len() == old(self).in_flight@.len() + 1,
+            final(self).next_sequence == old(self).next_sequence,
+    ))]
+    fn add_in_flight(&mut self, batch_sequence: i32, batch_id: i64) {
+        let mut pos = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                pos <= self.in_flight@.len(),
+                forall|i: int| 0 <= i < pos ==> (#[trigger] self.in_flight@[i]).batch_sequence
+                    < batch_sequence,
+            decreases self.in_flight@.len() - pos,
+        ))]
+        while pos < self.in_flight.len() && self.in_flight[pos].batch_sequence < batch_sequence {
+            pos += 1;
+        }
+        self.in_flight.insert(
+            pos,
+            InFlightBatch {
+                batch_sequence,
+                batch_id,
+            },
+        );
+    }
+
+    /// The index of the in-flight batch with this id, if there is one.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r matches Some(pos) ==> pos < self.in_flight@.len()
+                && self.in_flight@[pos as int].batch_id == batch_id,
+    ))]
+    fn position_of(&self, batch_id: i64) -> Option<usize> {
+        let mut pos = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                pos <= self.in_flight@.len(),
+            decreases self.in_flight@.len() - pos,
+        ))]
+        while pos < self.in_flight.len() {
+            if self.in_flight[pos].batch_id == batch_id {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    /// Stops tracking a batch that the server acknowledged.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).next_sequence == old(self).next_sequence,
+    ))]
+    fn complete(&mut self, batch_id: i64) {
+        // Find by batch_id to handle the case where the in-flight entry's sequence
+        // was adjusted by a prior `fail` call.
+        if let Some(pos) = self.position_of(batch_id) {
+            let adjusted_seq = self.in_flight[pos].batch_sequence;
+            self.in_flight.remove(pos);
+            self.reset_batch_ids.remove(&batch_id);
+            if adjusted_seq > self.last_acked_sequence {
+                self.last_acked_sequence = adjusted_seq;
+            }
+        }
+    }
+
+    /// Stops tracking a failed batch. With `adjust_sequences`, its sequence is reclaimed: every
+    /// later in-flight batch and the next sequence move down by one.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    ))]
+    fn fail(&mut self, batch_id: i64, adjust_sequences: bool) {
+        // Find and remove by batch_id, capturing the (possibly adjusted) sequence
+        let failed_sequence = match self.position_of(batch_id) {
+            Some(pos) => {
+                let seq = self.in_flight[pos].batch_sequence;
+                self.in_flight.remove(pos);
+                Some(seq)
+            }
+            None => None,
+        };
+        self.reset_batch_ids.remove(&batch_id);
+        if adjust_sequences {
+            if let Some(failed_seq) = failed_sequence {
+                #[cfg(verus_only)]
+                proof_decl! {
+                    let ghost before = self.in_flight@;
+                }
+                // Decrement sequences of in-flight batches that have higher sequences
+                let mut i = 0;
+                #[cfg_attr(verus_only, verus_spec(
+                    invariant
+                        i <= self.in_flight@.len(),
+                        self.in_flight@.len() == before.len(),
+                        0 <= failed_seq < self.next_sequence,
+                        forall|k: int| 0 <= k < before.len() ==> 0 <= (#[trigger] before[k]).batch_sequence
+                            < self.next_sequence && before[k].batch_sequence != failed_seq,
+                        forall|k: int, l: int| 0 <= k < l < before.len() ==> (#[trigger] before[k]).batch_sequence
+                            < (#[trigger] before[l]).batch_sequence,
+                        forall|k: int| 0 <= k < i ==> (#[trigger] self.in_flight@[k]).batch_sequence
+                            == if before[k].batch_sequence > failed_seq {
+                                before[k].batch_sequence - 1
+                            } else {
+                                before[k].batch_sequence as int
+                            },
+                        forall|k: int| i <= k < before.len() ==> (#[trigger] self.in_flight@[k]).batch_sequence
+                            == before[k].batch_sequence,
+                    decreases self.in_flight@.len() - i,
+                ))]
+                while i < self.in_flight.len() {
+                    if self.in_flight[i].batch_sequence > failed_seq {
+                        let adjusted = InFlightBatch {
+                            batch_sequence: self.in_flight[i].batch_sequence - 1,
+                            batch_id: self.in_flight[i].batch_id,
+                        };
+                        debug_assert!(adjusted.batch_sequence >= 0);
+                        self.reset_batch_ids.insert(adjusted.batch_id);
+                        self.in_flight[i] = adjusted;
+                    }
+                    i += 1;
+                }
+                // Roll back next_sequence
+                if self.next_sequence > failed_seq {
+                    self.next_sequence -= 1;
+                    debug_assert!(self.next_sequence >= 0);
+                }
+            }
+        }
+    }
+
+    /// Drops every in-flight batch with this id, leaving the sequences alone.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).next_sequence == old(self).next_sequence,
+    ))]
+    fn remove_in_flight(&mut self, batch_id: i64) {
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                self.wf(),
+                self.next_sequence == old(self).next_sequence,
+            decreases self.in_flight@.len(),
+        ))]
+        while let Some(pos) = self.position_of(batch_id) {
+            self.in_flight.remove(pos);
+        }
+    }
+
+    /// Restarts the sequences for a new writer id, unless batches are still in flight. Returns
+    /// whether it did.
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    ))]
+    fn maybe_update_writer_id(&mut self, current_writer_id: i64) -> bool {
+        if self.writer_id != current_writer_id && self.in_flight.is_empty() {
+            self.writer_id = current_writer_id;
+            self.next_sequence = 0;
+            self.last_acked_sequence = -1;
+            true
+        } else {
+            false
         }
     }
 }
@@ -104,9 +340,7 @@ impl IdempotenceManager {
         let entry = entries
             .entry(bucket.clone())
             .or_insert_with(BucketEntry::new);
-        let seq = entry.next_sequence;
-        entry.next_sequence += 1;
-        seq
+        entry.take_next_sequence()
     }
 
     pub fn add_in_flight_batch(&self, bucket: &TableBucket, batch_sequence: i32, batch_id: i64) {
@@ -118,18 +352,7 @@ impl IdempotenceManager {
         let entry = entries
             .entry(bucket.clone())
             .or_insert_with(BucketEntry::new);
-        // Insert sorted by batch_sequence
-        let pos = entry
-            .in_flight
-            .binary_search_by_key(&batch_sequence, |b| b.batch_sequence)
-            .unwrap_or_else(|e| e);
-        entry.in_flight.insert(
-            pos,
-            InFlightBatch {
-                batch_sequence,
-                batch_id,
-            },
-        );
+        entry.add_in_flight(batch_sequence, batch_id);
     }
 
     pub fn handle_completed_batch(
@@ -147,16 +370,7 @@ impl IdempotenceManager {
         }
         let mut entries = self.bucket_entries.lock();
         if let Some(entry) = entries.get_mut(bucket) {
-            // Find by batch_id to handle the case where the in-flight entry's sequence
-            // was adjusted by a prior handle_failed_batch call.
-            if let Some(pos) = entry.in_flight.iter().position(|b| b.batch_id == batch_id) {
-                let adjusted_seq = entry.in_flight[pos].batch_sequence;
-                entry.in_flight.remove(pos);
-                entry.reset_batch_ids.remove(&batch_id);
-                if adjusted_seq > entry.last_acked_sequence {
-                    entry.last_acked_sequence = adjusted_seq;
-                }
-            }
+            entry.complete(batch_id);
         }
     }
 
@@ -205,43 +419,7 @@ impl IdempotenceManager {
             }
         }
         if let Some(entry) = entries.get_mut(bucket) {
-            // Find and remove by batch_id, capturing the (possibly adjusted) sequence
-            let failed_sequence = entry
-                .in_flight
-                .iter()
-                .position(|b| b.batch_id == batch_id)
-                .map(|pos| {
-                    let seq = entry.in_flight[pos].batch_sequence;
-                    entry.in_flight.remove(pos);
-                    seq
-                });
-            entry.reset_batch_ids.remove(&batch_id);
-            if adjust_sequences {
-                if let Some(failed_seq) = failed_sequence {
-                    // Decrement sequences of in-flight batches that have higher sequences
-                    for b in &mut entry.in_flight {
-                        if b.batch_sequence > failed_seq {
-                            b.batch_sequence -= 1;
-                            debug_assert!(
-                                b.batch_sequence >= 0,
-                                "Batch sequence for batch_id={} went negative: {}",
-                                b.batch_id,
-                                b.batch_sequence
-                            );
-                            entry.reset_batch_ids.insert(b.batch_id);
-                        }
-                    }
-                    // Roll back next_sequence
-                    if entry.next_sequence > failed_seq {
-                        entry.next_sequence -= 1;
-                        debug_assert!(
-                            entry.next_sequence >= 0,
-                            "Next sequence went negative: {}",
-                            entry.next_sequence
-                        );
-                    }
-                }
-            }
+            entry.fail(batch_id, adjust_sequences);
         }
     }
 
@@ -251,7 +429,7 @@ impl IdempotenceManager {
     pub fn remove_in_flight_batch_by_id(&self, batch_id: i64) {
         let mut entries = self.bucket_entries.lock();
         for entry in entries.values_mut() {
-            entry.in_flight.retain(|batch| batch.batch_id != batch_id);
+            entry.remove_in_flight(batch_id);
         }
     }
 
@@ -259,7 +437,7 @@ impl IdempotenceManager {
     pub fn remove_in_flight_batch(&self, bucket: &TableBucket, batch_id: i64) {
         let mut entries = self.bucket_entries.lock();
         if let Some(entry) = entries.get_mut(bucket) {
-            entry.in_flight.retain(|b| b.batch_id != batch_id);
+            entry.remove_in_flight(batch_id);
         }
     }
 
@@ -272,10 +450,7 @@ impl IdempotenceManager {
         let entry = entries
             .entry(bucket.clone())
             .or_insert_with(BucketEntry::new);
-        if entry.writer_id != current_writer_id && entry.in_flight.is_empty() {
-            entry.writer_id = current_writer_id;
-            entry.next_sequence = 0;
-            entry.last_acked_sequence = -1;
+        if entry.maybe_update_writer_id(current_writer_id) {
             debug!(
                 "Writer id of bucket {bucket} set to {current_writer_id}. Reinitialize batch sequence at beginning."
             );

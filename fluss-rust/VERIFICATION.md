@@ -23,6 +23,7 @@ The CI job (`.github/workflows/rust-verus.yml`) is advisory and does not block m
 | `record/kv/kv_record_batch.rs` | Every `KvRecordBatch` accessor, `checked_size`, `records_span`, `KvRecordIterator::next_record` | Never panics, whatever the bytes; the checksum is computed over bytes inside the data; every record the iterator returns ends inside its batch, and the iterator advances |
 | `row/binary_array.rs` | `FlussArray`: `validate`, the three constructors, `is_null_at`, `extent`, the slot and span reads, the primitive, string, binary and nested-array getters | Never panics, whatever bytes the array holds and whatever position is asked for; every byte range a read returns lies inside the data; a nested array is built only from a range inside its parent |
 | `row/binary_map.rs` | `FlussMap`: `validate`, the three constructors, `check_no_null_keys`, the accessors | Never panics, whatever the bytes; every map has exactly one value for each key |
+| `client/write/idempotence.rs` | Every method of `BucketEntry`, the per-bucket idempotence state | Never panics; each operation keeps the in-flight batches in strictly increasing sequence order, with every sequence non-negative and below the next one to hand out |
 
 The format specification and the lemmas (including the round-trip theorems
 `lemma_decode32_roundtrip` and `lemma_decode64_roundtrip`) are in
@@ -125,6 +126,34 @@ Not verified in `binary_map.rs`:
 - `FlussMapWriter`.
 - `concat_map_bytes`, which builds the bytes for `from_arrays`, and the
   `*_error` helpers.
+
+### `BucketEntry` (idempotence)
+
+This proof is about state, not bytes. `BucketEntry::wf` is the well-formedness
+condition: in-flight batches are sorted by strictly increasing sequence, and
+each sequence is at least 0 and below `next_sequence`. `new` establishes it and
+`take_next_sequence`, `add_in_flight`, `complete`, `fail`, `remove_in_flight`
+and `maybe_update_writer_id` each preserve it. It is a `requires` / `ensures`
+pair, not a type invariant, so the contracts show it.
+
+`IdempotenceManager` is not verified. It holds the `Mutex<HashMap<..>>`, takes
+the lock and calls one `BucketEntry` method, so these preconditions are not
+checked at its call sites:
+
+- `take_next_sequence` requires `next_sequence < i32::MAX`. Nothing enforces
+  this. At `i32::MAX` the increment panics in a debug build and wraps to a
+  negative sequence in a release build, as the Java client's does.
+- `add_in_flight` requires a sequence that was handed out and is not already
+  in flight. The accumulator passes the value it just got from
+  `next_sequence_and_increment`.
+
+Not part of `wf`, because `fail` does not preserve it: `last_acked_sequence <
+next_sequence`. Failing a batch below the last acknowledged one with
+`adjust_sequences` moves `next_sequence` down to it.
+
+The read-only queries on `IdempotenceManager` (`is_first_in_flight_batch`,
+`get_adjusted_sequence`, `is_next_sequence`, `is_already_committed`,
+`can_retry_for_error`) read `BucketEntry` fields directly and are not verified.
 
 Not verified in `compacted_row_reader.rs`:
 

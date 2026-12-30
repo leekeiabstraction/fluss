@@ -37,6 +37,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 /// const for record batch
 pub const BASE_OFFSET_LENGTH: usize = 8;
 pub const LENGTH_LENGTH: usize = 4;
@@ -189,6 +192,7 @@ fn validate_batch_size(batch_size_bytes: i32) -> Result<usize> {
 pub const CURRENT_LOG_MAGIC_VALUE: u8 = LOG_MAGIC_VALUE_V0;
 
 /// Value used if writer ID is not available or non-idempotent.
+#[cfg_attr(verus_only, verus_verify)]
 pub const NO_WRITER_ID: i64 = -1;
 
 /// Value used if batch sequence is not available.
