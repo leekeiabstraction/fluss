@@ -1179,7 +1179,8 @@ public class ServerRpcMessageUtils {
     public static Map<TableBucket, FetchReqInfo> getFetchLogData(FetchLogRequest request) {
         // The server consumes the shared fetch budget in request order.
         Map<TableBucket, FetchReqInfo> fetchDataMap = new LinkedHashMap<>();
-        boolean fromFollower = request.getFollowerServerId() >= 0;
+        // a request without the sender's id is a consumer's
+        boolean fromFollower = request.hasFollowerServerId() && request.getFollowerServerId() >= 0;
         for (PbFetchLogReqForTable fetchLogReqForTable : request.getTablesReqsList()) {
             long tableId = fetchLogReqForTable.getTableId();
             final int[] projectionFields;
