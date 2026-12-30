@@ -25,6 +25,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.UnknownColumnGroupException;
@@ -49,6 +50,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -83,7 +85,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
     private final BufferAllocator allocator;
     private final Map<String, ArrowWriterPool> writerPools = new ConcurrentHashMap<>();
     // tables and partitions for which a request was rejected with INVALID_BUCKET_ROUTING: their
-    // metadata is fetched again before the next request
+    // metadata is fetched again before the request is sent once more
     private final Set<TableOrPartition> staleRouting = ConcurrentHashMap.newKeySet();
 
     public ColumnGroupWriter(
@@ -126,6 +128,54 @@ public final class ColumnGroupWriter implements AutoCloseable {
             throw new IllegalArgumentException("No rows to append for column group " + columnGroup);
         }
 
+        CompletableFuture<AppendColumnsResult> result = new CompletableFuture<>();
+        send(columnGroup, groupRowType, bucket, firstSourceOffset, rows)
+                .whenComplete(
+                        (first, firstFailure) -> {
+                            if (firstFailure == null) {
+                                result.complete(first);
+                            } else if (!isRoutingRejection(firstFailure)) {
+                                result.completeExceptionally(firstFailure);
+                            } else {
+                                // The leader has another bucket count for this table or partition
+                                // than the request carried, and applied nothing. The bucket is part
+                                // of the position the caller read the rows at, so the same request
+                                // is sent once more with the count from refreshed metadata. The
+                                // refresh blocks, hence not on the thread completing the response.
+                                CompletableFuture.supplyAsync(
+                                                () ->
+                                                        send(
+                                                                columnGroup,
+                                                                groupRowType,
+                                                                bucket,
+                                                                firstSourceOffset,
+                                                                rows))
+                                        .thenCompose(resent -> resent)
+                                        .whenComplete(
+                                                (second, secondFailure) -> {
+                                                    if (secondFailure == null) {
+                                                        result.complete(second);
+                                                    } else {
+                                                        result.completeExceptionally(secondFailure);
+                                                    }
+                                                });
+                            }
+                        });
+        return result;
+    }
+
+    private static boolean isRoutingRejection(Throwable failure) {
+        return ExceptionUtils.stripCompletionException(failure)
+                instanceof InvalidBucketRoutingException;
+    }
+
+    /** Encodes {@code rows} and sends them in one request; never fails synchronously. */
+    private CompletableFuture<AppendColumnsResult> send(
+            String columnGroup,
+            RowType groupRowType,
+            TableBucket bucket,
+            long firstSourceOffset,
+            List<InternalRow> rows) {
         final BytesView records;
         try {
             records = encode(columnGroup, groupRowType, rows);
@@ -175,11 +225,11 @@ public final class ColumnGroupWriter implements AutoCloseable {
      * an existing table or partition never changes, so a rejected one was missing or belongs to
      * something that was replaced.
      *
-     * <p>A rejected request is not sent again by this writer. A base append that is rejected
-     * recomputes the bucket of its rows; here the caller named the bucket as part of the position
-     * of the rows, so the error goes to the caller, who has to look at where its positions come
-     * from. Empty if the metadata has no count even after a refresh; the server then accepts the
-     * request only for a table that was never rescaled.
+     * <p>A base append that is rejected recomputes the bucket of its rows. Here the caller named
+     * the bucket as part of the position of the rows, so a rejected request is sent once more
+     * unchanged but for the refreshed count, and a second rejection goes to the caller. Empty if
+     * the metadata has no count even after a refresh; the server then accepts the request only for
+     * a table that was never rescaled.
      */
     private Optional<Integer> routingBucketCount(TableBucket bucket) {
         TableOrPartition tableOrPartition =

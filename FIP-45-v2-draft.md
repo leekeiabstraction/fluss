@@ -470,9 +470,12 @@ failover after the job has checkpointed past it, which would leave a permanent g
 can be changed for partitions created afterwards; an existing partition keeps its count. An
 enrichment write is addressed by the position of the base row (partition, bucket, offset)
 and never by hashing a key, so nothing is remapped. `ProduceLogColumns` carries the routing
-bucket count per bucket, and the leader validates it as it does for a base append. A
-rejected request is returned to the caller and not retried: the bucket is part of the row's
-position and must not be recomputed.
+bucket count per bucket, and the leader validates it as it does for a base append. The
+bucket is part of the row's position and is never recomputed, so a rejection can only mean
+the writer's cached count is missing or stale. The leader applies nothing from a rejected
+request; the writer refreshes its metadata and sends the same request once more, and only a
+second rejection is returned to the caller. This follows the log scanner, which refreshes
+and retries, and not the base append writer, which has to re-hash its rows and fails.
 
 **Completeness contract.** Fills are contiguous. An offset that is never written holds
 `CEW_g`, and every reader of `g`, at that offset indefinitely. An enrichment job must
@@ -1700,7 +1703,7 @@ below.
 | `VARIANT` columns | Unshredded in the default group and in an appended group, with column and field projections; shredded in the default group with hints translated to base-row positions | `ColumnGroupVariantITCase` (2), `ColumnGroupFetchPlanTest` (3) |
 | End to end | Partitioned table at replication factor 3; two groups read alone and together with one lagging; wide group read across many fetches with seeks | `ColumnGroupITCase` |
 
-Test results: 83 column-group tests in the server module and 72 in the
+Test results: 83 column-group tests in the server module and 74 in the
 client module pass, as do the existing suites around the changed code (`ReplicaManagerTest`,
 `AdjustIsrTest`, `LogTabletTest`, `LocalLogTest`, `RemoteLogManagerTest`, `RemoteLogITCase`,
 `ReplicaFetcherITCase`, the scanner suites and others).
@@ -1721,7 +1724,8 @@ The merge changed the POC in these ways:
   the POC translates them to base-row positions for default-group columns (see *Other read
   paths*).
 - `ProduceLogColumns` carries the routing bucket count that upstream added for partitions
-  with different bucket counts.
+  with different bucket counts. A request rejected on that count is sent once more after a
+  metadata refresh.
 - `ReplicaManager` exceeds the 3000-line file limit with the POC's hooks and has a
   checkstyle suppression in the POC.
 
@@ -1794,8 +1798,7 @@ The merge changed the POC in these ways:
   described and partly tested, not closed. The state in which a second failover loses served
   rows is not produced by any test.
 - Not covered by a test: the server pruning shredded children on a table with column
-  groups (a client cannot observe it); the writer's metadata refresh after a rejected
-  routing count; column groups with consumer-group offset resets; flush failure isolation, an old server ignoring the held offsets,
+  groups (a client cannot observe it); column groups with consumer-group offset resets; flush failure isolation, an old server ignoring the held offsets,
   a filter over more than 16 fully filtered segments, a filter with base rows in remote
   storage.
 

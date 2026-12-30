@@ -72,11 +72,12 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   a wrong count, or none once the table's bucket count was changed, is answered with
   `INVALID_BUCKET_ROUTING` for that bucket and the other buckets of the request are applied.
   `ColumnGroupWriter` fills the count from the cluster metadata and fetches the metadata first
-  when it has no count for the table or partition. A rejected request is not sent again: a base
+  when it has no count for the table or partition. A rejected request applied nothing and is sent once more: a base
   append that is rejected recomputes the bucket of its rows, but here the caller named the
-  bucket as part of the position of the rows, so the error is surfaced
-  (`InvalidBucketRoutingException`) and the writer fetches the metadata again before its next
-  request for that table or partition. `listOffsets` with a column group is checked by the
+  bucket as part of the position of the rows, so the writer fetches the metadata again and
+  sends the same request with the refreshed count. A second rejection is surfaced
+  (`InvalidBucketRoutingException`). The resend runs on the common pool, as the refresh
+  blocks. `listOffsets` with a column group is checked by the
   request-level count of a plain `listOffsets` (the check runs before the group is looked at;
   there is no client API for it yet), and a reader's fetch carries the count per bucket as for
   any table.
@@ -340,9 +341,7 @@ not fail with `DiskWriteLockedException` on a disk that is more than 85% full.
   base rows received does not include rows read from remote segments.
 - Shredding of VARIANT columns that live in a column group, and pruning of anything in a group
   batch by Variant field hints.
-- `ColumnGroupWriter` does not retry a request rejected with `INVALID_BUCKET_ROUTING`, and its
-  handling of that error (metadata fetched again before the next request) has no test of its
-  own. `listOffsets` with a column group has no client API.
+- `listOffsets` with a column group has no client API.
 - Projection of a subset of a group's columns on the server (all group columns are shipped; the
   client selects) and Arrow-batch polling on projections touching groups.
 

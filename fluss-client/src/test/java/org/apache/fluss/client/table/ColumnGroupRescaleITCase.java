@@ -17,18 +17,25 @@
 
 package org.apache.fluss.client.table;
 
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.admin.OffsetSpec;
+import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.write.ColumnGroupWriter;
+import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
@@ -52,6 +59,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -192,6 +200,154 @@ class ColumnGroupRescaleITCase extends ClientToServerITCaseBase {
             assertThat(accepted.hasErrorCode() ? accepted.getErrorCode() : Errors.NONE.code())
                     .isNotEqualTo(Errors.INVALID_BUCKET_ROUTING.code());
         }
+    }
+
+    @Test
+    void testWriterRefreshesAStaleBucketCountAndSendsTheRequestOnceMore() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_cg_rescale", "stale_count");
+        List<PartitionInfo> partitions = createRescaledTable(tablePath);
+
+        try (Table table = conn.getTable(tablePath)) {
+            Map.Entry<TableBucket, List<ScanRecord>> bucketRows = writeBaseRows(table, partitions);
+            TableBucket bucket = bucketRows.getKey();
+            List<InternalRow> geo = geoRows(bucket, bucketRows.getValue());
+
+            AtomicInteger refreshes = new AtomicInteger();
+            MetadataUpdater real = ((FlussConnection) conn).getMetadataUpdater();
+            MetadataUpdater stale =
+                    new StaleBucketCountMetadataUpdater(real, bucket, refreshes, true);
+            try (ColumnGroupWriter writer =
+                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf, -1)) {
+                // the first request carries the wrong count and is rejected; the writer fetches
+                // the metadata again and the same request is then applied
+                assertThat(
+                                writer.appendColumns(GROUP, bucket, 0L, geo)
+                                        .get(30, TimeUnit.SECONDS)
+                                        .getLogEndOffset())
+                        .isEqualTo(geo.size());
+                assertThat(refreshes).hasValue(1);
+            }
+        }
+    }
+
+    @Test
+    void testWriterFailsWhenTheBucketCountIsRejectedAgain() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_cg_rescale", "rejected_twice");
+        List<PartitionInfo> partitions = createRescaledTable(tablePath);
+
+        try (Table table = conn.getTable(tablePath)) {
+            Map.Entry<TableBucket, List<ScanRecord>> bucketRows = writeBaseRows(table, partitions);
+            TableBucket bucket = bucketRows.getKey();
+            List<InternalRow> geo = geoRows(bucket, bucketRows.getValue());
+
+            AtomicInteger refreshes = new AtomicInteger();
+            MetadataUpdater real = ((FlussConnection) conn).getMetadataUpdater();
+            // a refresh that does not correct the count
+            MetadataUpdater stale =
+                    new StaleBucketCountMetadataUpdater(real, bucket, refreshes, false);
+            try (ColumnGroupWriter writer =
+                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf, -1)) {
+                assertThatThrownBy(
+                                () ->
+                                        writer.appendColumns(GROUP, bucket, 0L, geo)
+                                                .get(30, TimeUnit.SECONDS))
+                        .hasRootCauseInstanceOf(InvalidBucketRoutingException.class);
+                // sent once more, not again and again
+                assertThat(refreshes).hasValue(1);
+            }
+
+            // neither rejected request applied anything: the group still starts at offset 0
+            assertThat(
+                            table.newAppend()
+                                    .createWriter()
+                                    .appendColumns(GROUP, bucket, 0L, geo)
+                                    .get(30, TimeUnit.SECONDS)
+                                    .getLogEndOffset())
+                    .isEqualTo(geo.size());
+        }
+    }
+
+    /**
+     * Client metadata with the bucket count of the other layout for the table or partition of one
+     * bucket, as a client would have it that missed a change. Everything else is the metadata of
+     * {@code real}.
+     */
+    private static final class StaleBucketCountMetadataUpdater extends MetadataUpdater {
+        private final MetadataUpdater real;
+        private final AtomicInteger refreshes;
+        private final boolean refreshCorrects;
+
+        StaleBucketCountMetadataUpdater(
+                MetadataUpdater real,
+                TableBucket bucket,
+                AtomicInteger refreshes,
+                boolean refreshCorrects) {
+            super(null, new Configuration(), withOtherBucketCount(real.getCluster(), bucket));
+            this.real = real;
+            this.refreshes = refreshes;
+            this.refreshCorrects = refreshCorrects;
+        }
+
+        @Override
+        public void updateTableOrPartitionMetadata(
+                TablePath tablePath, @Nullable Long partitionId) {
+            refreshes.incrementAndGet();
+            if (refreshCorrects) {
+                real.updateTableOrPartitionMetadata(tablePath, partitionId);
+                cluster = real.getCluster();
+            }
+        }
+
+        @Override
+        public TabletServerGateway newTabletServerClientForNode(ServerNode serverNode) {
+            return real.newTabletServerClientForNode(serverNode);
+        }
+
+        private static Cluster withOtherBucketCount(Cluster cluster, TableBucket bucket) {
+            TableOrPartition tableOrPartition =
+                    TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId());
+            Map<TableOrPartition, Integer> counts =
+                    new HashMap<>(cluster.getBucketCountByTableOrPartition());
+            int count = cluster.getBucketCountOrElseThrow(tableOrPartition);
+            counts.put(tableOrPartition, count == OLD_BUCKET_NUM ? NEW_BUCKET_NUM : OLD_BUCKET_NUM);
+            return new Cluster(
+                    cluster.getAliveTabletServers(),
+                    cluster.getCoordinatorServer(),
+                    cluster.getBucketLocationsByPath(),
+                    cluster.getTableIdByPath(),
+                    cluster.getPartitionIdByPath(),
+                    counts,
+                    cluster.getBucketCountEpochByTableId(),
+                    cluster.getIndexMetadataById(),
+                    cluster.getIndexBucketLocationsById());
+        }
+    }
+
+    /** Appends base rows to every partition and returns one bucket with its rows. */
+    private Map.Entry<TableBucket, List<ScanRecord>> writeBaseRows(
+            Table table, List<PartitionInfo> partitions) throws Exception {
+        AppendWriter writer = table.newAppend().createWriter();
+        for (PartitionInfo partition : partitions) {
+            for (int i = 0; i < ROWS_PER_PARTITION; i++) {
+                writer.append(row(i, "name" + i, partition.getPartitionName(), null));
+            }
+        }
+        writer.flush();
+        try (LogScanner scanner = createLogScanner(table, new int[] {0})) {
+            subscribeAllBuckets(scanner, partitions);
+            return pollByBucket(scanner, partitions.size() * ROWS_PER_PARTITION)
+                    .entrySet()
+                    .iterator()
+                    .next();
+        }
+    }
+
+    private static List<InternalRow> geoRows(TableBucket bucket, List<ScanRecord> baseRows) {
+        List<InternalRow> geo = new ArrayList<>();
+        for (ScanRecord record : baseRows) {
+            geo.add(row(geo(bucket, record.getRow().getInt(0))));
+        }
+        return geo;
     }
 
     @Test
