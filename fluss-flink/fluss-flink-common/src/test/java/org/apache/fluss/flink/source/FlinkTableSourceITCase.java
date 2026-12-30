@@ -20,20 +20,32 @@ package org.apache.fluss.flink.source;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConfigException;
+import org.apache.fluss.flink.source.lookup.FlussLookupInputPartitioner;
+import org.apache.fluss.flink.source.lookup.LookupNormalizer;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.apache.commons.lang3.RandomUtils;
+import org.apache.flink.api.common.functions.RichMapFunction;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.api.java.typeutils.RowTypeInfo;
@@ -42,10 +54,16 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.Schema;
+import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.api.config.ExecutionConfigOptions;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.test.util.AbstractTestBase;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -67,16 +85,21 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertQueryResultExactOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectBatchRows;
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
+import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRows;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRowsToPartition;
@@ -85,6 +108,8 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** IT case for using flink sql to read fluss table. */
 abstract class FlinkTableSourceITCase extends AbstractTestBase {
@@ -105,6 +130,12 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
     static final String CATALOG_NAME = "testcatalog";
     static final String DEFAULT_DB = "defaultdb";
+    private final TestTableNames tableNames = new TestTableNames();
+
+    private final String scopedCombinedFiltersTable =
+            tableNames.tableName("combined_filters_table");
+    private final String scopedWatermarkUpdates = tableNames.tableName("watermark_updates");
+
     protected StreamExecutionEnvironment execEnv;
     protected StreamTableEnvironment tEnv;
     protected static Connection conn;
@@ -212,10 +243,138 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
         assertQueryResultExactOrder(tEnv, "select * from non_pk_table_test", expected);
     }
 
+    @Test
+    @MultiVersionTest
+    void testCommitOffsetsOnCheckpoint() throws Exception {
+        String tableName = tableNames.tableName("commit_offsets_on_checkpoint");
+        String groupId = tableName;
+        tEnv.executeSql(
+                String.format(
+                        "create table %s (id int, name varchar) with ("
+                                + "'bucket.num' = '1', "
+                                + "'client.consumer.group.id' = '%s', "
+                                + "'client.consumer.auto-commit.interval' = '0ms')",
+                        tableName, groupId));
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        TableBucket bucket = new TableBucket(admin.getTableInfo(tablePath).get().getTableId(), 0);
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(admin.listConsumerGroupOffsets(groupId))
+                                .succeedsWithin(Duration.ofSeconds(10))
+                                .isEqualTo(Collections.emptyMap()));
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(
+                                        admin.alterConsumerGroupOffsets(
+                                                        groupId,
+                                                        Collections.singletonMap(
+                                                                bucket, new OffsetMetadata(0L)))
+                                                .all())
+                                .succeedsWithin(Duration.ofSeconds(10)));
+        writeRows(conn, tablePath, Arrays.asList(row(1, "one"), row(2, "two")), true);
+
+        execEnv.enableCheckpointing(100);
+        try (CloseableIterator<Row> results =
+                tEnv.executeSql("select * from " + tableName).collect()) {
+            assertThat(collectRowsWithTimeout(results, 2, false))
+                    .containsExactly("+I[1, one]", "+I[2, two]");
+            retry(
+                    Duration.ofMinutes(1),
+                    () ->
+                            assertThat(
+                                            admin.listConsumerGroupOffsets(
+                                                    groupId, Collections.singleton(bucket)))
+                                    .succeedsWithin(Duration.ofSeconds(10))
+                                    .isEqualTo(
+                                            Collections.singletonMap(
+                                                    bucket, new OffsetMetadata(2L))));
+        }
+
+        // Start a fresh job from the committed group offset, without restoring Flink state.
+        writeRows(conn, tablePath, Collections.singletonList(row(3, "three")), true);
+        try (CloseableIterator<Row> resumedResults =
+                tEnv.executeSql(
+                                "select * from "
+                                        + tableName
+                                        + " /*+ OPTIONS('scan.startup.mode' = 'group-offsets') */")
+                        .collect()) {
+            assertThat(collectRowsWithTimeout(resumedResults, 1, false))
+                    .containsExactly("+I[3, three]");
+        }
+    }
+
+    @Test
+    @MultiVersionTest
+    void testBatchQueryDoesNotUpdateConsumerGroupOffsets() throws Exception {
+        String tableName = tableNames.tableName("batch_query_group_offsets");
+        String groupId = tableName;
+        tEnv.executeSql(
+                String.format(
+                        "create table %s (id int, name varchar) with ("
+                                + "'bucket.num' = '1', "
+                                + "'client.consumer.group.id' = '%s', "
+                                + "'client.consumer.auto-commit.enabled' = 'true', "
+                                + "'client.consumer.auto-commit.interval' = '1ms')",
+                        tableName, groupId));
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        TableBucket bucket = new TableBucket(admin.getTableInfo(tablePath).get().getTableId(), 0);
+        // The consumer group coordinator leadership may still be installing when the test
+        // starts, so wait for readiness before altering and reading group offsets.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(admin.listConsumerGroupOffsets(groupId))
+                                .succeedsWithin(Duration.ofSeconds(10))
+                                .isEqualTo(Collections.emptyMap()));
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(
+                                        admin.alterConsumerGroupOffsets(
+                                                        groupId,
+                                                        Collections.singletonMap(
+                                                                bucket, new OffsetMetadata(0L)))
+                                                .all())
+                                .succeedsWithin(Duration.ofSeconds(10)));
+        writeRows(conn, tablePath, Arrays.asList(row(1, "one"), row(2, "two")), true);
+
+        // The runtime mode cannot be changed after a TableEnvironment is created, so use a
+        // separate batch environment that points at the same Fluss catalog.
+        TableEnvironment batchEnv = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+        batchEnv.executeSql(
+                String.format(
+                        "create catalog %s with ('type' = 'fluss', '%s' = '%s')",
+                        CATALOG_NAME, ConfigOptions.BOOTSTRAP_SERVERS.key(), bootstrapServers));
+        batchEnv.executeSql("use catalog " + CATALOG_NAME);
+        batchEnv.useDatabase(DEFAULT_DB);
+        try (CloseableIterator<Row> results =
+                batchEnv.executeSql(
+                                "select * from "
+                                        + tableName
+                                        + " /*+ OPTIONS('scan.startup.mode' = 'group-offsets') */")
+                        .collect()) {
+            // Drain the bounded result so the job finishes and any wrongly enabled auto-commit
+            // gets a chance to run before we assert that the committed offset is unchanged.
+            assertThat(collectBatchRows(results)).containsExactly("+I[1, one]", "+I[2, two]");
+        }
+
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(
+                                        admin.listConsumerGroupOffsets(
+                                                groupId, Collections.singleton(bucket)))
+                                .succeedsWithin(Duration.ofSeconds(10))
+                                .isEqualTo(
+                                        Collections.singletonMap(bucket, new OffsetMetadata(0L))));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"ARROW", "INDEXED"})
     void testAppendTableProjectPushDown(String logFormat) throws Exception {
-        String tableName = "append_table_project_push_down_" + logFormat;
+        String tableName = tableNames.tableName("append_table_project_push_down_" + logFormat);
         tEnv.executeSql(
                 String.format(
                         "create table %s (a int, b varchar, c bigint, d int, e int, f bigint) with"
@@ -265,7 +424,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     void testTableProjectPushDown(String mode) throws Exception {
         boolean isPkTable = mode.startsWith("PK");
         boolean testPkLog = mode.equals("PK_LOG");
-        String tableName = "table_" + mode;
+        String tableName = tableNames.tableName("table_" + mode);
         String pkDDL = isPkTable ? ", primary key (a) not enforced" : "";
         tEnv.executeSql(
                 String.format(
@@ -325,6 +484,149 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
         int expectRecords = expected.size();
         List<String> actual = collectRowsWithTimeout(rowIter, expectRecords);
         assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ARROW", "COMPACTED"})
+    void testFilterUnchangedUpdatesWithAndWithoutProjection(String logFormat) throws Exception {
+        String tableName = tableNames.tableName("projected_updates");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (a INT PRIMARY KEY NOT ENFORCED, b MAP<BYTES, INT>, c INT) WITH ("
+                        + "'bucket.num' = '1', 'table.log.format' = '"
+                        + logFormat
+                        + "')");
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        GenericMap oneEntry = GenericMap.of(new byte[] {1}, 10);
+        GenericMap twoEntries = GenericMap.of(new byte[] {1}, 10, new byte[] {2}, 20);
+        writeRows(
+                conn,
+                tablePath,
+                Arrays.asList(
+                        row(1, oneEntry, 10),
+                        row(1, oneEntry, 10),
+                        row(1, oneEntry, 20),
+                        row(1, null, 30),
+                        row(1, null, 40),
+                        row(1, twoEntries, 50),
+                        row(1, twoEntries, 60)),
+                false);
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.delete(row(1, twoEntries, 60));
+            writer.flush();
+        }
+        String source =
+                tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                        + "'scan.bounded.mode' = 'latest-offset', "
+                        + "'scan.filter-unchanged-row.enabled' = 'true', "
+                        + "'client.scanner.log.max-poll-records' = '1') */";
+        try (CloseableIterator<Row> rows =
+                tEnv.executeSql("SELECT CARDINALITY(b), a FROM " + source).collect()) {
+            assertThat(collectBatchRows(rows))
+                    .containsExactly(
+                            "+I[1, 1]",
+                            "-U[1, 1]",
+                            "+U[null, 1]",
+                            "-U[null, 1]",
+                            "+U[2, 1]",
+                            "-D[2, 1]");
+        }
+
+        // Reading all columns must retain changes to c but skip the identical update.
+        try (CloseableIterator<Row> rows = tEnv.executeSql("SELECT * FROM " + source).collect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .extracting(Row::getKind, row -> row.getField(2))
+                    .containsExactly(
+                            tuple(RowKind.INSERT, 10),
+                            tuple(RowKind.UPDATE_BEFORE, 10),
+                            tuple(RowKind.UPDATE_AFTER, 20),
+                            tuple(RowKind.UPDATE_BEFORE, 20),
+                            tuple(RowKind.UPDATE_AFTER, 30),
+                            tuple(RowKind.UPDATE_BEFORE, 30),
+                            tuple(RowKind.UPDATE_AFTER, 40),
+                            tuple(RowKind.UPDATE_BEFORE, 40),
+                            tuple(RowKind.UPDATE_AFTER, 50),
+                            tuple(RowKind.UPDATE_BEFORE, 50),
+                            tuple(RowKind.UPDATE_AFTER, 60),
+                            tuple(RowKind.DELETE, 60));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ARROW", "COMPACTED"})
+    void testFilterUnchangedUpdatesWhenColumnAddedAfterPlanning(String logFormat) throws Exception {
+        String tableName = tableNames.tableName("evolved_updates");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (id INT PRIMARY KEY NOT ENFORCED, name STRING) WITH ("
+                        + "'bucket.num' = '1', 'table.log.format' = '"
+                        + logFormat
+                        + "')");
+        String query =
+                "SELECT * FROM "
+                        + tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                        + "'scan.bounded.mode' = 'latest-offset', "
+                        + "'scan.filter-unchanged-row.enabled' = 'true') */";
+
+        // Plan SELECT * with two columns, but open the reader after the third column is added.
+        DataStream<Row> stream = tEnv.toChangelogStream(tEnv.sqlQuery(query));
+        tEnv.executeSql("ALTER TABLE " + tableName + " ADD age INT").await();
+        writeRows(
+                conn,
+                TablePath.of(DEFAULT_DB, tableName),
+                Arrays.asList(row(1, "v1", 10), row(1, "v1", 20), row(1, "v2", 20)),
+                false);
+
+        assertThat(collectRowsUntilEndWithTimeout(stream.executeAndCollect()))
+                .containsExactly("+I[1, v1]", "-U[1, v1]", "+U[1, v2]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testProjectedUpdatesWithPushedDownWatermark(boolean skipUnchangedUpdates)
+            throws Exception {
+        tEnv.executeSql(
+                ("CREATE TABLE "
+                        + scopedWatermarkUpdates
+                        + " (id INT PRIMARY KEY NOT ENFORCED, ts TIMESTAMP(3), "
+                        + "v INT, WATERMARK FOR ts AS ts) WITH ('bucket.num' = '1')"));
+        LocalDateTime ts = LocalDateTime.of(2025, 1, 1, 12, 0);
+        TimestampNtz timestamp = TimestampNtz.fromLocalDateTime(ts);
+        writeRows(
+                conn,
+                TablePath.of(DEFAULT_DB, scopedWatermarkUpdates),
+                Arrays.asList(
+                        row(1, timestamp, 10),
+                        row(1, timestamp, 20),
+                        row(1, TimestampNtz.fromLocalDateTime(ts.plusMinutes(1)), 20)),
+                false);
+        String query =
+                ("SELECT id, ts FROM "
+                                + scopedWatermarkUpdates
+                                + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                                + "'scan.bounded.mode' = 'latest-offset'")
+                        + (skipUnchangedUpdates
+                                ? ", 'scan.filter-unchanged-row.enabled' = 'true'"
+                                : "")
+                        + ") */";
+        assertThat(tEnv.explainSql(query)).contains("watermark=[");
+        List<String> expected = new ArrayList<>();
+        expected.add("+I[1, " + ts + "]");
+        if (!skipUnchangedUpdates) {
+            expected.add("-U[1, " + ts + "]");
+            expected.add("+U[1, " + ts + "]");
+        }
+        expected.add("-U[1, " + ts + "]");
+        expected.add("+U[1, " + ts.plusMinutes(1) + "]");
+        try (CloseableIterator<Row> rows = tEnv.executeSql(query).collect()) {
+            assertThat(collectBatchRows(rows)).containsExactlyElementsOf(expected);
+        }
     }
 
     @Test
@@ -431,7 +733,8 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testReadLogTableWithDifferentScanStartupMode(boolean isPartitioned) throws Exception {
-        String tableName = "tab1_" + (isPartitioned ? "partitioned" : "non_partitioned");
+        String tableName =
+                tableNames.tableName("tab1_" + (isPartitioned ? "partitioned" : "non_partitioned"));
         String partitionName = null;
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         if (!isPartitioned) {
@@ -566,7 +869,9 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     void testReadKvTableWithEarliestAndTimestampScanStartupMode(String mode, boolean isPartitioned)
             throws Exception {
         long timestamp = CLOCK.milliseconds();
-        String tableName = mode + "_test_" + (isPartitioned ? "partitioned" : "non_partitioned");
+        String tableName =
+                tableNames.tableName(
+                        mode + "_test_" + (isPartitioned ? "partitioned" : "non_partitioned"));
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         String partitionName = null;
         if (!isPartitioned) {
@@ -633,7 +938,9 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testReadPrimaryKeyPartitionedTable(boolean isAutoPartition) throws Exception {
-        String tableName = "read_primary_key_partitioned_table" + (isAutoPartition ? "_auto" : "");
+        String tableName =
+                tableNames.tableName(
+                        "read_primary_key_partitioned_table" + (isAutoPartition ? "_auto" : ""));
         String createTableDdl;
         if (isAutoPartition) {
             createTableDdl =
@@ -833,6 +1140,81 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                 Arguments.of(Caching.DISABLE_CACHE, true));
     }
 
+    private static Stream<Arguments> secondaryIndexLookupArgs() {
+        return Stream.of(
+                Arguments.of(Caching.DISABLE_CACHE, false, IndexVisibility.SYNC),
+                Arguments.of(Caching.DISABLE_CACHE, true, IndexVisibility.SYNC),
+                Arguments.of(Caching.ENABLE_CACHE, false, IndexVisibility.SYNC),
+                Arguments.of(Caching.ENABLE_CACHE, true, IndexVisibility.SYNC),
+                Arguments.of(Caching.DISABLE_CACHE, false, IndexVisibility.ASYNC));
+    }
+
+    @ParameterizedTest
+    @MultiVersionTest
+    @MethodSource("secondaryIndexLookupArgs")
+    void testSecondaryIndexJoin(Caching caching, boolean async, IndexVisibility visibility)
+            throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "indexed_orders");
+        org.apache.fluss.metadata.Schema schema =
+                org.apache.fluss.metadata.Schema.newBuilder()
+                        .column("id", org.apache.fluss.types.DataTypes.INT())
+                        .column("region", org.apache.fluss.types.DataTypes.INT())
+                        .column("user_id", org.apache.fluss.types.DataTypes.INT())
+                        .column("status_id", org.apache.fluss.types.DataTypes.INT())
+                        .primaryKey("id")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Arrays.asList("user_id", "region"),
+                                visibility,
+                                null)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "id")
+                        .customProperty("lookup.async", Boolean.toString(async));
+        if (visibility == IndexVisibility.ASYNC) {
+            builder.customProperty("lookup.allow-async-index", "true");
+        }
+        if (caching == Caching.ENABLE_CACHE) {
+            builder.customProperty("lookup.cache", "PARTIAL")
+                    .customProperty("lookup.partial-cache.max-rows", "1000")
+                    .customProperty("lookup.partial-cache.expire-after-write", "10min");
+        }
+        createTableWithIndexes(FLUSS_CLUSTER_EXTENSION, path, builder.build());
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            for (int id = 1; id <= 3; id++) {
+                writer.upsert(row(id, 7, 8, id == 3 ? 0 : 1)).get();
+            }
+        }
+        if (visibility == IndexVisibility.ASYNC) {
+            long mainId = admin.getTableInfo(path).get().getTableId();
+            Replica mainReplica =
+                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(mainId, 0));
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(mainReplica.getAllIndexAckedOffset())
+                                    .isEqualTo(mainReplica.getLogHighWatermark()));
+        }
+
+        tEnv.executeSql(
+                "CREATE TEMPORARY VIEW probes AS SELECT *, PROCTIME() AS proc "
+                        + "FROM (VALUES (7, 8, 1), (7, 9, 1)) AS t(r, u, s)");
+        String query =
+                "SELECT p.u, d.id FROM probes p LEFT JOIN `"
+                        + path.getTableName()
+                        + "` FOR SYSTEM_TIME AS OF p.proc AS d "
+                        + "ON d.region = p.r AND d.user_id = p.u AND d.status_id = p.s";
+        try (CloseableIterator<Row> rows = tEnv.executeSql(query).collect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .containsExactlyInAnyOrder(Row.of(8, 1), Row.of(8, 2), Row.of(9, null));
+        }
+    }
+
     /** lookup table with one pk, one join condition. */
     @ParameterizedTest
     @MethodSource("lookupArgs")
@@ -848,6 +1230,121 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
         List<String> expected =
                 Arrays.asList("+I[1, 11, name1]", "+I[2, 2, name2]", "+I[3, 33, name3]");
         assertResultsIgnoreOrder(collected, expected, true);
+    }
+
+    @ParameterizedTest(name = "bucket.num={0}")
+    @MultiVersionTest
+    @ValueSource(ints = {1, 3, 8, 10})
+    void testLookupCustomShuffle(int numBuckets) throws Exception {
+        assumeThat(supportsLookupCustomShuffle()).isTrue();
+
+        int parallelism = 4;
+        int numLookupKeys = 100;
+        String dim = "lookup_shuffle_" + numBuckets + "_" + RandomUtils.nextInt();
+        tEnv.executeSql(
+                String.format(
+                        "CREATE TABLE %s ("
+                                + " id INT NOT NULL,"
+                                + " name STRING,"
+                                + " PRIMARY KEY (id) NOT ENFORCED"
+                                + ") WITH ("
+                                + " 'bucket.num' = '%d',"
+                                + " 'bucket.key' = 'id',"
+                                + " 'lookup.async' = 'false')",
+                        dim, numBuckets));
+        try (Table dimTable = conn.getTable(TablePath.of(DEFAULT_DB, dim))) {
+            UpsertWriter writer = dimTable.newUpsert().createWriter();
+            for (int id = 0; id < numLookupKeys; id++) {
+                writer.upsert(row(id, "name" + id));
+            }
+            writer.flush();
+        }
+
+        int numProbeRows = numLookupKeys * 2;
+        RowTypeInfo probeType =
+                new RowTypeInfo(
+                        new TypeInformation[] {Types.INT, Types.INT},
+                        new String[] {"id", "occurrence"});
+        DataStream<Row> probeStream =
+                execEnv.fromSequence(0, numProbeRows - 1)
+                        .setParallelism(parallelism)
+                        .map(value -> Row.of((int) (value / 2), (int) (value % 2)))
+                        .returns(probeType)
+                        .setParallelism(parallelism);
+        Schema probeSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("occurrence", DataTypes.INT())
+                        .columnByExpression("proc", "PROCTIME()")
+                        .build();
+        tEnv.createTemporaryView(
+                "lookup_shuffle_src", tEnv.fromDataStream(probeStream, probeSchema));
+
+        String query =
+                String.format(
+                        "SELECT /*+ LOOKUP('table' = 'h', 'shuffle' = 'true') */ "
+                                + "src.id, src.occurrence, h.name "
+                                + "FROM lookup_shuffle_src AS src JOIN %s "
+                                + "FOR SYSTEM_TIME AS OF src.proc AS h ON src.id = h.id",
+                        dim);
+
+        assertThat(tEnv.explainSql(query)).contains("shuffle=[true]");
+        RowTypeInfo taggedType =
+                new RowTypeInfo(
+                        new TypeInformation[] {Types.INT, Types.INT, Types.STRING, Types.INT},
+                        new String[] {"id", "occurrence", "name", "subtask"});
+        DataStream<Row> taggedResults =
+                tEnv.toChangelogStream(tEnv.sqlQuery(query))
+                        .forward()
+                        .map(new LookupSubtaskTagger())
+                        .returns(taggedType)
+                        .setParallelism(parallelism);
+
+        FlussLookupInputPartitioner expectedPartitioner = createLookupInputPartitioner(numBuckets);
+        Map<Integer, Integer> subtaskByLookupKey = new HashMap<>();
+        Map<Integer, Integer> subtaskByBucket = new HashMap<>();
+        Set<Integer> usedSubtasks = new HashSet<>();
+        int resultCount = 0;
+        try (CloseableIterator<Row> collected = taggedResults.executeAndCollect()) {
+            while (collected.hasNext()) {
+                Row result = collected.next();
+                int id = (Integer) result.getField(0);
+                int actualSubtask = (Integer) result.getField(3);
+                int expectedSubtask =
+                        expectedPartitioner.partition(GenericRowData.of(id), parallelism);
+
+                assertThat(result.getField(2)).isEqualTo("name" + id);
+                assertThat(actualSubtask)
+                        .as("id=%d, bucket.num=%d", id, numBuckets)
+                        .isEqualTo(expectedSubtask);
+                Integer previousSubtask = subtaskByLookupKey.putIfAbsent(id, actualSubtask);
+                if (previousSubtask != null) {
+                    assertThat(actualSubtask)
+                            .as("the same lookup key must remain on one subtask")
+                            .isEqualTo(previousSubtask);
+                }
+
+                if (numBuckets >= parallelism && numBuckets % parallelism == 0) {
+                    int bucketId = expectedPartitioner.partition(GenericRowData.of(id), numBuckets);
+                    Integer previousBucketSubtask =
+                            subtaskByBucket.putIfAbsent(bucketId, actualSubtask);
+                    if (previousBucketSubtask != null) {
+                        assertThat(actualSubtask)
+                                .as("all lookup keys in bucket %d must share a subtask", bucketId)
+                                .isEqualTo(previousBucketSubtask);
+                    }
+                    assertThat(actualSubtask).isEqualTo(bucketId % parallelism);
+                }
+
+                usedSubtasks.add(actualSubtask);
+                resultCount++;
+            }
+        }
+
+        assertThat(resultCount).isEqualTo(numProbeRows);
+        assertThat(usedSubtasks)
+                .as("bucket.num=%d should make all lookup subtasks usable", numBuckets)
+                .containsExactlyInAnyOrder(0, 1, 2, 3);
     }
 
     @ParameterizedTest
@@ -1114,17 +1611,173 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
         assertResultsIgnoreOrder(collected, expected, true);
     }
 
+    @ParameterizedTest
+    @MethodSource("lookupArgs")
+    void testPrefixLookupWithMultipleKeys(Caching caching, boolean async) throws Exception {
+        String dim =
+                prepareDimTableAndSourceTable(
+                        caching,
+                        async,
+                        new String[] {"name", "address", "id"},
+                        new String[] {"name"},
+                        null);
+        String dimJoinQuery =
+                String.format(
+                        "SELECT a, b, h.address FROM src JOIN %s FOR SYSTEM_TIME AS OF src.proc as h"
+                                + " ON src.b = h.name AND h.address = CONCAT('address', CAST(src.a AS STRING))",
+                        dim);
+
+        CloseableIterator<Row> collected = tEnv.executeSql(dimJoinQuery).collect();
+        List<String> expected = Arrays.asList("+I[1, name1, address1]", "+I[2, name2, address2]");
+        assertResultsIgnoreOrder(collected, expected, true);
+    }
+
     @Test
-    void testLookupFullCacheThrowException() {
+    @MultiVersionTest
+    void testLookupFullCacheWithoutCustomShuffleFailsPlanning() {
+        assumeThat(supportsLookupCustomShuffle()).isTrue();
         tEnv.executeSql(
-                "create table lookup_join_throw_table"
-                        + " (a int not null primary key not enforced, b varchar)"
-                        + " with ('lookup.cache' = 'FULL')");
-        // should throw exception
-        assertThatThrownBy(() -> tEnv.executeSql("select * from lookup_join_throw_table"))
-                .cause()
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessage("Full lookup caching is not supported yet.");
+                "CREATE TABLE lookup_full_without_shuffle ("
+                        + " id INT NOT NULL, name STRING, PRIMARY KEY (id) NOT ENFORCED"
+                        + ") WITH ('bucket.num' = '4', 'bucket.key' = 'id',"
+                        + " 'lookup.cache' = 'FULL')");
+        RowTypeInfo probeType =
+                new RowTypeInfo(new TypeInformation[] {Types.INT}, new String[] {"id"});
+        DataStream<Row> probeStream =
+                execEnv.fromElements(Row.of(1)).returns(probeType).setParallelism(1);
+        Schema probeSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .columnByExpression("proc", "PROCTIME()")
+                        .build();
+        tEnv.createTemporaryView(
+                "lookup_full_probe", tEnv.fromDataStream(probeStream, probeSchema));
+
+        assertThatThrownBy(
+                        () ->
+                                tEnv.explainSql(
+                                        "SELECT src.id, dim.name FROM lookup_full_probe AS src "
+                                                + "JOIN lookup_full_without_shuffle "
+                                                + "FOR SYSTEM_TIME AS OF src.proc AS dim "
+                                                + "ON src.id = dim.id"))
+                .hasStackTraceContaining("preferCustomShuffle=true");
+    }
+
+    @Test
+    @MultiVersionTest
+    void testLookupFullCacheWithBucketShuffle() throws Exception {
+        assumeThat(supportsLookupCustomShuffle()).isTrue();
+        int bucketCount = 3;
+        int parallelism = 4;
+        int numRows = 40;
+        String dim = "lookup_full_dim";
+        // Prune the middle column to exercise projection before converting lookup results.
+        tEnv.executeSql(
+                String.format(
+                        "CREATE TABLE %s ("
+                                + " id INT NOT NULL, unused_payload STRING, name STRING,"
+                                + " PRIMARY KEY (id) NOT ENFORCED"
+                                + ") WITH ('bucket.num' = '%d', 'bucket.key' = 'id',"
+                                + " 'lookup.cache' = 'FULL', 'lookup.async' = 'false')",
+                        dim, bucketCount));
+        try (Table dimTable = conn.getTable(TablePath.of(DEFAULT_DB, dim))) {
+            UpsertWriter writer = dimTable.newUpsert().createWriter();
+            for (int id = 0; id < numRows; id++) {
+                writer.upsert(row(id, "unused-" + id, "name" + id));
+            }
+            writer.flush();
+        }
+
+        RowTypeInfo probeType =
+                new RowTypeInfo(new TypeInformation[] {Types.INT}, new String[] {"id"});
+        DataStream<Row> probeStream =
+                execEnv.fromSequence(0, numRows - 1)
+                        .setParallelism(parallelism)
+                        .map(id -> Row.of(id.intValue()))
+                        .returns(probeType)
+                        .setParallelism(parallelism);
+        Schema probeSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .columnByExpression("proc", "PROCTIME()")
+                        .build();
+        tEnv.createTemporaryView(
+                "lookup_full_probe", tEnv.fromDataStream(probeStream, probeSchema));
+
+        String query =
+                String.format(
+                        "SELECT /*+ LOOKUP('table' = 'dim', 'shuffle' = 'true') */ "
+                                + "src.id, dim.name FROM lookup_full_probe AS src "
+                                + "JOIN %s FOR SYSTEM_TIME AS OF src.proc AS dim "
+                                + "ON src.id = dim.id",
+                        dim);
+        assertThat(tEnv.explainSql(query)).contains("shuffle=[true]");
+
+        List<String> expected = new ArrayList<>();
+        for (int id = 0; id < numRows; id++) {
+            expected.add("+I[" + id + ", name" + id + "]");
+        }
+        assertResultsIgnoreOrder(tEnv.executeSql(query).collect(), expected, true);
+    }
+
+    /** Full cache with a prefix lookup: join only on the bucket key of a composite primary key. */
+    @Test
+    @MultiVersionTest
+    void testLookupFullCachePrefixLookupWithBucketShuffle() throws Exception {
+        assumeThat(supportsLookupCustomShuffle()).isTrue();
+        int bucketCount = 3;
+        int parallelism = 4;
+        int numRows = 20;
+        String dim = "lookup_full_prefix_dim";
+        tEnv.executeSql(
+                String.format(
+                        "CREATE TABLE %s ("
+                                + " id INT NOT NULL, name STRING, PRIMARY KEY (id, name) NOT ENFORCED"
+                                + ") WITH ('bucket.num' = '%d', 'bucket.key' = 'id',"
+                                + " 'lookup.cache' = 'FULL', 'lookup.async' = 'false')",
+                        dim, bucketCount));
+        // two rows share the same bucket-key prefix (id) within the primary key (id, name)
+        try (Table dimTable = conn.getTable(TablePath.of(DEFAULT_DB, dim))) {
+            UpsertWriter writer = dimTable.newUpsert().createWriter();
+            for (int id = 0; id < numRows; id++) {
+                writer.upsert(row(id, "name" + id + "_a"));
+                writer.upsert(row(id, "name" + id + "_b"));
+            }
+            writer.flush();
+        }
+
+        RowTypeInfo probeType =
+                new RowTypeInfo(new TypeInformation[] {Types.INT}, new String[] {"id"});
+        DataStream<Row> probeStream =
+                execEnv.fromSequence(0, numRows - 1)
+                        .setParallelism(parallelism)
+                        .map(id -> Row.of(id.intValue()))
+                        .returns(probeType)
+                        .setParallelism(parallelism);
+        Schema probeSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .columnByExpression("proc", "PROCTIME()")
+                        .build();
+        tEnv.createTemporaryView(
+                "lookup_full_prefix_probe", tEnv.fromDataStream(probeStream, probeSchema));
+
+        // join only on the bucket-key prefix (id): every probe row matches two dim rows
+        String query =
+                String.format(
+                        "SELECT /*+ LOOKUP('table' = 'dim', 'shuffle' = 'true') */ "
+                                + "src.id, dim.name FROM lookup_full_prefix_probe AS src "
+                                + "JOIN %s FOR SYSTEM_TIME AS OF src.proc AS dim "
+                                + "ON src.id = dim.id",
+                        dim);
+        assertThat(tEnv.explainSql(query)).contains("shuffle=[true]");
+
+        List<String> expected = new ArrayList<>();
+        for (int id = 0; id < numRows; id++) {
+            expected.add("+I[" + id + ", name" + id + "_a]");
+            expected.add("+I[" + id + ", name" + id + "_b]");
+        }
+        assertResultsIgnoreOrder(tEnv.executeSql(query).collect(), expected, true);
     }
 
     @ParameterizedTest
@@ -1318,13 +1971,17 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                         + "and p_time=TIME '12:55:00' and p_ts_ntz=TIMESTAMP '2025-10-12 12:55:00.001' "
                         + "and p_ts_ltz=TO_TIMESTAMP_LTZ(4001, 3)";
         String plan = tEnv.explainSql(query);
-        assertThat(plan)
+        assertThat(withLowerCaseAnd(plan))
                 .contains(
                         "TableSourceScan(table=[[testcatalog, defaultdb, all_type_partitioned_table, "
                                 + "filter=[and(and(and(and(and(and(and(and(and(and(<(p_int, 11), "
                                 + "=(p_bigint, 99999:BIGINT)), =(p_bytes, X'4869':VARBINARY(2147483647))), "
                                 + "=(p_string, _UTF-16LE'hello':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\")), "
-                                + "=(p_float, 1.25E1:FLOAT)), =(p_double, 7.88E0:DOUBLE)), =(p_date, 2025-10-12)), "
+                                + "=(p_float, ")
+                // the FLOAT literal is printed as 1.25E1 before Flink 2.4 and as 12.5E0 since.
+                // TODO: assert the literal again when no longer support Flink versions before 2.4.
+                .contains(
+                        ":FLOAT)), =(p_double, 7.88E0:DOUBLE)), =(p_date, 2025-10-12)), "
                                 + "=(p_time, 12:55:00)), =(p_ts_ntz, 2025-10-12 12:55:00.001:TIMESTAMP(6))), "
                                 + "=(p_ts_ltz, 1970-01-01 00:00:04.001:TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))), NOT(p_bool))]]], "
                                 + "fields=[id, p_bool, p_int, p_bigint, p_bytes, p_string, p_float, p_double, p_date, p_time, p_ts_ntz, p_ts_ltz])")
@@ -1389,7 +2046,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
         String plan2 =
                 tEnv.explainSql("select * from multi_partitioned_table where c ='2025' and d ='3'");
-        assertThat(plan2)
+        assertThat(withLowerCaseAnd(plan2))
                 .contains(
                         "TableSourceScan(table=[[testcatalog, defaultdb, multi_partitioned_table, "
                                 + "filter=[and(=(c, _UTF-16LE'2025':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\"), "
@@ -1406,11 +2063,13 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     @Test
     void testStreamingReadWithCombinedFilters1() throws Exception {
         tEnv.executeSql(
-                "create table combined_filters_table"
-                        + " (a int not null, b varchar, c string, d int, primary key (a, c) NOT ENFORCED) partitioned by (c) ");
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "combined_filters_table");
-        tEnv.executeSql("alter table combined_filters_table add partition (c=2025)");
-        tEnv.executeSql("alter table combined_filters_table add partition (c=2026)");
+                ("create table "
+                        + scopedCombinedFiltersTable
+                        + ""
+                        + " (a int not null, b varchar, c string, d int, primary key (a, c) NOT ENFORCED) partitioned by (c) "));
+        TablePath tablePath = TablePath.of(DEFAULT_DB, scopedCombinedFiltersTable);
+        tEnv.executeSql(("alter table " + scopedCombinedFiltersTable + " add partition (c=2025)"));
+        tEnv.executeSql(("alter table " + scopedCombinedFiltersTable + " add partition (c=2026)"));
 
         List<InternalRow> rows = new ArrayList<>();
         List<String> expectedRowValues1 = new ArrayList<>();
@@ -1436,34 +2095,46 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
         String plan =
                 tEnv.explainSql(
-                        "select a,c,d from combined_filters_table where c ='2025' and d % 200 = 0");
+                        ("select a,c,d from "
+                                + scopedCombinedFiltersTable
+                                + " where c ='2025' and d % 200 = 0"));
         assertThat(plan)
                 .contains(
-                        "TableSourceScan(table=[[testcatalog, defaultdb, combined_filters_table, "
+                        ("TableSourceScan(table=[[testcatalog, defaultdb, "
+                                + scopedCombinedFiltersTable
+                                + ", "
                                 + "filter=[=(c, _UTF-16LE'2025':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\")], "
-                                + "project=[a, c, d]]], fields=[a, c, d])");
+                                + "project=[a, c, d]]], fields=[a, c, d])"));
 
         // test column filter, partition filter and flink runtime filter
         org.apache.flink.util.CloseableIterator<Row> rowIter =
                 tEnv.executeSql(
-                                "select a,c,d from combined_filters_table where c ='2025' and d % 200 = 0")
+                                ("select a,c,d from "
+                                        + scopedCombinedFiltersTable
+                                        + " where c ='2025' and d % 200 = 0"))
                         .collect();
 
         assertResultsIgnoreOrder(rowIter, expectedRowValues1, true);
 
         plan =
                 tEnv.explainSql(
-                        "select a,c,d from combined_filters_table where c ='2025' and d = 200");
+                        ("select a,c,d from "
+                                + scopedCombinedFiltersTable
+                                + " where c ='2025' and d = 200"));
         assertThat(plan)
                 .contains(
-                        "TableSourceScan(table=[[testcatalog, defaultdb, combined_filters_table, "
+                        ("TableSourceScan(table=[[testcatalog, defaultdb, "
+                                + scopedCombinedFiltersTable
+                                + ", "
                                 + "filter=[=(c, _UTF-16LE'2025':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\")], "
-                                + "project=[a, c, d]]], fields=[a, c, d])");
+                                + "project=[a, c, d]]], fields=[a, c, d])"));
 
         // test column filter, partition filter and flink runtime filter
         rowIter =
                 tEnv.executeSql(
-                                "select a,c,d from combined_filters_table where c ='2025' and d = 200")
+                                ("select a,c,d from "
+                                        + scopedCombinedFiltersTable
+                                        + " where c ='2025' and d = 200"))
                         .collect();
 
         assertResultsIgnoreOrder(rowIter, expectedRowValues2, true);
@@ -1490,12 +2161,14 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     @Test
     void testStreamingReadNonPKTableWithCombinedFilters() throws Exception {
         tEnv.executeSql(
-                "create table combined_filters_table"
+                ("create table "
+                        + scopedCombinedFiltersTable
+                        + ""
                         + " (a int not null, b varchar, c string, d int) partitioned by (c)"
-                        + " with ('table.statistics.columns' = 'd')");
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "combined_filters_table");
-        tEnv.executeSql("alter table combined_filters_table add partition (c=2025)");
-        tEnv.executeSql("alter table combined_filters_table add partition (c=2026)");
+                        + " with ('table.statistics.columns' = 'd')"));
+        TablePath tablePath = TablePath.of(DEFAULT_DB, scopedCombinedFiltersTable);
+        tEnv.executeSql(("alter table " + scopedCombinedFiltersTable + " add partition (c=2025)"));
+        tEnv.executeSql(("alter table " + scopedCombinedFiltersTable + " add partition (c=2026)"));
 
         List<InternalRow> rows = new ArrayList<>();
         List<String> expectedRowValues = new ArrayList<>();
@@ -1517,21 +2190,27 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
         String plan =
                 tEnv.explainSql(
-                        "select a,c,d from combined_filters_table where c ='2025' and d > 200");
+                        ("select a,c,d from "
+                                + scopedCombinedFiltersTable
+                                + " where c ='2025' and d > 200"));
 
         // assert both partition filter and record batch filter are pushed down
-        assertThat(plan)
+        assertThat(withLowerCaseAnd(plan))
                 .contains(
-                        "TableSourceScan(table=[[testcatalog, defaultdb, combined_filters_table, "
+                        ("TableSourceScan(table=[[testcatalog, defaultdb, "
+                                + scopedCombinedFiltersTable
+                                + ", "
                                 + "filter=[and(=(c, _UTF-16LE'2025':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\"), >(d, 200))], "
-                                + "project=[a, c, d]]], fields=[a, c, d])");
+                                + "project=[a, c, d]]], fields=[a, c, d])"));
         // assert predicates are still retained in the Calc operator (FLINK-38635 safety net)
         assertThat(plan).contains("where=");
 
         // test column filter, partition filter and flink runtime filter
         org.apache.flink.util.CloseableIterator<Row> rowIter =
                 tEnv.executeSql(
-                                "select a,c,d from combined_filters_table where c ='2025' and d > 200;")
+                                ("select a,c,d from "
+                                        + scopedCombinedFiltersTable
+                                        + " where c ='2025' and d > 200;"))
                         .collect();
 
         assertResultsIgnoreOrder(rowIter, expectedRowValues, true);
@@ -1739,7 +2418,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                 "select id, amount, region from alter_stats_test "
                         + "where amount >= 1000 and region = 'Beijing'";
         String plan3b = tEnv.explainSql(query3b);
-        assertThat(plan3b)
+        assertThat(withLowerCaseAnd(plan3b))
                 .contains(
                         "filter=[and(>=(amount, 1000), "
                                 + "=(region, _UTF-16LE'Beijing':VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\"))]");
@@ -1763,7 +2442,8 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                 "select id, amount from alter_stats_test "
                         + "where amount >= 500 and amount < 1500";
         String plan4 = tEnv.explainSql(query4);
-        assertThat(plan4).contains("filter=[and(>=(amount, 500), <(amount, 1500))]");
+        assertThat(withLowerCaseAnd(plan4))
+                .contains("filter=[and(>=(amount, 500), <(amount, 1500))]");
 
         List<String> expected4 = new ArrayList<>();
         // Phase 1 rows: amount in {500, 600, 700, 800, 900}
@@ -1861,7 +2541,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
         String query1 = "select * from partitioned_table_in where c in ('2025','2026')";
         String plan = tEnv.explainSql(query1);
-        assertThat(plan)
+        assertThat(withoutStringLiteralTypes(plan))
                 .contains(
                         "TableSourceScan(table=[[testcatalog, defaultdb, partitioned_table_in, filter=[OR(=(c, _UTF-16LE'2025'), =(c, _UTF-16LE'2026'))]]], fields=[a, b, c])");
 
@@ -1913,7 +2593,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
         String query1 =
                 "select a,c,d from combined_filters_table_in where c in ('2025','2026') and d % 200 = 0";
         String plan = tEnv.explainSql(query1);
-        assertThat(plan)
+        assertThat(withoutStringLiteralTypes(plan))
                 .contains(
                         "TableSourceScan(table=[[testcatalog, defaultdb, combined_filters_table_in, filter=[OR(=(c, _UTF-16LE'2025'), =(c, _UTF-16LE'2026'))], project=[a, c, d]]], fields=[a, c, d])");
 
@@ -2007,7 +2687,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                         + "    and (c in ('2026')  or d like '%1%') "
                         + "    and     b like '%v3%'";
         String plan = tEnv.explainSql(query);
-        assertThat(plan)
+        assertThat(withoutStringLiteralTypes(plan))
                 .contains(
                         "Calc(select=[3 AS a, b, c, d], where=[((a = 3) AND ((c = '2026') OR LIKE(d, '%1%')) AND LIKE(b, '%v3%'))])\n"
                                 + "+- TableSourceScan(table=[[testcatalog, defaultdb, partitioned_table_complex, filter=[OR(=(c, _UTF-16LE'2026'), LIKE(d, _UTF-16LE'%1%'))]]], fields=[a, b, c, d])");
@@ -2020,6 +2700,33 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     private enum Caching {
         ENABLE_CACHE,
         DISABLE_CACHE
+    }
+
+    protected boolean supportsLookupCustomShuffle() {
+        return false;
+    }
+
+    private static FlussLookupInputPartitioner createLookupInputPartitioner(int numBuckets) {
+        RowType lookupKeyType =
+                RowType.of(new LogicalType[] {new IntType(false)}, new String[] {"id"});
+        LookupNormalizer normalizer =
+                LookupNormalizer.createPrimaryKeyLookupNormalizer(new int[] {0}, lookupKeyType);
+        return new FlussLookupInputPartitioner(
+                normalizer, lookupKeyType, Collections.singletonList("id"), null, numBuckets);
+    }
+
+    private static class LookupSubtaskTagger extends RichMapFunction<Row, Row> {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Row map(Row value) {
+            return Row.of(
+                    value.getField(0),
+                    value.getField(1),
+                    value.getField(2),
+                    getRuntimeContext().getTaskInfo().getIndexOfThisSubtask());
+        }
     }
 
     /**
@@ -2205,5 +2912,24 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
             newValues[values.length] = partition;
             return row(newValues);
         }
+    }
+
+    /**
+     * Since Flink 2.4 (FLINK-40021), the conjunction of pushed-down filters is upper case.
+     *
+     * <p>TODO: remove this method when no longer support Flink versions before 2.4.
+     */
+    static String withLowerCaseAnd(String plan) {
+        return plan.replace("AND(", "and(");
+    }
+
+    /**
+     * Since Flink 2.4 (FLINK-36602), string literals of an IN list are printed with their type in
+     * the pushed-down filter; earlier versions print them without.
+     *
+     * <p>TODO: remove this method when no longer support Flink versions before 2.4.
+     */
+    private static String withoutStringLiteralTypes(String plan) {
+        return plan.replace(":VARCHAR(2147483647) CHARACTER SET \"UTF-16LE\"", "");
     }
 }

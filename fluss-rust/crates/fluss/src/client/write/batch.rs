@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::TableId;
 use crate::client::broadcast::{BatchWriteResult, BroadcastOnce};
 use crate::client::{Record, ResultHandle, WriteRecord};
 use crate::error::{Error, Result};
@@ -23,10 +22,11 @@ use crate::metadata::{KvFormat, PhysicalTablePath};
 use crate::record::kv::KvRecordBatchBuilder;
 use crate::record::{ArrowBatchConfig, MemoryLogRecordsArrowBuilder};
 use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
+use crate::{PartitionId, TableId};
 use bytes::Bytes;
 use std::cmp::max;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub struct InnerWriteBatch {
     batch_id: i64,
@@ -34,11 +34,17 @@ pub struct InnerWriteBatch {
     table_id: TableId,
     create_ms: i64,
     results: BroadcastOnce<BatchWriteResult>,
-    completed: AtomicBool,
     attempts: AtomicI32,
     drained_ms: i64,
     batch_sequence: i32,
     writer_id: i64,
+    /// The partition the batch sequence was assigned in, `None` for a non-partitioned table.
+    sequence_partition_id: Option<PartitionId>,
+    last_acked_sequence_at_send: i32,
+    /// The bucket count the bucket id was computed with, or 0 before routing sets it.
+    routing_bucket_count: i32,
+    /// True once a dispatched attempt may have been appended on the server.
+    has_uncertain_delivery: bool,
 }
 
 impl InnerWriteBatch {
@@ -54,11 +60,14 @@ impl InnerWriteBatch {
             table_id,
             create_ms,
             results: Default::default(),
-            completed: AtomicBool::new(false),
             attempts: AtomicI32::new(0),
             drained_ms: -1,
             batch_sequence: NO_BATCH_SEQUENCE,
             writer_id: NO_WRITER_ID,
+            sequence_partition_id: None,
+            last_acked_sequence_at_send: -1,
+            routing_bucket_count: 0,
+            has_uncertain_delivery: false,
         }
     }
 
@@ -87,15 +96,7 @@ impl InnerWriteBatch {
     }
 
     fn complete(&self, write_result: BatchWriteResult) -> bool {
-        if self
-            .completed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
-        self.results.broadcast(write_result);
-        true
+        self.results.try_broadcast(write_result)
     }
 
     fn drained(&mut self, now_ms: i64) {
@@ -119,7 +120,7 @@ impl InnerWriteBatch {
     }
 
     fn is_done(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
+        self.results.is_done()
     }
 }
 
@@ -243,6 +244,40 @@ impl WriteBatch {
         self.inner_batch().has_batch_sequence()
     }
 
+    /// Last acknowledged sequence for this bucket when the current attempt was sent.
+    pub(crate) fn last_acked_sequence_at_send(&self) -> i32 {
+        self.inner_batch().last_acked_sequence_at_send
+    }
+
+    /// Refreshes the acknowledged-sequence snapshot on every send, including retries.
+    pub(crate) fn set_last_acked_sequence_at_send(&mut self, sequence: i32) {
+        self.inner_batch_mut().last_acked_sequence_at_send = sequence;
+    }
+
+    pub(crate) fn sequence_partition_id(&self) -> Option<PartitionId> {
+        self.inner_batch().sequence_partition_id
+    }
+
+    pub(crate) fn set_sequence_partition_id(&mut self, partition_id: Option<PartitionId>) {
+        self.inner_batch_mut().sequence_partition_id = partition_id;
+    }
+
+    pub(crate) fn routing_bucket_count(&self) -> Option<i32> {
+        Some(self.inner_batch().routing_bucket_count).filter(|count| *count > 0)
+    }
+
+    pub(crate) fn set_routing_bucket_count(&mut self, bucket_count: i32) {
+        self.inner_batch_mut().routing_bucket_count = bucket_count;
+    }
+
+    pub(crate) fn has_uncertain_delivery(&self) -> bool {
+        self.inner_batch().has_uncertain_delivery
+    }
+
+    pub(crate) fn mark_uncertain_delivery(&mut self) {
+        self.inner_batch_mut().has_uncertain_delivery = true;
+    }
+
     pub fn set_writer_state(&mut self, writer_id: i64, batch_base_sequence: i32) {
         match self {
             WriteBatch::ArrowLog(batch) => batch.set_writer_state(writer_id, batch_base_sequence),
@@ -254,7 +289,6 @@ impl WriteBatch {
 pub struct ArrowLogWriteBatch {
     pub write_batch: InnerWriteBatch,
     pub(crate) arrow_builder: MemoryLogRecordsArrowBuilder,
-    built_records: Option<Bytes>,
 }
 
 impl ArrowLogWriteBatch {
@@ -270,7 +304,6 @@ impl ArrowLogWriteBatch {
         Ok(Self {
             write_batch: base,
             arrow_builder: MemoryLogRecordsArrowBuilder::new(config, to_append_record_batch)?,
-            built_records: None,
         })
     }
 
@@ -297,16 +330,10 @@ impl ArrowLogWriteBatch {
             .set_writer_state(writer_id, batch_base_sequence);
         self.write_batch.batch_sequence = batch_base_sequence;
         self.write_batch.writer_id = writer_id;
-        self.built_records = None;
     }
 
     pub fn build(&mut self) -> Result<Bytes> {
-        if let Some(bytes) = &self.built_records {
-            return Ok(bytes.clone());
-        }
-        let bytes = Bytes::from(self.arrow_builder.build()?);
-        self.built_records = Some(bytes.clone());
-        Ok(bytes)
+        self.arrow_builder.build_bytes()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -320,13 +347,7 @@ impl ArrowLogWriteBatch {
     /// Get an estimate of the number of bytes written to the underlying buffer.
     /// The returned value is exactly correct if the batch has been built.
     pub fn estimated_size_in_bytes(&self) -> usize {
-        if let Some(ref bytes) = self.built_records {
-            // Return actual size if already built
-            bytes.len()
-        } else {
-            // Delegate to arrow builder for estimated size
-            self.arrow_builder.estimated_size_in_bytes()
-        }
+        self.arrow_builder.estimated_size_in_bytes()
     }
 }
 
@@ -896,5 +917,110 @@ mod tests {
             appended2 > 500,
             "second batch should accept more records with updated ratio, got: {appended2}"
         );
+    }
+
+    #[test]
+    fn arrow_batch_retry_preserves_rows_and_updates_crc() -> Result<()> {
+        use crate::compression::{ArrowCompressionInfo, TABLE_LOG_ARROW_COMPRESSION_TYPE};
+        use crate::metadata::{DataField, DataTypes};
+        use crate::record::{LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1};
+        use crate::test_utils::build_table_info_with_columns;
+        use std::collections::HashMap;
+
+        let table = Arc::new(build_table_info_with_columns(
+            TablePath::new("db".to_string(), "tbl".to_string()),
+            1,
+            1,
+            vec![
+                DataField::new("id", DataTypes::int(), None),
+                DataField::new("name", DataTypes::string(), None),
+            ],
+        ));
+        for prebuilt in [false, true] {
+            for magic in [LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1] {
+                for codec in ["NONE", "LZ4_FRAME", "ZSTD"] {
+                    let mut config = uncompressed_config(table.get_row_type(), 4096);
+                    if magic == LOG_MAGIC_VALUE_V1 {
+                        config.stats_index_mapping = Some(vec![0]);
+                    }
+                    config.compression = ArrowCompressionInfo::from_conf(&HashMap::from([(
+                        TABLE_LOG_ARROW_COMPRESSION_TYPE.to_string(),
+                        codec.to_string(),
+                    )]))?;
+                    check_arrow_batch_retry(&table, config, prebuilt, magic)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_arrow_batch_retry(
+        table: &Arc<crate::metadata::TableInfo>,
+        config: ArrowBatchConfig,
+        prebuilt: bool,
+        magic: u8,
+    ) -> Result<()> {
+        use crate::record::{LogRecordBatch, RECORDS_COUNT_OFFSET, ReadContext, to_arrow_schema};
+        use crate::row::GenericRow;
+        use arrow::array::{Int32Array, RecordBatch, StringArray};
+
+        let path = Arc::new(PhysicalTablePath::of(Arc::new(table.table_path.clone())));
+        let schema = to_arrow_schema(table.get_row_type())?;
+        let expected = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7, 9])),
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            ],
+        )?;
+        let context = ReadContext::new(schema, Arc::new(table.get_row_type().clone()), false);
+        let mut batch = ArrowLogWriteBatch::new(1, path.clone(), 1, config, 0, prebuilt)?;
+        if prebuilt {
+            let record =
+                WriteRecord::for_append_record_batch(table.clone(), path, 1, expected.clone());
+            assert!(batch.try_append(&record)?.is_some());
+        } else {
+            for (id, name) in [(7, "alpha"), (9, "beta")] {
+                let mut row = GenericRow::new(2);
+                row.set_field(0, id);
+                row.set_field(1, name);
+                let record = WriteRecord::for_append(table.clone(), path.clone(), 1, &row);
+                assert!(batch.try_append(&record)?.is_some());
+            }
+        }
+
+        batch.set_writer_state(42, 1);
+        batch.close();
+        let original = batch.build()?;
+        let first = LogRecordBatch::new(original.clone());
+        first.ensure_valid()?;
+        assert_eq!(first.record_batch(&context)?, expected);
+
+        batch.set_writer_state(42, 0);
+        batch.set_writer_state(99, 0);
+        assert_eq!(batch.estimated_size_in_bytes(), original.len());
+        let bytes = batch.build()?;
+        assert_eq!((first.writer_id(), first.batch_sequence()), (42, 1));
+        assert_eq!(
+            &bytes[RECORDS_COUNT_OFFSET..],
+            &original[RECORDS_COUNT_OFFSET..]
+        );
+
+        let retry = LogRecordBatch::new(bytes.clone());
+        retry.ensure_valid()?;
+        assert_eq!(retry.magic(), magic);
+        assert_eq!((retry.writer_id(), retry.batch_sequence()), (99, 0));
+        assert_eq!(retry.record_count(), 2);
+        assert_eq!(retry.record_batch(&context)?, expected);
+
+        batch.set_writer_state(99, 0);
+        assert_eq!(batch.build()?.as_ptr(), bytes.as_ptr());
+
+        batch.set_writer_state(100, 0);
+        let reset = LogRecordBatch::new(batch.build()?);
+        reset.ensure_valid()?;
+        assert_eq!((reset.writer_id(), reset.batch_sequence()), (100, 0));
+        assert_eq!(reset.record_batch(&context)?, expected);
+        Ok(())
     }
 }

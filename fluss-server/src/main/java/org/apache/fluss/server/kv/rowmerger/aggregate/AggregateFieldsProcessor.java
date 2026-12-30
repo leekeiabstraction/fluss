@@ -17,14 +17,19 @@
 
 package org.apache.fluss.server.kv.rowmerger.aggregate;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
 
+import javax.annotation.Nullable;
+
 import java.util.BitSet;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Utility class for processing aggregated fields from old and new rows.
@@ -145,6 +150,39 @@ public final class AggregateFieldsProcessor {
             int targetIdx,
             RowEncoder encoder) {
         encoder.encodeField(targetIdx, fieldGetter.getFieldOrNull(oldRow));
+    }
+
+    /**
+     * Encodes the first row written for a key, passing the fields whose aggregator requires it
+     * through {@code agg(null, value)}.
+     *
+     * <p>For partial updates, non-target columns are set to null without invoking their
+     * aggregators.
+     *
+     * @param row the first row written for the key
+     * @param context context for the row schema
+     * @param targetPosBitSet target column positions in the input schema, or null for a full-row
+     *     write
+     * @param encoder the row encoder to encode results (should match context)
+     */
+    public static void aggregateFirstRow(
+            BinaryRow row,
+            AggregationContext context,
+            @Nullable BitSet targetPosBitSet,
+            RowEncoder encoder) {
+        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
+        FieldAggregator[] aggregators = context.getAggregators();
+        for (int idx = 0; idx < context.getFieldCount(); idx++) {
+            if (targetPosBitSet != null && !targetPosBitSet.get(idx)) {
+                encoder.encodeField(idx, null);
+                continue;
+            }
+            Object field = fieldGetters[idx].getFieldOrNull(row);
+            FieldAggregator aggregator = aggregators[idx];
+            encoder.encodeField(
+                    idx,
+                    aggregator.requiresAggOnFirstWrite() ? aggregator.agg(null, field) : field);
+        }
     }
 
     /**
@@ -381,5 +419,183 @@ public final class AggregateFieldsProcessor {
             }
         }
         return false;
+    }
+
+    /** Retracts from a missing key using a logical null accumulator for each value field. */
+    public static void retractFirstRow(
+            BinaryRow input,
+            AggregationContext inputContext,
+            AggregationContext targetContext,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        List<Schema.Column> columns = targetContext.getSchema().getColumns();
+        InternalRow.FieldGetter[] inputGetters = inputContext.getFieldGetters();
+        BitSet primaryKeyPositions = targetContext.getPrimaryKeyColsBitSet();
+        FieldAggregator[] aggregators = targetContext.getAggregators();
+        for (int position = 0; position < columns.size(); position++) {
+            int columnId = columns.get(position).getColumnId();
+            if (targetColumnIds != null && !targetColumnIds.get(columnId)) {
+                encodeRetractNull(position, targetContext, encoder);
+                continue;
+            }
+            int inputPosition = position;
+            if (inputContext != targetContext) {
+                Integer mappedPosition = inputContext.getFieldIndex(columnId);
+                if (mappedPosition == null) {
+                    encodeRetractNull(position, targetContext, encoder);
+                    continue;
+                }
+                inputPosition = mappedPosition;
+            }
+            Object field = inputGetters[inputPosition].getFieldOrNull(input);
+            if (primaryKeyPositions.get(position)) {
+                encoder.encodeField(position, field);
+            } else {
+                retractAndEncode(
+                        null, field, aggregators[position], position, encoder, targetContext);
+            }
+        }
+    }
+
+    /**
+     * Retracts participating fields against the target schema. Primary key and non-target values
+     * are kept, as are values whose fields are absent from the retract input schema.
+     */
+    public static boolean retractFieldsWithTargetSchema(
+            BinaryRow oldRow,
+            BinaryRow inputRow,
+            AggregationContext oldContext,
+            AggregationContext inputContext,
+            AggregationContext targetContext,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        if (targetContext == oldContext && targetContext == inputContext) {
+            return retractFieldsWithSameSchema(
+                    oldRow, inputRow, targetContext, targetColumnIds, encoder);
+        } else {
+            return retractFieldsByColumnId(
+                    oldRow,
+                    inputRow,
+                    oldContext,
+                    inputContext,
+                    targetContext,
+                    targetColumnIds,
+                    encoder);
+        }
+    }
+
+    private static boolean retractFieldsWithSameSchema(
+            BinaryRow oldRow,
+            BinaryRow inputRow,
+            AggregationContext context,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        InternalRow.FieldGetter[] fieldGetters = context.getFieldGetters();
+        FieldAggregator[] aggregators = context.getAggregators();
+        List<Schema.Column> columns = context.getSchema().getColumns();
+        BitSet primaryKeyPositions = context.getPrimaryKeyColsBitSet();
+        boolean changed = false;
+        for (int position = 0; position < context.getFieldCount(); position++) {
+            if (primaryKeyPositions.get(position)
+                    || (targetColumnIds != null
+                            && !targetColumnIds.get(columns.get(position).getColumnId()))) {
+                copyOldValueAndEncode(fieldGetters[position], oldRow, position, encoder);
+            } else {
+                if (retractAndEncode(
+                        fieldGetters[position].getFieldOrNull(oldRow),
+                        fieldGetters[position].getFieldOrNull(inputRow),
+                        aggregators[position],
+                        position,
+                        encoder,
+                        context)) {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static boolean retractFieldsByColumnId(
+            BinaryRow oldRow,
+            BinaryRow inputRow,
+            AggregationContext oldContext,
+            AggregationContext inputContext,
+            AggregationContext targetContext,
+            @Nullable BitSet targetColumnIds,
+            RowEncoder encoder) {
+        InternalRow.FieldGetter[] oldGetters = oldContext.getFieldGetters();
+        InternalRow.FieldGetter[] inputGetters = inputContext.getFieldGetters();
+        FieldAggregator[] aggregators = targetContext.getAggregators();
+        List<Schema.Column> columns = targetContext.getSchema().getColumns();
+        BitSet primaryKeyPositions = targetContext.getPrimaryKeyColsBitSet();
+        boolean changed = false;
+        for (int position = 0; position < columns.size(); position++) {
+            int columnId = columns.get(position).getColumnId();
+            Integer oldPosition = oldContext.getFieldIndex(columnId);
+            InternalRow.FieldGetter oldGetter =
+                    oldPosition == null ? NULL_FIELD_GETTER : oldGetters[oldPosition];
+            if ((targetColumnIds != null && !targetColumnIds.get(columnId))
+                    || primaryKeyPositions.get(position)) {
+                copyOldValueAndEncode(oldGetter, oldRow, position, encoder);
+                continue;
+            }
+
+            Integer inputPosition = inputContext.getFieldIndex(columnId);
+            // Missing fields are distinct from explicit nulls in a retract.
+            if (inputPosition == null) {
+                copyOldValueAndEncode(oldGetter, oldRow, position, encoder);
+                continue;
+            }
+            if (retractAndEncode(
+                    oldGetter.getFieldOrNull(oldRow),
+                    inputGetters[inputPosition].getFieldOrNull(inputRow),
+                    aggregators[position],
+                    position,
+                    encoder,
+                    targetContext)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static boolean retractAndEncode(
+            Object accumulator,
+            Object inputField,
+            FieldAggregator aggregator,
+            int position,
+            RowEncoder encoder,
+            AggregationContext context) {
+        Object result;
+        try {
+            result = aggregator.retract(accumulator, inputField);
+        } catch (ArithmeticException e) {
+            Schema.Column column = context.getSchema().getColumns().get(position);
+            throw new InvalidKvMutationException(
+                    String.format(
+                            "Cannot retract field '%s' using %s: %s",
+                            column.getName(),
+                            column.getAggFunction().orElse(AggFunctions.LAST_VALUE_IGNORE_NULLS()),
+                            e.getMessage()),
+                    e);
+        }
+        if (result == null) {
+            encodeRetractNull(position, context, encoder);
+        } else {
+            encoder.encodeField(position, result);
+        }
+        return accumulator != result && !Objects.equals(accumulator, result);
+    }
+
+    private static void encodeRetractNull(
+            int position, AggregationContext context, RowEncoder encoder) {
+        Schema.Column column = context.getSchema().getColumns().get(position);
+        if (!column.getDataType().isNullable()) {
+            throw new InvalidKvMutationException(
+                    "Cannot retract field '"
+                            + column.getName()
+                            + "': the result is NULL for a NOT NULL column.");
+        }
+        encoder.encodeField(position, null);
     }
 }

@@ -20,7 +20,10 @@ package org.apache.fluss.utils.concurrent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** An abstract thread that is shutdownable . */
 public abstract class ShutdownableThread extends Thread {
@@ -82,6 +85,42 @@ public abstract class ShutdownableThread extends Thread {
         }
     }
 
+    /** Waits up to the given timeout for an initiated shutdown to complete. */
+    public boolean awaitShutdown(long timeout, TimeUnit unit) throws InterruptedException {
+        if (!isShutdownInitiated()) {
+            throw new IllegalStateException(
+                    "initiateShutdown() was not called before awaitShutdown()");
+        }
+        boolean completed = !isStarted || shutdownComplete.await(timeout, unit);
+        if (completed) {
+            log.info("Shutdown completed");
+        }
+        return completed;
+    }
+
+    /** Returns the threads still running at the shared {@link System#nanoTime()} deadline. */
+    public static List<String> awaitShutdown(ShutdownableThread[] threads, long deadlineNanos) {
+        List<String> stillRunning = new ArrayList<>();
+        boolean interrupted = false;
+        for (ShutdownableThread thread : threads) {
+            while (true) {
+                long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+                try {
+                    if (!thread.awaitShutdown(remainingNanos, TimeUnit.NANOSECONDS)) {
+                        stillRunning.add(thread.getName());
+                    }
+                    break;
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return stillRunning;
+    }
+
     /**
      * This method is repeatedly invoked until the thread shuts down or this method throws an
      * exception.
@@ -108,6 +147,16 @@ public abstract class ShutdownableThread extends Thread {
             shutdownComplete.countDown();
         }
         log.info("Stopped");
+    }
+
+    /**
+     * Causes the current thread to wait until the shutdown is initiated, or the specified waiting
+     * time elapses.
+     */
+    protected void pause(long timeout, TimeUnit unit) throws InterruptedException {
+        if (shutdownInitiated.await(timeout, unit)) {
+            log.trace("shutdownInitiated latch count reached zero. Shutdown called.");
+        }
     }
 
     public boolean isRunning() {

@@ -44,7 +44,7 @@ import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.ColumnGroupWriteData;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.log.LogSegment;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
@@ -429,7 +429,11 @@ class ColumnGroupFilterSegmentsTest extends ReplicaTestBase {
                                 1));
         CompletableFuture<FetchLogResultForBucket> future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, true, Integer.MAX_VALUE, 1, maxWaitMs, filters),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(maxWaitMs)
+                        .withTableFilterInfoMap(filters)
+                        .build(),
                 Collections.singletonMap(
                         tb,
                         new FetchReqInfo(
@@ -437,6 +441,7 @@ class ColumnGroupFilterSegmentsTest extends ReplicaTestBase {
                                 offset,
                                 maxBytes,
                                 null,
+                                Collections.emptyMap(),
                                 Collections.emptyMap(),
                                 baseHeldEndOffset,
                                 groupHeldEndOffset == null

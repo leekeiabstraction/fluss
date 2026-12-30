@@ -23,7 +23,8 @@ mod table_test {
         create_table, dt_array_int, dt_map_string_int, dt_row_seq_label, extract_ids_from_batches,
         get_shared_cluster, make_int_array, make_string_array, map_dt_basics_columns,
         poll_until_count, poll_until_nonempty, row_dt_basics_columns, scalar_dt_columns,
-        wait_for_partitions_ready, wait_for_table_buckets_ready, wait_for_table_ready,
+        server_predates_1_0, wait_for_partition_buckets_ready, wait_for_partitions_ready,
+        wait_for_table_buckets_ready, wait_for_table_ready,
     };
     use arrow::array::{
         Array, ArrayRef, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray,
@@ -31,14 +32,18 @@ mod table_test {
     };
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
-    use fluss::client::{EARLIEST_OFFSET, FlussAdmin, FlussTable, TableScan};
+    use fluss::client::{
+        AppendWriter, EARLIEST_OFFSET, FlussAdmin, FlussConnection, FlussTable,
+        RecordBatchLogReader, RecordBatchLogScanner, TableScan,
+    };
+    use fluss::config::Config;
     use fluss::error::FlussError;
     use fluss::metadata::{
         AddColumn, AlterTableChanges, ColumnPositionType, DataField, DataTypes, JsonSerde,
-        PartitionSpec, Schema, TableDescriptor, TablePath,
+        LogFormat, PartitionSpec, Schema, TableDescriptor, TablePath,
     };
     use fluss::predicate::{Literal, Predicate, col};
-    use fluss::record::ScanRecord;
+    use fluss::record::{ScanBatch, ScanRecord};
     use fluss::row::binary_array::FlussArrayWriter;
     use fluss::row::binary_map::FlussMapWriter;
     use fluss::row::{
@@ -144,7 +149,7 @@ mod table_test {
             ("c3", Int64, [10, 20, 30])
         )
         .unwrap();
-        append_writer
+        let ack1 = append_writer
             .append_arrow_batch(batch1)
             .expect("Failed to append batch with mixed nullability");
 
@@ -162,12 +167,15 @@ mod table_test {
             ],
         )
         .expect("nullable-metadata batch without nulls");
-        append_writer
+        let ack2 = append_writer
             .append_arrow_batch(batch2)
             .expect("Failed to append nullable-metadata batch without null values");
 
         // Flush to ensure all writes are acknowledged
         append_writer.flush().await.expect("Failed to flush");
+        for ack in [ack1, ack2] {
+            ack.await.expect("append ack");
+        }
 
         // Create scanner to verify appended records
         let table = connection
@@ -390,10 +398,11 @@ mod table_test {
                 .expect_err("null ROW value in NOT NULL column"),
         );
 
-        writer
+        let ack = writer
             .append_arrow_batch(nested_batch(ok_list, ok_map, ok_struct))
             .expect("populated nested values must be accepted");
         writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         let records = scan_table(&table, |scan| scan).await;
         assert_eq!(records.len(), 1);
@@ -414,6 +423,30 @@ mod table_test {
         let nested = row.get_row(2).expect("nested");
         assert_eq!(nested.get_int(0).unwrap(), 42);
         assert_eq!(nested.get_string(1).unwrap(), "hello");
+    }
+
+    /// Rows are always written as Arrow, which readers of another format can't decode.
+    #[tokio::test]
+    async fn append_rejects_non_arrow_log_format() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+        let table_path = TablePath::new("fluss", "test_append_indexed");
+        let table_descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("c1", DataTypes::int())
+                    .build()
+                    .expect("schema"),
+            )
+            .log_format(LogFormat::INDEXED)
+            .build()
+            .expect("table descriptor");
+        create_table(&admin, &table_path, &table_descriptor).await;
+
+        let table = connection.get_table(&table_path).await.expect("table");
+        let error = table.new_append().err().expect("must reject INDEXED");
+        assert!(error.to_string().contains("uses INDEXED format"), "{error}");
     }
 
     #[tokio::test]
@@ -508,10 +541,11 @@ mod table_test {
                 .expect_err("null ROW field in ROW<seq INT NOT NULL>"),
         );
 
-        writer
+        let ack = writer
             .append_arrow_batch(batch(ok_list, ok_struct))
             .expect("null-free nested values must be accepted");
         writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
     }
 
     #[tokio::test]
@@ -546,15 +580,21 @@ mod table_test {
             .create_writer()
             .expect("Failed to create Iceberg writer");
 
+        let mut acks = Vec::new();
         for (id, name) in [(34, "Frost"), (35, "Ember"), (36, "Gale")] {
             let mut row = GenericRow::new(2);
             row.set_field(0, id);
             row.set_field(1, name);
-            append_writer
-                .append(&row)
-                .expect("Failed to append Iceberg row");
+            acks.push(
+                append_writer
+                    .append(&row)
+                    .expect("Failed to append Iceberg row"),
+            );
         }
         append_writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         let log_scanner = table
             .new_scan()
@@ -668,12 +708,13 @@ mod table_test {
             ("name", Utf8, ["alice", "bob", "charlie"])
         )
         .unwrap();
-        append_writer
+        let ack = append_writer
             .append_arrow_batch(batch)
             .expect("Failed to append batch");
 
         // Flush to ensure all writes are acknowledged
         append_writer.flush().await.expect("Failed to flush");
+        ack.await.expect("append ack");
 
         // Test latest offset after appending (should be 3)
         let latest_offsets_after = admin
@@ -800,10 +841,11 @@ mod table_test {
             ("col_c", Int32, [10, 20, 30])
         )
         .unwrap();
-        append_writer
+        let ack = append_writer
             .append_arrow_batch(batch)
             .expect("Failed to append batch");
         append_writer.flush().await.expect("Failed to flush");
+        ack.await.expect("append ack");
 
         // Test project_by_name: select col_b and col_c only
         let records = scan_table(&table, |scan| {
@@ -958,7 +1000,7 @@ mod table_test {
 
         // Three wire batches with disjoint id ranges, so min/max pruning is
         // deterministic: a batch either fully matches the filter or cannot match.
-        writer
+        let ack1 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [1, 2, 3, 4, 5]),
@@ -967,7 +1009,7 @@ mod table_test {
                 .unwrap(),
             )
             .expect("Failed to append batch 1");
-        writer
+        let ack2 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [100, 101, 102, 103, 104]),
@@ -976,7 +1018,7 @@ mod table_test {
                 .unwrap(),
             )
             .expect("Failed to append batch 2");
-        writer
+        let ack3 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [200, 201, 202, 203, 204]),
@@ -986,6 +1028,9 @@ mod table_test {
             )
             .expect("Failed to append batch 3");
         writer.flush().await.expect("Failed to flush");
+        for ack in [ack1, ack2, ack3] {
+            ack.await.expect("append ack");
+        }
 
         let log_scanner = table
             .new_scan()
@@ -1070,7 +1115,7 @@ mod table_test {
             .create_writer()
             .expect("Failed to create writer");
 
-        writer
+        let ack1 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [1, 2, 3, 4, 5]),
@@ -1079,7 +1124,7 @@ mod table_test {
                 .unwrap(),
             )
             .expect("Failed to append non-matching batch");
-        writer
+        let ack2 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [1, 6, 3, 8, 2]),
@@ -1089,6 +1134,9 @@ mod table_test {
             )
             .expect("Failed to append mixed batch");
         writer.flush().await.expect("Failed to flush");
+        for ack in [ack1, ack2] {
+            ack.await.expect("append ack");
+        }
 
         let log_scanner = table
             .new_scan()
@@ -1144,20 +1192,28 @@ mod table_test {
             .expect("Failed to create writer");
 
         // Flush between the groups so each becomes its own wire batch.
+        let mut acks = Vec::new();
         for id in 1..=5 {
             let mut row = GenericRow::new(2);
             row.set_field(0, id);
             row.set_field(1, format!("low{id}"));
-            writer.append(&row).expect("Failed to append row");
+            acks.push(writer.append(&row).expect("Failed to append row"));
         }
         writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
+        let mut acks = Vec::new();
         for id in 200..=204 {
             let mut row = GenericRow::new(2);
             row.set_field(0, id);
             row.set_field(1, format!("v{id}"));
-            writer.append(&row).expect("Failed to append row");
+            acks.push(writer.append(&row).expect("Failed to append row"));
         }
         writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         let log_scanner = table
             .new_scan()
@@ -1225,6 +1281,7 @@ mod table_test {
             .expect("Failed to create writer");
 
         // Names exceed 7 bytes so the string bounds spill to the stats row tail.
+        let mut acks = Vec::new();
         for id in 1..=3 {
             let mut row = GenericRow::new(8);
             row.set_field(0, id);
@@ -1248,9 +1305,13 @@ mod table_test {
             );
             row.set_field(6, Time::new(32_400_000 + id * 1_000));
             row.set_field(7, Datum::Null);
-            writer.append(&row).expect("Failed to append low row");
+            acks.push(writer.append(&row).expect("Failed to append low row"));
         }
         writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
+        let mut acks = Vec::new();
         for id in 101..=103 {
             let mut row = GenericRow::new(8);
             row.set_field(0, id);
@@ -1278,9 +1339,12 @@ mod table_test {
             );
             row.set_field(6, Time::new(72_000_000 + id * 1_000));
             row.set_field(7, id);
-            writer.append(&row).expect("Failed to append high row");
+            acks.push(writer.append(&row).expect("Failed to append high row"));
         }
         writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         let low_ids = vec![1, 2, 3];
         let high_ids = vec![101, 102, 103];
@@ -1366,19 +1430,25 @@ mod table_test {
             .create_writer()
             .expect("Failed to create writer");
 
+        let mut acks = Vec::new();
         for (ids, names) in [
             ([1, 2, 3, 4, 5], ["a1", "a2", "a3", "a4", "a5"]),
             ([6, 7, 8, 9, 10], ["a6", "a7", "a8", "a9", "a10"]),
             ([11, 12, 13, 14, 15], ["a11", "a12", "a13", "a14", "a15"]),
         ] {
-            writer
-                .append_arrow_batch(
-                    record_batch!(("id", Int32, ids.to_vec()), ("name", Utf8, names.to_vec()))
-                        .unwrap(),
-                )
-                .expect("Failed to append batch");
+            acks.push(
+                writer
+                    .append_arrow_batch(
+                        record_batch!(("id", Int32, ids.to_vec()), ("name", Utf8, names.to_vec()))
+                            .unwrap(),
+                    )
+                    .expect("Failed to append batch"),
+            );
         }
         writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         // Prove the data is fetchable before asserting the filtered scan sees none.
         let unfiltered = table
@@ -1423,7 +1493,7 @@ mod table_test {
         );
 
         // New matching data appended after the pruned range must be reachable.
-        writer
+        let ack = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [2001, 2002, 2003, 2004, 2005]),
@@ -1433,6 +1503,7 @@ mod table_test {
             )
             .expect("Failed to append matching batch");
         writer.flush().await.expect("Failed to flush");
+        ack.await.expect("append ack");
 
         let collected = poll_ids_and_names(&log_scanner, 5).await;
         let collected_ids: Vec<i32> = collected.iter().map(|(id, _)| *id).collect();
@@ -1481,13 +1552,13 @@ mod table_test {
             .expect("Failed to create append")
             .create_writer()
             .expect("Failed to create writer");
-        writer
+        let ack1 = writer
             .append_arrow_batch(
                 record_batch!(("id", Int32, [1, 2, 3]), ("name", Utf8, ["x1", "x2", "x3"]))
                     .unwrap(),
             )
             .expect("Failed to append batch 1");
-        writer
+        let ack2 = writer
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [100, 101, 102]),
@@ -1497,6 +1568,9 @@ mod table_test {
             )
             .expect("Failed to append batch 2");
         writer.flush().await.expect("Failed to flush");
+        for ack in [ack1, ack2] {
+            ack.await.expect("append ack");
+        }
 
         let log_scanner = table
             .new_scan()
@@ -1588,22 +1662,25 @@ mod table_test {
         );
 
         let writer = table.new_append().unwrap().create_writer().unwrap();
-        writer
+        let ack1 = writer
             .append_arrow_batch(
                 record_batch!(("id", Int32, [1, 2]), ("name", Utf8, ["a", "b"])).unwrap(),
             )
             .unwrap();
-        writer
+        let ack2 = writer
             .append_arrow_batch(
                 record_batch!(("id", Int32, [3, 4]), ("name", Utf8, ["c", "d"])).unwrap(),
             )
             .unwrap();
-        writer
+        let ack3 = writer
             .append_arrow_batch(
                 record_batch!(("id", Int32, [5, 6]), ("name", Utf8, ["e", "f"])).unwrap(),
             )
             .unwrap();
         writer.flush().await.unwrap();
+        for ack in [ack1, ack2, ack3] {
+            ack.await.unwrap();
+        }
 
         // poll may return partial results if not all batches are available yet,
         // so we accumulate across multiple polls until we have the expected count.
@@ -1617,12 +1694,13 @@ mod table_test {
         // Test 2: Order should be preserved across multiple batches
         assert_eq!(all_ids, vec![1, 2, 3, 4, 5, 6]);
 
-        writer
+        let ack = writer
             .append_arrow_batch(
                 record_batch!(("id", Int32, [7, 8]), ("name", Utf8, ["g", "h"])).unwrap(),
             )
             .unwrap();
         writer.flush().await.unwrap();
+        ack.await.unwrap();
 
         let new_ids =
             poll_until_count(2, DEFAULT_POLL_TIMEOUT, Duration::from_secs(5), async |d| {
@@ -1668,6 +1746,515 @@ mod table_test {
 
         // Projected batch should have 1 column (id), not 2 (id, name)
         assert_eq!(proj_batches[0].batch().num_columns(), 1);
+    }
+
+    /// Asserts each batch reports exactly the commit timestamp the record path
+    /// reported for every offset that batch covers, and that timestamps never
+    /// move backwards within a bucket.
+    fn assert_batch_timestamps_match_records(
+        batches: &[ScanBatch],
+        timestamps_by_offset: &HashMap<i64, i64>,
+    ) {
+        assert!(!batches.is_empty(), "expected at least one batch to check");
+        let mut previous = i64::MIN;
+        for batch in batches {
+            let timestamp = batch.commit_timestamp();
+            for offset in batch.base_offset()..=batch.last_offset() {
+                let expected = *timestamps_by_offset
+                    .get(&offset)
+                    .unwrap_or_else(|| panic!("the record path never reported offset {offset}"));
+                assert_eq!(
+                    timestamp,
+                    expected,
+                    "batch starting at offset {} reports commit timestamp {timestamp}, but the \
+                     record at offset {offset} reports {expected}",
+                    batch.base_offset()
+                );
+            }
+            // Log batches are appended to a bucket in order, so the leader
+            // never stamps a later batch with an earlier timestamp.
+            assert!(
+                timestamp >= previous,
+                "commit timestamp {timestamp} moved backwards from {previous}"
+            );
+            previous = timestamp;
+        }
+    }
+
+    /// The record and Arrow-batch scan paths read the same `commit_timestamp`
+    /// header field from the same log batch, so the batch API must report
+    /// exactly what the record API reports for the offsets it covers. Comparing
+    /// the two paths pins that invariant without depending on the wall clock,
+    /// and unlike a "looks like a recent timestamp" bound it also catches a
+    /// batch that was handed some other log batch's timestamp.
+    #[tokio::test]
+    async fn record_batch_scanner_agrees_with_record_scanner_on_commit_timestamp() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+
+        let table_path = TablePath::new("fluss", "test_batch_commit_timestamp_parity");
+        let schema = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("name", DataTypes::string())
+            .build()
+            .unwrap();
+        create_table(
+            &admin,
+            &table_path,
+            &TableDescriptor::builder()
+                .schema(schema)
+                // A single bucket keeps every append in one log, so batch
+                // offsets and record offsets line up without interleaving.
+                .distributed_by(Some(1), vec!["id".to_string()])
+                .build()
+                .unwrap(),
+        )
+        .await;
+        wait_for_table_ready(&admin, &table_path).await;
+
+        let table = connection.get_table(&table_path).await.unwrap();
+        let writer = table.new_append().unwrap().create_writer().unwrap();
+        // Flush between appends so the leader stores three separate log
+        // batches, each stamped with its own commit timestamp.
+        let ack = writer
+            .append_arrow_batch(
+                record_batch!(("id", Int32, [1, 2]), ("name", Utf8, ["a", "b"])).unwrap(),
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
+        let ack = writer
+            .append_arrow_batch(
+                record_batch!(("id", Int32, [3, 4]), ("name", Utf8, ["c", "d"])).unwrap(),
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
+        let ack = writer
+            .append_arrow_batch(
+                record_batch!(("id", Int32, [5, 6]), ("name", Utf8, ["e", "f"])).unwrap(),
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
+
+        // Reference: the timestamp the record path reports for each offset.
+        let record_scanner = table.new_scan().create_log_scanner().unwrap();
+        record_scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let timestamps_by_offset: HashMap<i64, i64> =
+            poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(5), async |d| {
+                record_scanner
+                    .poll(d)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| (record.offset(), record.timestamp()))
+                    .collect()
+            })
+            .await
+            .into_iter()
+            .collect();
+        assert_eq!(
+            timestamps_by_offset.len(),
+            6,
+            "record path should cover offsets 0..=5, got {timestamps_by_offset:?}"
+        );
+
+        // Reading whole batches must agree with the record path.
+        let scanner = table.new_scan().create_record_batch_log_scanner().unwrap();
+        scanner.subscribe(0, 0).await.unwrap();
+        let batches = collect_batches(&scanner, 6).await;
+        assert_batch_timestamps_match_records(&batches, &timestamps_by_offset);
+        for batch in &batches {
+            assert_eq!(batch.schema_id(), table.get_table_info().get_schema_id());
+        }
+
+        // Subscribing mid-batch slices leading rows off the first batch; the
+        // slice must keep the timestamp of the log batch it came from.
+        let sliced_scanner = table.new_scan().create_record_batch_log_scanner().unwrap();
+        sliced_scanner.subscribe(0, 1).await.unwrap();
+        let sliced = collect_batches(&sliced_scanner, 5).await;
+        assert_eq!(
+            sliced[0].base_offset(),
+            1,
+            "first batch should start at the subscribed offset"
+        );
+        assert_batch_timestamps_match_records(&sliced, &timestamps_by_offset);
+        for batch in &sliced {
+            assert_eq!(batch.schema_id(), table.get_table_info().get_schema_id());
+        }
+
+        // Projection prunes columns but must not disturb the metadata.
+        let projected_scanner = table
+            .new_scan()
+            .project_by_name(&["id"])
+            .unwrap()
+            .create_record_batch_log_scanner()
+            .unwrap();
+        projected_scanner.subscribe(0, 0).await.unwrap();
+        let projected = collect_batches(&projected_scanner, 6).await;
+        assert_eq!(projected[0].batch().num_columns(), 1);
+        assert_batch_timestamps_match_records(&projected, &timestamps_by_offset);
+        for batch in &projected {
+            assert_eq!(batch.schema_id(), table.get_table_info().get_schema_id());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FLUSS_JAVA_CLASSPATH with a VARIANT-capable Java client"]
+    async fn read_java_variant_across_column_addition() {
+        let bootstrap = std::env::var("FLUSS_BOOTSTRAP_SERVERS").unwrap_or_else(|_| {
+            get_shared_cluster()
+                .plaintext_bootstrap_servers()
+                .to_owned()
+        });
+        let path = TablePath::new(
+            "fluss",
+            format!("variant_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let status = std::process::Command::new("java")
+            .args([
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--class-path",
+                &std::env::var("FLUSS_JAVA_CLASSPATH").unwrap(),
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/integration/VariantInterop.java"
+                ),
+                &bootstrap,
+                path.database(),
+                path.table(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Java VARIANT writer failed: {status}");
+
+        let conn = FlussConnection::new(Config {
+            bootstrap_servers: bootstrap,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let table = conn.get_table(&path).await.unwrap();
+        let scanner = table.new_scan().create_log_scanner().unwrap();
+        scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let rows = poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {
+            scanner.poll(d).await.unwrap().into_iter().collect()
+        })
+        .await;
+        assert_eq!(rows.len(), 6);
+        for (id, record) in rows.iter().enumerate() {
+            assert_eq!(record.row().get_int(0).unwrap(), id as i32);
+            assert_eq!(record.row().is_null_at(1).unwrap(), id == 0 || id == 3);
+        }
+        let object = rows[1].row().get_variant(1).unwrap();
+        assert_eq!(object.metadata.as_ref(), &[17, 1, 0, 1, b'x']);
+        assert_eq!(object.value.as_ref(), &[2, 1, 0, 0, 2, 12, 7]);
+        let mixed = rows[2].row().get_variant(1).unwrap();
+        assert_eq!(mixed.metadata.as_ref(), &[17, 2, 0, 1, 2, b'a', b'x']);
+        assert_eq!(
+            mixed.value.as_ref(),
+            &[2, 2, 0, 1, 0, 8, 10, 3, 2, 0, 2, 3, 12, 10, 0, 12, 22]
+        );
+        assert_eq!(rows[4].row().get_variant(1).unwrap().value.as_ref(), &[0]);
+
+        let scanner = table
+            .new_scan()
+            .project(&[1])
+            .unwrap()
+            .create_record_batch_log_scanner()
+            .unwrap();
+        scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let batches = collect_batches(&scanner, 6).await;
+        let batch = arrow::compute::concat_batches(
+            &batches[0].batch().schema(),
+            batches.iter().map(ScanBatch::batch),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.schema().field(0).extension_type_name(),
+            Some("arrow.parquet.variant")
+        );
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(values.null_count(), 2);
+        assert!(values.is_null(0));
+        assert!(values.is_null(3));
+        let data = values
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .unwrap();
+        assert_eq!(data.value(1), object.value.as_ref());
+        assert_eq!(data.value(2), mixed.value.as_ref());
+        assert_eq!(data.value(4), &[0]);
+
+        let scanner = table
+            .new_scan()
+            .project_by_name(&["v:x::INT"])
+            .unwrap()
+            .create_log_scanner()
+            .unwrap();
+        scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let rows = poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {
+            scanner.poll(d).await.unwrap().into_iter().collect()
+        })
+        .await;
+        let values: Vec<_> = rows
+            .iter()
+            .map(|r| (!r.row().is_null_at(0).unwrap()).then(|| r.row().get_int(0).unwrap()))
+            .collect();
+        assert_eq!(values, [None, Some(7), Some(22), None, None, Some(42)]);
+        conn.get_admin()
+            .unwrap()
+            .drop_table(&path, false)
+            .await
+            .unwrap();
+    }
+
+    /// Each Arrow batch reports the schema ID it was written with, even when a
+    /// fixed-schema scan aligns its columns to a newer schema.
+    #[tokio::test]
+    async fn record_batch_scanner_reports_source_schema_id_after_add_column() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+
+        let table_path = TablePath::new("fluss", "test_batch_schema_id_after_add_column");
+        create_table(
+            &admin,
+            &table_path,
+            &TableDescriptor::builder()
+                .schema(
+                    Schema::builder()
+                        .column("id", DataTypes::int())
+                        .column("name", DataTypes::string())
+                        .build()
+                        .unwrap(),
+                )
+                .distributed_by(Some(1), vec!["id".to_string()])
+                .build()
+                .unwrap(),
+        )
+        .await;
+        wait_for_table_ready(&admin, &table_path).await;
+
+        let table_v1 = connection.get_table(&table_path).await.unwrap();
+        let writer = table_v1.new_append().unwrap().create_writer().unwrap();
+        let ack = writer
+            .append_arrow_batch(
+                record_batch!(("id", Int32, [1, 2]), ("name", Utf8, ["a", "b"])).unwrap(),
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
+
+        let age_type_json =
+            serde_json::to_vec(&DataTypes::int().serialize_json().unwrap()).unwrap();
+        admin
+            .alter_table(
+                &table_path,
+                false,
+                AlterTableChanges {
+                    add_columns: vec![AddColumn {
+                        column_name: "age".to_string(),
+                        data_type_json: age_type_json,
+                        comment: None,
+                        position: ColumnPositionType::Last,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let table_v2 = connection.get_table(&table_path).await.unwrap();
+        let writer = table_v2.new_append().unwrap().create_writer().unwrap();
+        let ack = writer
+            .append_arrow_batch(
+                record_batch!(
+                    ("id", Int32, [3]),
+                    ("name", Utf8, ["c"]),
+                    ("age", Int32, [30])
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
+
+        let old_id = table_v1.get_table_info().get_schema_id();
+        let new_id = table_v2.get_table_info().get_schema_id();
+        assert_ne!(old_id, new_id);
+
+        for fixed_schema in [false, true] {
+            let scanner = table_v2
+                .new_scan()
+                .with_fixed_schema(fixed_schema)
+                .create_record_batch_log_scanner()
+                .unwrap();
+            scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+            let batches: Vec<(i64, i32, usize)> = collect_batches(&scanner, 3)
+                .await
+                .iter()
+                .map(|b| (b.base_offset(), b.schema_id(), b.batch().num_columns()))
+                .collect();
+            let old_columns = if fixed_schema { 3 } else { 2 };
+            assert_eq!(
+                batches,
+                vec![(0, old_id, old_columns), (2, new_id, 3)],
+                "fixed_schema={fixed_schema}"
+            );
+
+            // Older servers reject projections of columns missing from historical batches.
+            if server_predates_1_0() || fluss_test_cluster::fluss_version() == "1.0.0" {
+                continue;
+            }
+
+            // The server projects [name] from the old batch and [name, age] from the new one.
+            let projected = || {
+                table_v2
+                    .new_scan()
+                    .with_fixed_schema(fixed_schema)
+                    .project_by_name(&["age", "name"])
+                    .unwrap()
+            };
+            let scanner = projected().create_log_scanner().unwrap();
+            scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+            let rows =
+                poll_until_count(3, DEFAULT_POLL_TIMEOUT, Duration::from_secs(1), async |d| {
+                    scanner.poll(d).await.unwrap().into_iter().collect()
+                })
+                .await;
+            let expected = [(None, "a"), (None, "b"), (Some(30), "c")];
+            assert_eq!(rows.len(), expected.len());
+            for (record, (age, name)) in rows.iter().zip(expected) {
+                let row = record.row();
+                assert_eq!(
+                    (!row.is_null_at(0).unwrap()).then(|| row.get_int(0).unwrap()),
+                    age
+                );
+                assert_eq!(row.get_string(1).unwrap(), name);
+            }
+
+            let scanner = projected().create_record_batch_log_scanner().unwrap();
+            scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+            let batches = collect_batches(&scanner, 3).await;
+            let batch = arrow::compute::concat_batches(
+                &batches[0].batch().schema(),
+                batches.iter().map(ScanBatch::batch),
+            )
+            .unwrap();
+            assert_eq!(
+                batch,
+                record_batch!(
+                    ("age", Int32, [None, None, Some(30)]),
+                    ("name", Utf8, ["a", "b", "c"])
+                )
+                .unwrap()
+            );
+        }
+
+        admin.drop_table(&table_path, false).await.unwrap();
+    }
+
+    /// Polls a record-batch scanner until it has yielded `expected_rows` rows.
+    async fn collect_batches(
+        scanner: &RecordBatchLogScanner,
+        expected_rows: usize,
+    ) -> Vec<ScanBatch> {
+        let mut collected: Vec<ScanBatch> = Vec::new();
+        let deadline = tokio::time::Instant::now() + DEFAULT_POLL_TIMEOUT;
+        while collected.iter().map(ScanBatch::num_records).sum::<usize>() < expected_rows
+            && tokio::time::Instant::now() < deadline
+        {
+            collected.extend(scanner.poll(Duration::from_secs(5)).await.unwrap());
+        }
+        assert_eq!(
+            collected.iter().map(ScanBatch::num_records).sum::<usize>(),
+            expected_rows,
+            "scanner did not yield {expected_rows} rows in time"
+        );
+        collected
+    }
+
+    #[tokio::test]
+    async fn append_mixed_partition_arrow_batch() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().unwrap();
+        for (table_name, bucket_keys) in [
+            ("test_arrow_mixed_partition_keyless", vec![]),
+            ("test_arrow_mixed_partition_keyed", vec!["id".to_string()]),
+        ] {
+            let path = TablePath::new("fluss", table_name);
+            let descriptor = TableDescriptor::builder()
+                .schema(
+                    Schema::builder()
+                        .column("id", DataTypes::int())
+                        .column("region", DataTypes::string())
+                        .build()
+                        .unwrap(),
+                )
+                .partitioned_by(vec!["region"])
+                .distributed_by(Some(2), bucket_keys)
+                .build()
+                .unwrap();
+            create_table(&admin, &path, &descriptor).await;
+            create_partitions(&admin, &path, "region", &["US", "EU"]).await;
+            for partition in ["US", "EU"] {
+                wait_for_partition_buckets_ready(&admin, &path, partition, &[0, 1]).await;
+            }
+
+            let table = connection.get_table(&path).await.unwrap();
+            let writer = table.new_append().unwrap().create_writer().unwrap();
+            let batch = record_batch!(
+                ("id", Int32, [1, 2, 3, 4, 5, 6]),
+                ("region", Utf8, ["US", "EU", "US", "EU", "US", "EU"])
+            )
+            .unwrap();
+            tokio::time::timeout(
+                DEFAULT_POLL_TIMEOUT,
+                writer.append_arrow_batch(batch).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let partitions = admin.list_partition_infos(&path).await.unwrap();
+            assert_eq!(partitions.len(), 2);
+            for partition in partitions {
+                let scanner = table.new_scan().create_record_batch_log_scanner().unwrap();
+                for bucket in [0, 1] {
+                    scanner
+                        .subscribe_partition(partition.get_partition_id(), bucket, EARLIEST_OFFSET)
+                        .await
+                        .unwrap();
+                }
+                let mut reader = RecordBatchLogReader::new_until_latest(scanner, &admin)
+                    .await
+                    .unwrap();
+                let batches =
+                    tokio::time::timeout(DEFAULT_POLL_TIMEOUT, reader.collect_all_batches())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut ids = extract_ids_from_batches(&batches);
+                ids.sort_unstable();
+                let name = partition.get_partition_name();
+                let expected = match name.as_str() {
+                    "US" => [1, 3, 5],
+                    "EU" => [2, 4, 6],
+                    _ => panic!("Unexpected partition {name}"),
+                };
+                assert_eq!(ids, expected, "{table_name}: partition {name}");
+            }
+        }
     }
 
     async fn create_region_partitioned_log_table(admin: &FlussAdmin, table_path: &TablePath) {
@@ -1722,25 +2309,28 @@ mod table_test {
             (4, "EU", 400i64),
         ];
 
+        let mut acks = Vec::new();
         for (id, region, value) in &test_data {
             let mut row = GenericRow::new(3);
             row.set_field(0, *id);
             row.set_field(1, *region);
             row.set_field(2, *value);
-            append_writer.append(&row).expect("Failed to append row");
+            acks.push(append_writer.append(&row).expect("Failed to append row"));
         }
 
         append_writer.flush().await.expect("Failed to flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         // Test append_arrow_batch for partitioned tables
-        // Each batch must contain rows from the same partition
         let us_batch = record_batch!(
             ("id", Int32, [5, 6]),
             ("region", Utf8, ["US", "US"]),
             ("value", Int64, [500, 600])
         )
         .unwrap();
-        append_writer
+        let ack1 = append_writer
             .append_arrow_batch(us_batch)
             .expect("Failed to append US batch");
 
@@ -1750,7 +2340,7 @@ mod table_test {
             ("value", Int64, [700, 800])
         )
         .unwrap();
-        append_writer
+        let ack2 = append_writer
             .append_arrow_batch(eu_batch)
             .expect("Failed to append EU batch");
 
@@ -1758,6 +2348,9 @@ mod table_test {
             .flush()
             .await
             .expect("Failed to flush batches");
+        for ack in [ack1, ack2] {
+            ack.await.expect("append ack");
+        }
 
         // Test list_offsets_for_partition
         // US partition has 4 records: 2 from row append + 2 from batch append
@@ -2022,8 +2615,9 @@ mod table_test {
         row.set_field(0, 1);
         row.set_field(1, "US");
         row.set_field(2, 100_i64);
-        append_writer.append(&row).expect("Failed to append row");
+        let ack = append_writer.append(&row).expect("Failed to append row");
         append_writer.flush().await.expect("Failed to flush");
+        ack.await.expect("append ack");
 
         let partition_infos = admin
             .list_partition_infos(&table_path)
@@ -2083,8 +2677,9 @@ mod table_test {
         row.set_field(0, 2);
         row.set_field(1, "US");
         row.set_field(2, 200_i64);
-        append_writer.append(&row).expect("Failed to append row");
+        let ack = append_writer.append(&row).expect("Failed to append row");
         append_writer.flush().await.expect("Failed to flush");
+        ack.await.expect("append ack");
 
         let ids = poll_until_count(
             1,
@@ -2180,8 +2775,9 @@ mod table_test {
         row.set_field(2, Datum::Map(attrs));
         row.set_field(3, tags);
         row.set_field(4, "ignore-me");
-        writer.append(&row).expect("append");
+        let ack = writer.append(&row).expect("append");
         writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         // Project columns in reordered form, dropping `extra`.
         let records = scan_table(&table, |scan| {
@@ -2769,10 +3365,13 @@ mod table_test {
             row2.set_field(i, Datum::Null);
         }
 
-        writer.append(&row0).expect("append row0");
-        writer.append(&row1).expect("append row1");
-        writer.append(&row2).expect("append row2");
+        let ack1 = writer.append(&row0).expect("append row0");
+        let ack2 = writer.append(&row1).expect("append row1");
+        let ack3 = writer.append(&row2).expect("append row2");
         writer.flush().await.expect("flush");
+        for ack in [ack1, ack2, ack3] {
+            ack.await.expect("append ack");
+        }
 
         let records = scan_table(&table, |scan| scan).await;
         assert_eq!(records.len(), 3);
@@ -3271,7 +3870,7 @@ mod table_test {
             .expect("append")
             .create_writer()
             .expect("writer");
-        writer_v0
+        let ack = writer_v0
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [1, 2, 3]),
@@ -3281,6 +3880,7 @@ mod table_test {
             )
             .expect("Failed to append old-schema batch");
         writer_v0.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         // 4. Poll old-schema records
         let mut old_records = poll_until_count(
@@ -3349,7 +3949,7 @@ mod table_test {
             .expect("append")
             .create_writer()
             .expect("writer");
-        writer_v1
+        let ack = writer_v1
             .append_arrow_batch(
                 record_batch!(
                     ("id", Int32, [4, 5, 6]),
@@ -3360,6 +3960,7 @@ mod table_test {
             )
             .expect("Failed to append new-schema batch");
         writer_v1.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         // 7. Continue reading from the SAME scanner — it should handle schema
         //    evolution and return the new-schema records with the extra column.
@@ -3436,16 +4037,22 @@ mod table_test {
             .expect("writer");
 
         let row_count: i32 = 30;
+        let mut acks = Vec::new();
         for id in 1..=row_count {
             let mut row = GenericRow::new(3);
             row.set_field(0, id);
             row.set_field(1, "x");
             row.set_field(2, id as i64 * 10);
-            writer
-                .append(&row)
-                .expect("append row with mixed nullability");
+            acks.push(
+                writer
+                    .append(&row)
+                    .expect("append row with mixed nullability"),
+            );
         }
         writer.flush().await.expect("flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
@@ -3495,13 +4102,17 @@ mod table_test {
             .create_writer()
             .expect("writer");
 
+        let mut acks = Vec::new();
         for _ in 0..5 {
             let mut row = GenericRow::new(2);
             row.set_field(0, 42);
             row.set_field(1, "x");
-            writer.append(&row).expect("append row");
+            acks.push(writer.append(&row).expect("append row"));
         }
         writer.flush().await.expect("flush");
+        for ack in acks {
+            ack.await.expect("append ack");
+        }
 
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
@@ -3555,8 +4166,9 @@ mod table_test {
             ("c2", Utf8, ["a", "b", "c", "d", "e", "f", "g", "h", "i"])
         )
         .unwrap();
-        writer.append_arrow_batch(batch).expect("append batch");
+        let ack = writer.append_arrow_batch(batch).expect("append batch");
         writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
@@ -3606,7 +4218,7 @@ mod table_test {
         let empty = record_batch!(("c1", Int32, [1]), ("c2", Utf8, ["x"]))
             .unwrap()
             .slice(0, 0);
-        writer
+        let ack1 = writer
             .append_arrow_batch(empty)
             .expect("append empty batch");
 
@@ -3615,8 +4227,11 @@ mod table_test {
             ("c2", Utf8, ["a", "b", "c", "d", "e", "f", "g", "h", "i"])
         )
         .unwrap();
-        writer.append_arrow_batch(batch).expect("append batch");
+        let ack2 = writer.append_arrow_batch(batch).expect("append batch");
         writer.flush().await.expect("flush");
+        for ack in [ack1, ack2] {
+            ack.await.expect("append ack");
+        }
 
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
@@ -3755,8 +4370,9 @@ mod table_test {
             ("c2", Utf8, ["a", "b", "c", "d", "e", "f", "g", "h", "i"])
         )
         .unwrap();
-        writer.append_arrow_batch(batch).expect("append batch");
+        let ack = writer.append_arrow_batch(batch).expect("append batch");
         writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
             .await
@@ -3823,10 +4439,11 @@ mod table_test {
             ("c2", Utf8, ["j", "k", "l", "m"])
         )
         .unwrap();
-        fresh_writer
+        let ack = fresh_writer
             .append_arrow_batch(batch2)
             .expect("append batch");
         fresh_writer.flush().await.expect("flush");
+        ack.await.expect("append ack");
 
         let offsets = admin
             .list_offsets(&table_path, &[0, 1, 2], OffsetSpec::Latest)
@@ -3837,6 +4454,149 @@ mod table_test {
             total, 4,
             "the recreated table must hold only its own rows, got {offsets:?}"
         );
+
+        admin.drop_table(&table_path, false).await.expect("drop");
+    }
+
+    fn partition_row(id: i32, partition: &'static str) -> GenericRow<'static> {
+        let mut row = GenericRow::new(2);
+        row.set_field(0, id);
+        row.set_field(1, partition);
+        row
+    }
+
+    async fn append_writer(connection: &FlussConnection, table_path: &TablePath) -> AppendWriter {
+        connection
+            .get_table(table_path)
+            .await
+            .expect("table")
+            .new_append()
+            .expect("append")
+            .create_writer()
+            .expect("writer")
+    }
+
+    #[tokio::test]
+    async fn append_to_missing_partition_creates_it_unless_disabled() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+        let table_path = TablePath::new("fluss", "test_append_to_missing_partition");
+        let table_descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("id", DataTypes::int())
+                    .column("region", DataTypes::string())
+                    .build()
+                    .expect("Failed to build schema"),
+            )
+            .partitioned_by(vec!["region"])
+            .build()
+            .expect("Failed to build table");
+        create_table(&admin, &table_path, &table_descriptor).await;
+        create_partitions(&admin, &table_path, "region", &["US"]).await;
+        wait_for_partitions_ready(&admin, &table_path, &["US"]).await;
+
+        let no_create_connection = FlussConnection::new(Config {
+            bootstrap_servers: cluster.plaintext_bootstrap_servers().to_string(),
+            writer_dynamic_create_partition_enabled: false,
+            ..Config::default()
+        })
+        .await
+        .expect("connection");
+        let writer = append_writer(&no_create_connection, &table_path).await;
+        let missing = writer.append(&partition_row(1, "APAC")).expect("append");
+        let other_missing = writer.append(&partition_row(2, "LATAM")).expect("append");
+        let existing = writer.append(&partition_row(3, "US")).expect("append");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for write in [missing, other_missing] {
+                assert_eq!(
+                    write.await.expect_err("missing partition").api_error(),
+                    Some(FlussError::PartitionNotExists)
+                );
+            }
+            existing.await.expect("write to the existing partition");
+        })
+        .await
+        .expect("writes must complete instead of retrying");
+        let partitions = admin
+            .list_partition_infos(&table_path)
+            .await
+            .expect("list partitions");
+        assert_eq!(
+            partitions.len(),
+            1,
+            "no partition is created: {partitions:?}"
+        );
+
+        let writer = append_writer(&connection, &table_path).await;
+        let missing = writer.append(&partition_row(4, "APAC")).expect("append");
+        let invalid = writer.append(&partition_row(5, "EU West")).expect("append");
+        let existing = writer.append(&partition_row(6, "US")).expect("append");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            missing.await.expect("write to the created partition");
+            assert_eq!(
+                invalid.await.expect_err("invalid partition").api_error(),
+                Some(FlussError::PartitionSpecInvalidException)
+            );
+            existing.await.expect("write to the existing partition");
+        })
+        .await
+        .expect("writes must complete instead of retrying");
+        let offsets = admin
+            .list_partition_offsets(&table_path, "APAC", &[0], OffsetSpec::Latest)
+            .await
+            .expect("list offsets of the created partition");
+        assert_eq!(offsets.get(&0), Some(&1));
+
+        admin.drop_table(&table_path, false).await.expect("drop");
+    }
+
+    #[tokio::test]
+    async fn append_to_expired_auto_partition_is_rejected_from_1_0_on() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+        let table_path = TablePath::new("fluss", "test_append_to_expired_auto_partition");
+        let table_descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("id", DataTypes::int())
+                    .column("year", DataTypes::string())
+                    .build()
+                    .expect("Failed to build schema"),
+            )
+            .partitioned_by(vec!["year"])
+            .property("table.auto-partition.enabled", "true")
+            .property("table.auto-partition.key", "year")
+            .property("table.auto-partition.time-unit", "YEAR")
+            .property("table.auto-partition.num-precreate", "0")
+            .build()
+            .expect("Failed to build table");
+        create_table(&admin, &table_path, &table_descriptor).await;
+
+        let writer = append_writer(&connection, &table_path).await;
+        let expired = writer.append(&partition_row(1, "2001")).expect("append");
+        let written = tokio::time::timeout(Duration::from_secs(60), expired)
+            .await
+            .expect("the write must complete instead of retrying");
+
+        if server_predates_1_0() {
+            written.expect("an older server creates the expired partition");
+        } else {
+            assert_eq!(
+                written.expect_err("expired partition").api_error(),
+                Some(FlussError::PartitionSpecInvalidException)
+            );
+            let partitions = admin
+                .list_partition_infos(&table_path)
+                .await
+                .expect("list partitions");
+            assert!(
+                partitions.is_empty(),
+                "no partition is created: {partitions:?}"
+            );
+        }
 
         admin.drop_table(&table_path, false).await.expect("drop");
     }

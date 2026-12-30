@@ -26,16 +26,26 @@ import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.SecurityDisabledException;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.security.acl.AccessControlEntryFilter;
+import org.apache.fluss.security.acl.AclBindingFilter;
+import org.apache.fluss.security.acl.Resource;
+import org.apache.fluss.security.acl.ResourceFilter;
+import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.ServerTags;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
+import org.apache.flink.runtime.util.EnvironmentInformation;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
@@ -50,7 +60,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +79,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** ITCase for Flink Procedure. */
 public abstract class FlinkProcedureITCase {
@@ -77,6 +91,7 @@ public abstract class FlinkProcedureITCase {
                     .setCoordinatorServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
                     .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
                     .setClusterConf(initConfig())
+                    .setRacks(new String[] {"rack-0", "rack-1", "rack-2", "rack-0"})
                     .build();
 
     static final String CATALOG_NAME = "testcatalog";
@@ -85,6 +100,8 @@ public abstract class FlinkProcedureITCase {
     static String bootstrapServers;
     static Connection conn;
     static Admin admin;
+
+    private final TestTableNames tableNames = new TestTableNames();
 
     TableEnvironment tEnv;
 
@@ -129,6 +146,27 @@ public abstract class FlinkProcedureITCase {
         tEnv.executeSql(String.format("drop database %s cascade", DEFAULT_DB));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"'missing'", "'missing', ''", "`table` => 'missing'"})
+    @MultiVersionTest
+    void testEnableFlussOnLakeTableCallSignatures(String arguments) {
+        assumeThat(
+                        arguments.contains("=>")
+                                && EnvironmentInformation.getVersion().startsWith("1.18"))
+                .as("Named procedure arguments require Flink 1.19 or later")
+                .isFalse();
+        // Resolve the SQL signature before rejecting the missing source table.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "CALL "
+                                                + CATALOG_NAME
+                                                + ".sys.enable_fluss_on_lake_table("
+                                                + arguments
+                                                + ")"))
+                .hasStackTraceContaining("EnableFlussOnLakeTableProcedure.call");
+    }
+
     @Test
     @MultiVersionTest
     void testShowProcedures() throws Exception {
@@ -146,10 +184,15 @@ public abstract class FlinkProcedureITCase {
                             "+I[sys.subtract_cluster_configs]",
                             "+I[sys.add_server_tag]",
                             "+I[sys.remove_server_tag]",
+                            "+I[sys.add_server_tag_by_rack]",
+                            "+I[sys.remove_server_tag_by_rack]",
+                            "+I[sys.list_server_tag]",
                             "+I[sys.rebalance]",
                             "+I[sys.cancel_rebalance]",
                             "+I[sys.list_rebalance]",
-                            "+I[sys.drop_kv_snapshot_lease]");
+                            "+I[sys.list_partition_infos]",
+                            "+I[sys.drop_kv_snapshot_lease]",
+                            "+I[sys.enable_fluss_on_lake_table]");
             // make sure no more results is unread.
             assertResultsIgnoreOrder(showProceduresIterator, expectedShowProceduresResult, true);
         }
@@ -172,6 +215,47 @@ public abstract class FlinkProcedureITCase {
         assertThatThrownBy(() -> tEnv.executeSql("CALL `system`.generate_n(4)").collect())
                 .rootCause()
                 .hasMessageContaining("No match found for function signature generate_n");
+    }
+
+    @Test
+    void testListPartitionInfos() throws Exception {
+        String tableName = tableNames.tableName("partition_infos_table");
+        tEnv.executeSql(
+                String.format(
+                        "create table %s (a int, b varchar) partitioned by (b) "
+                                + "with ('connector' = 'fluss', 'bucket.num' = '2')",
+                        tableName));
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+
+        // partitions created before the rescale keep the old bucket count
+        writeRows(conn, tablePath, Arrays.asList(row(1, "p1"), row(2, "p2")), true);
+
+        // rescale the table-level bucket count, only affecting newly created partitions
+        tEnv.executeSql(String.format("alter table %s set ('bucket.num' = '4')", tableName));
+
+        // partitions created after the rescale use the new bucket count
+        writeRows(conn, tablePath, Collections.singletonList(row(3, "p3")), true);
+
+        // fetch the partition ids assigned by the cluster to build the expected rows
+        Map<String, Long> partitionIds = new HashMap<>();
+        for (PartitionInfo partitionInfo : admin.listPartitionInfos(tablePath).get()) {
+            partitionIds.put(partitionInfo.getPartitionName(), partitionInfo.getPartitionId());
+        }
+
+        try (CloseableIterator<Row> rows =
+                tEnv.executeSql(
+                                String.format(
+                                        "call %s.sys.list_partition_infos('%s', '%s')",
+                                        CATALOG_NAME, DEFAULT_DB, tableName))
+                        .collect()) {
+            assertCallResult(
+                    rows,
+                    new String[] {
+                        String.format("+I[%d, p1, 2]", partitionIds.get("p1")),
+                        String.format("+I[%d, p2, 2]", partitionIds.get("p2")),
+                        String.format("+I[%d, p3, 4]", partitionIds.get("p3"))
+                    });
+        }
     }
 
     @MultiVersionTest
@@ -234,6 +318,48 @@ public abstract class FlinkProcedureITCase {
     }
 
     @Test
+    void testAclProcedureWithColonsInPrincipalName() throws Exception {
+        String principal = "User:spiffe://example.org/fluss";
+        String listAcl =
+                String.format(
+                        "Call %s.sys.list_acl( resource => 'ANY', principal => '%s' )",
+                        CATALOG_NAME, principal);
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(
+                    listProceduresIterator,
+                    new String[] {
+                        "+I[resource=\"cluster\";permission=\"ALLOW\";principal=\"User:spiffe://example.org/fluss\";operation=\"READ\";host=\"*\"]"
+                    });
+        }
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(listProceduresIterator, new String[0]);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"User:", ":Alice"})
+    void testAclProcedureRejectsEmptyPrincipalTypeOrName(String principal) {
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                                        CATALOG_NAME, principal))
+                                        .await())
+                .hasMessageContaining("principal must be in format PrincipalType:PrincipalName");
+    }
+
+    @Test
     void testNotAllowFilterWhenAddAcl() {
         assertThatThrownBy(
                         () ->
@@ -244,6 +370,117 @@ public abstract class FlinkProcedureITCase {
                                         .wait())
                 .hasMessageContaining(
                         "Wildcard 'ANY' can only be used for filtering, not for adding ACL entries.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"default-consumer", "Default_consumer-1", "group1", "fluss-cluster"})
+    void testConsumerGroupAcls(String groupId) throws Exception {
+        String sqlResource = "group:" + groupId;
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('group:%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, groupId))
+                .await();
+        AclBindingFilter filter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, groupId),
+                        AccessControlEntryFilter.ANY);
+        assertThat(admin.listAcls(filter).get())
+                .singleElement()
+                .satisfies(
+                        binding ->
+                                assertThat(binding.getResource())
+                                        .isEqualTo(Resource.group(groupId)));
+
+        String listAcl = String.format("CALL %s.sys.list_acl('%s')", CATALOG_NAME, sqlResource);
+        try (CloseableIterator<Row> rows = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(
+                    rows,
+                    new String[] {
+                        String.format(
+                                "+I[resource=\"%s\";permission=\"ALLOW\";principal=\"User:group-consumer\";operation=\"DESCRIBE\";host=\"*\"]",
+                                sqlResource)
+                    });
+        }
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, sqlResource))
+                .await();
+        assertThat(admin.listAcls(filter).get()).isEmpty();
+        try (CloseableIterator<Row> rows = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(rows, new String[0]);
+        }
+    }
+
+    @Test
+    void testGroupWildcardAclRevocationLeavesNamedGroupAcls() throws Exception {
+        String wildcardResource = "group:*";
+        String namedResource = "group:named-group";
+        String principal = "User:group-consumer";
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, wildcardResource, principal))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.add_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, namedResource, principal))
+                .await();
+
+        AclBindingFilter wildcardFilter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, Resource.WILDCARD_RESOURCE),
+                        AccessControlEntryFilter.ANY);
+        AclBindingFilter namedFilter =
+                new AclBindingFilter(
+                        new ResourceFilter(ResourceType.GROUP, "named-group"),
+                        AccessControlEntryFilter.ANY);
+        assertThat(admin.listAcls(wildcardFilter).get()).hasSize(1);
+        assertThat(admin.listAcls(namedFilter).get()).hasSize(1);
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, wildcardResource, principal))
+                .await();
+
+        assertThat(admin.listAcls(wildcardFilter).get()).isEmpty();
+        assertThat(admin.listAcls(namedFilter).get()).hasSize(1);
+
+        tEnv.executeSql(
+                        String.format(
+                                "CALL %s.sys.drop_acl('%s', 'ALLOW', '%s', 'DESCRIBE', '*')",
+                                CATALOG_NAME, namedResource, principal))
+                .await();
+        assertThat(admin.listAcls(namedFilter).get()).isEmpty();
+    }
+
+    @Test
+    void testInvalidConsumerGroupAclNames() {
+        for (String groupId :
+                Arrays.asList(
+                        "",
+                        "__internal",
+                        "default-*",
+                        "a*b",
+                        "default.consumer",
+                        "default/consumer",
+                        "default:consumer",
+                        "消费组")) {
+            for (String procedure : Arrays.asList("add_acl", "drop_acl", "list_acl")) {
+                String sql =
+                        String.format(
+                                "CALL %s.sys.%s('group:%s', 'ALLOW', 'User:group-consumer', 'DESCRIBE', '*')",
+                                CATALOG_NAME, procedure, groupId);
+                assertThatThrownBy(() -> tEnv.executeSql(sql).await())
+                        .rootCause()
+                        .isInstanceOf(InvalidConsumerGroupIdException.class);
+            }
+        }
     }
 
     @Test
@@ -592,6 +829,49 @@ public abstract class FlinkProcedureITCase {
                         "config_keys cannot be null or empty. Please specify valid configuration keys");
     }
 
+    @Test
+    void testListServerTag() throws Exception {
+        // 1. Initially, no server tags should exist.
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(String.format("Call %s.sys.list_server_tag()", CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[0]);
+        }
+
+        // 2. Add server tags for server 0 and 1.
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_server_tag('0,1', 'PERMANENT_OFFLINE')",
+                                CATALOG_NAME))
+                .await();
+
+        // 3. List server tags and verify.
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(String.format("Call %s.sys.list_server_tag()", CATALOG_NAME))
+                        .collect()) {
+            List<Row> results = CollectionUtil.iteratorToList(resultIterator);
+            assertThat(results).hasSize(2);
+            List<String> resultStrings =
+                    results.stream().map(Row::toString).collect(Collectors.toList());
+            assertThat(resultStrings)
+                    .containsExactlyInAnyOrder(
+                            "+I[0, rack-0, PERMANENT_OFFLINE]", "+I[1, rack-1, PERMANENT_OFFLINE]");
+        }
+
+        // 4. Remove server tags and verify empty again.
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.remove_server_tag('0,1', 'PERMANENT_OFFLINE')",
+                                CATALOG_NAME))
+                .await();
+
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(String.format("Call %s.sys.list_server_tag()", CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[0]);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testAddAndRemoveServerTag(boolean upperCase) throws Exception {
@@ -661,6 +941,121 @@ public abstract class FlinkProcedureITCase {
         }
     }
 
+    @Test
+    void testAddAndRemoveServerTagByRack() throws Exception {
+        // Cluster racks: server-0 -> rack-0, server-1 -> rack-1,
+        //                server-2 -> rack-2, server-3 -> rack-0
+        ZooKeeperClient zkClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+
+        // 1. Add a server tag by a single rack (rack-0: server-0 and server-3).
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.add_server_tag_by_rack('rack-0', 'TEMPORARY_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags()).isPresent();
+        assertThat(zkClient.getServerTags().get().getServerTags())
+                .containsEntry(0, ServerTag.TEMPORARY_OFFLINE)
+                .containsEntry(3, ServerTag.TEMPORARY_OFFLINE)
+                .doesNotContainKey(1)
+                .doesNotContainKey(2);
+
+        // 2. Remove a server tag by a single rack.
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.remove_server_tag_by_rack('rack-0', 'TEMPORARY_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags()).isNotPresent();
+
+        // 3. Add a server tag by multiple racks (rack-0, rack-1: server-0, server-1,
+        // server-3).
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.add_server_tag_by_rack('rack-0,rack-1', 'PERMANENT_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags().get().getServerTags())
+                .containsEntry(0, ServerTag.PERMANENT_OFFLINE)
+                .containsEntry(1, ServerTag.PERMANENT_OFFLINE)
+                .containsEntry(3, ServerTag.PERMANENT_OFFLINE)
+                .doesNotContainKey(2);
+
+        // cleanup
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.remove_server_tag_by_rack('rack-0,rack-1', 'PERMANENT_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags()).isNotPresent();
+
+        // 4. A rack with no currently registered TabletServer is a no-op.
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.add_server_tag_by_rack('rack-999', 'PERMANENT_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags()).isNotPresent();
+
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.remove_server_tag_by_rack('rack-999', 'PERMANENT_OFFLINE')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+
+        // 5. empty racks — IllegalArgumentException with clear message.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.add_server_tag_by_rack('', 'PERMANENT_OFFLINE')",
+                                                        CATALOG_NAME))
+                                        .await())
+                .rootCause()
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("racks cannot be null or empty");
+
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.add_server_tag_by_rack(',', 'PERMANENT_OFFLINE')",
+                                                        CATALOG_NAME))
+                                        .await())
+                .rootCause()
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("racks cannot be empty");
+
+        // 6. The serverTag remains case-insensitive even when no rack matches.
+        try (CloseableIterator<Row> resultIterator =
+                tEnv.executeSql(
+                                String.format(
+                                        "Call %s.sys.add_server_tag_by_rack('rack-999', 'permanent_offline')",
+                                        CATALOG_NAME))
+                        .collect()) {
+            assertCallResult(resultIterator, new String[] {"+I[success]"});
+        }
+        assertThat(zkClient.getServerTags()).isNotPresent();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testRebalance(boolean upperCase) throws Exception {
@@ -677,7 +1072,7 @@ public abstract class FlinkProcedureITCase {
 
         // first create some unbalance assignment table.
         for (int i = 0; i < 2; i++) {
-            String tableName = "reblance_test_tab_" + i;
+            String tableName = tableNames.tableName("reblance_test_tab_" + i);
             tEnv.executeSql(
                     String.format(
                             "create table %s (a int, b varchar, c bigint, d int ) "
@@ -739,6 +1134,18 @@ public abstract class FlinkProcedureITCase {
             assertCallResult(listProceduresIterator, new String[] {"+I[success]"});
         }
 
+        // The task may complete before the cancel request is processed. Wait for either valid
+        // terminal status before cleaning up the persisted task.
+        retry(
+                Duration.ofMinutes(2),
+                () -> {
+                    Optional<RebalanceProgress> finalProgressOpt =
+                            admin.listRebalanceProgress(progress.rebalanceId()).get();
+                    assertThat(finalProgressOpt).isPresent();
+                    assertThat(finalProgressOpt.get().status())
+                            .isIn(RebalanceStatus.CANCELED, RebalanceStatus.COMPLETED);
+                });
+
         // delete rebalance plan to avoid conflict with other tests.
         FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
     }
@@ -758,7 +1165,7 @@ public abstract class FlinkProcedureITCase {
 
         // first create some unbalance assignment table.
         for (int i = 0; i < 10; i++) {
-            String tableName = "reblance_test_tab_" + i;
+            String tableName = tableNames.tableName("reblance_test_tab_" + i);
             tEnv.executeSql(
                     String.format(
                             "create table %s (a int, b varchar, c bigint, d int ) "
@@ -807,11 +1214,14 @@ public abstract class FlinkProcedureITCase {
                                     .collect()) {
                         List<Row> listProgressResult = CollectionUtil.iteratorToList(rows);
                         Row row = listProgressResult.get(0);
-                        assertThat(row.getArity()).isEqualTo(4);
+                        assertThat(row.getArity()).isEqualTo(6);
                         assertThat(row.getField(0)).isEqualTo(progress.rebalanceId());
                         assertThat(row.getField(1)).isEqualTo(RebalanceStatus.COMPLETED.toString());
                         assertThat((String) row.getField(2)).endsWith("%");
                         assertThat((String) row.getField(3)).startsWith("{\"rebalance_id\":");
+                        assertThat(row.getField(4)).isInstanceOf(Instant.class);
+                        assertThat((Instant) row.getField(5))
+                                .isAfterOrEqualTo((Instant) row.getField(4));
                     }
                 });
     }
@@ -866,7 +1276,7 @@ public abstract class FlinkProcedureITCase {
             assertThat(results).hasSize(1);
             assertThat(results.stream().map(Row::toString).collect(Collectors.toList()))
                     .containsExactly(
-                            "+I[security.sasl.plain.credentials, root:******,guest:******,bob:******, DYNAMIC_SERVER_CONFIG]");
+                            "+I[security.sasl.plain.credentials, root:******,super:******,bob:******, DYNAMIC_SERVER_CONFIG]");
         }
 
         // Verify "bob" can authenticate by creating a catalog with bob's credentials.
@@ -894,8 +1304,93 @@ public abstract class FlinkProcedureITCase {
             List<Row> results = CollectionUtil.iteratorToList(resultIterator);
             assertThat(results.stream().map(Row::toString).collect(Collectors.toList()))
                     .containsExactly(
-                            "+I[security.sasl.plain.credentials, root:******,guest:******,bob:******, DYNAMIC_SERVER_CONFIG]");
+                            "+I[security.sasl.plain.credentials, root:******,super:******,bob:******, DYNAMIC_SERVER_CONFIG]");
         }
+
+        String credentialsKey = ConfigOptions.SERVER_SASL_CREDENTIALS.key();
+        String credentialsWithAlice = "root:password,super:passwords,bob:bob_pass,alice:alice_pass";
+        String credentialsWithChangedSuperUser =
+                "root:password,super:new-password,bob:bob_pass,alice:alice_pass";
+
+        // Security-related cluster configs require ALL rather than ALTER.
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_acl('CLUSTER', 'ALLOW', 'User:bob', 'ALTER', '*')",
+                                CATALOG_NAME))
+                .await();
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.set_cluster_configs('%s', '5min', '%s', '%s')",
+                                                        bobCatalog,
+                                                        ConfigOptions.KV_SNAPSHOT_INTERVAL.key(),
+                                                        credentialsKey,
+                                                        credentialsWithAlice))
+                                        .await())
+                .rootCause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("operate ALL");
+
+        // ALL allows Bob to alter ordinary credentials, but not super-user credentials.
+        // The super users of this cluster are "root" and "super" (see initConfig()), so even
+        // though Bob is granted CLUSTER ALL, he may only add/remove/change ordinary users like
+        // "alice"; changing or removing the "super" account is rejected.
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_acl('CLUSTER', 'ALLOW', 'User:bob', 'ALL', '*')",
+                                CATALOG_NAME))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.append_cluster_configs('%s', 'alice:alice_pass')",
+                                bobCatalog, credentialsKey))
+                .await();
+        // Bob (CLUSTER ALL, but not a super user) cannot change the super user's password.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.set_cluster_configs('%s', '%s')",
+                                                        bobCatalog,
+                                                        credentialsKey,
+                                                        credentialsWithChangedSuperUser))
+                                        .await())
+                .rootCause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining(
+                        "cannot modify credentials belonging to users in 'super.users'");
+        // Nor can he remove the super user account.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.subtract_cluster_configs('%s', 'super:passwords')",
+                                                        bobCatalog, credentialsKey))
+                                        .await())
+                .rootCause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining(
+                        "cannot modify credentials belonging to users in 'super.users'");
+
+        // A super user may alter another configured super user's credentials: "root" is a super
+        // user, so it can change the password of the "super" account and restore it afterwards.
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.set_cluster_configs('%s', '%s')",
+                                CATALOG_NAME, credentialsKey, credentialsWithChangedSuperUser))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.set_cluster_configs('%s', '%s')",
+                                CATALOG_NAME, credentialsKey, credentialsWithAlice))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.subtract_cluster_configs('%s', 'alice:alice_pass')",
+                                bobCatalog, credentialsKey))
+                .await();
+
         tEnv.executeSql("drop catalog " + bobCatalog);
 
         // Step 2: Delete user "bob" via subtract_cluster_configs
@@ -916,7 +1411,7 @@ public abstract class FlinkProcedureITCase {
             // After subtracting the only dynamically-added entry, the config may be empty
             assertThat(results.stream().map(Row::toString).collect(Collectors.toList()))
                     .containsExactly(
-                            "+I[security.sasl.plain.credentials, root:******,guest:******, DYNAMIC_SERVER_CONFIG]");
+                            "+I[security.sasl.plain.credentials, root:******,super:******, DYNAMIC_SERVER_CONFIG]");
         }
 
         // Verify "bob" can no longer authenticate.
@@ -930,6 +1425,16 @@ public abstract class FlinkProcedureITCase {
         tEnv.executeSql(
                         String.format(
                                 "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', 'User:bob', 'DESCRIBE', '*')",
+                                CATALOG_NAME))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', 'User:bob', 'ALTER', '*')",
+                                CATALOG_NAME))
+                .await();
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', 'User:bob', 'ALL', '*')",
                                 CATALOG_NAME))
                 .await();
         // Try to append a map entry with the same key as the existing "root" entry
@@ -1073,9 +1578,13 @@ public abstract class FlinkProcedureITCase {
         // set security information.
         conf.setString(ConfigOptions.SERVER_SECURITY_PROTOCOL_MAP.key(), "CLIENT:sasl");
         conf.setString("security.sasl.enabled.mechanisms", "plain");
+        // Two users are configured statically, and both of them are super users:
+        // "root" is the user the tests' default catalog connects with, and "super" is a second
+        // super user which is only used to verify that even a CLUSTER ALL grant does not allow
+        // altering the credentials of a super user account.
         conf.setString(
-                ConfigOptions.SERVER_SASL_CREDENTIALS.key(), "root:password,guest:passwords");
-        conf.set(ConfigOptions.SUPER_USERS, "User:root");
+                ConfigOptions.SERVER_SASL_CREDENTIALS.key(), "root:password,super:passwords");
+        conf.set(ConfigOptions.SUPER_USERS, "User:root;User:super");
         conf.set(ConfigOptions.AUTHORIZER_ENABLED, true);
         return conf;
     }

@@ -40,6 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -55,14 +56,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
+import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithBaseOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genRemoteLogSegmentFile;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
@@ -92,6 +96,8 @@ class RemoteLogDownloaderTest {
 
     @Test
     void testPrefetchNum() throws Exception {
+        int prefetchNum = conf.getInt(ConfigOptions.CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM);
+
         RemoteFileDownloader remoteFileDownloader = new RemoteFileDownloader(1);
         RemoteLogDownloader remoteLogDownloader =
                 new RemoteLogDownloader(
@@ -101,53 +107,76 @@ class RemoteLogDownloaderTest {
                         scannerMetricGroup,
                         10L);
         try {
-            // trigger auto download.
-            remoteLogDownloader.start();
-
             Path localLogDir = remoteLogDownloader.getLocalLogDir();
             TableBucket tb = new TableBucket(DATA1_TABLE_ID, 0);
             List<RemoteLogSegment> remoteLogSegments =
-                    buildRemoteLogSegmentList(tb, DATA1_PHYSICAL_TABLE_PATH, 5, conf, 10);
+                    buildRemoteLogSegmentList(
+                            tb, DATA1_PHYSICAL_TABLE_PATH, prefetchNum + 1, conf, 10);
             FsPath remoteLogTabletDir =
                     remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, tb);
             List<RemoteLogDownloadFuture> futures =
                     requestRemoteLogs(remoteLogDownloader, remoteLogTabletDir, remoteLogSegments);
 
-            // the first 4 segments should success.
+            // Drive the fetch loop explicitly so the background thread cannot acquire
+            // an idle prefetch permit while the permit count is being asserted.
+            for (int i = 0; i < prefetchNum; i++) {
+                remoteLogDownloader.fetchOnce();
+            }
+
+            // Only the first four segments should be downloaded.
             retry(
                     Duration.ofMinutes(1),
                     () -> {
-                        for (int i = 0; i < 4; i++) {
+                        for (int i = 0; i < prefetchNum; i++) {
                             assertThat(futures.get(i).isDone()).isTrue();
                         }
                     });
 
-            assertThat(FileUtils.listDirectory(localLogDir).length).isEqualTo(4);
-            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount()).isEqualTo(4);
+            assertThat(futures.get(prefetchNum).isDone()).isFalse();
+            assertThat(remoteLogDownloader.getSizeOfSegmentsToFetch()).isEqualTo(1);
+            assertThat(FileUtils.listDirectory(localLogDir).length).isEqualTo(prefetchNum);
+            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount())
+                    .isEqualTo(prefetchNum);
             assertThat(scannerMetricGroup.remoteFetchBytes().getCount())
                     .isEqualTo(
-                            remoteLogSegmentFilesLength(remoteLogSegments, remoteLogTabletDir, 4));
-            assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isEqualTo(0);
+                            remoteLogSegmentFilesLength(
+                                    remoteLogSegments, remoteLogTabletDir, prefetchNum));
+            assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isZero();
 
+            // Recycling one segment frees capacity for the fifth download.
             futures.get(0).getRecycleCallback().run();
-            // the 5th segment should success.
-            retry(Duration.ofMinutes(1), () -> assertThat(futures.get(4).isDone()).isTrue());
-            assertThat(FileUtils.listDirectory(localLogDir).length).isEqualTo(4);
-            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount()).isEqualTo(5);
+            assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isEqualTo(1);
+
+            // Fetch the segment 5.
+            remoteLogDownloader.fetchOnce();
+
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> assertThat(futures.get(prefetchNum).isDone()).isTrue());
+
+            assertThat(remoteLogDownloader.getSizeOfSegmentsToFetch()).isZero();
+            assertThat(FileUtils.listDirectory(localLogDir).length).isEqualTo(prefetchNum);
+            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount())
+                    .isEqualTo(prefetchNum + 1);
             assertThat(scannerMetricGroup.remoteFetchBytes().getCount())
                     .isEqualTo(
-                            remoteLogSegmentFilesLength(remoteLogSegments, remoteLogTabletDir, 5));
-            assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isEqualTo(0);
+                            remoteLogSegmentFilesLength(
+                                    remoteLogSegments, remoteLogTabletDir, prefetchNum + 1));
+            assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isZero();
 
+            // Recycling two more segments must return two permits.
             futures.get(1).getRecycleCallback().run();
             futures.get(2).getRecycleCallback().run();
             assertThat(remoteLogDownloader.getPrefetchSemaphore().availablePermits()).isEqualTo(2);
-            // the removal of log files are async, so we need to wait for the removal.
+
+            // Start the background thread to process asynchronous file cleanup.
+            remoteLogDownloader.start();
             retry(
                     Duration.ofMinutes(1),
-                    () -> assertThat(FileUtils.listDirectory(localLogDir).length).isEqualTo(2));
+                    () ->
+                            assertThat(FileUtils.listDirectory(localLogDir).length)
+                                    .isEqualTo(prefetchNum - 2));
 
-            // test cleanup
             remoteLogDownloader.close();
             assertThat(localLogDir.toFile().exists()).isFalse();
         } finally {
@@ -175,13 +204,14 @@ class RemoteLogDownloaderTest {
             FsPath tabletDir =
                     remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, tableBucket);
 
-            RemoteLogDownloadFuture firstDownload = downloader.requestRemoteLog(tabletDir, segment);
+            RemoteLogDownloadFuture firstDownload =
+                    downloader.requestRemoteLog(tabletDir, segment, 0);
             downloader.fetchOnce();
             retry(Duration.ofSeconds(30), () -> assertThat(firstDownload.isDone()).isTrue());
 
             RemoteLogDownloadFuture duplicateDownload =
-                    downloader.requestRemoteLog(tabletDir, segment);
-            FileLogRecords openReader = firstDownload.getFileLogRecords(0);
+                    downloader.requestRemoteLog(tabletDir, segment, 0);
+            FileLogRecords openReader = firstDownload.getFileLogRecords();
             try {
                 downloader.fetchOnce();
                 assertThat(duplicateDownloadCopyStarted.await(30, TimeUnit.SECONDS)).isTrue();
@@ -190,7 +220,7 @@ class RemoteLogDownloaderTest {
                 retry(
                         Duration.ofSeconds(30),
                         () -> assertThat(duplicateDownload.isDone()).isTrue());
-                duplicateDownload.getFileLogRecords(0).closeHandlers();
+                duplicateDownload.getFileLogRecords().closeHandlers();
             } finally {
                 continueDuplicateDownload.countDown();
                 openReader.closeHandlers();
@@ -201,6 +231,61 @@ class RemoteLogDownloaderTest {
             IOUtils.closeQuietly(downloader);
             IOUtils.closeQuietly(fileDownloader);
         }
+    }
+
+    @Test
+    void testDifferentStartPositionsHaveIndependentFiles() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID, 0);
+        RemoteLogSegment segment =
+                buildRemoteLogSegmentList(bucket, DATA1_PHYSICAL_TABLE_PATH, 1, conf, 10).get(0);
+        FsPath tabletDir = remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, bucket);
+        FsPath path = RemoteLogDownloader.getFsPathAndFileName(tabletDir, segment, 0).getPath();
+        int startPosition;
+        try (FileLogRecords file = FileLogRecords.open(new File(path.getPath()))) {
+            startPosition = file.sizeInBytes();
+            file.append(genMemoryLogRecordsWithBaseOffset(DATA1.size(), DATA1));
+        }
+
+        try (RemoteFileDownloader fileDownloader = new RemoteFileDownloader(1);
+                RemoteLogDownloader downloader =
+                        new RemoteLogDownloader(
+                                DATA1_TABLE_PATH.toString(),
+                                conf,
+                                fileDownloader,
+                                scannerMetricGroup,
+                                10L)) {
+            RemoteLogDownloadFuture full = downloader.requestRemoteLog(tabletDir, segment, 0);
+            downloader.fetchOnce();
+            RemoteLogDownloadFuture suffix =
+                    downloader.requestRemoteLog(tabletDir, segment, startPosition);
+            downloader.fetchOnce();
+            waitUntil(suffix::isDone, Duration.ofSeconds(30), "suffix download timeout");
+
+            // Recycle the full segment before opening the suffix, as on resubscription.
+            full.discard();
+            downloader.start();
+            retry(
+                    Duration.ofSeconds(30),
+                    () -> assertThat(localFile(downloader, tabletDir, segment)).doesNotExist());
+            FileLogRecords records = suffix.getFileLogRecords();
+            try {
+                assertThat(records.batches().iterator().next().baseLogOffset())
+                        .isEqualTo(DATA1.size());
+            } finally {
+                records.closeHandlers();
+            }
+        }
+    }
+
+    @Test
+    void testSeekPastEndDoesNotPublishEmptyFile() throws Exception {
+        Path remoteFile = Files.write(remoteDataDir.toPath().resolve("remote.log"), new byte[] {1});
+        FsPathAndFileName file = new FsPathAndFileName(new FsPath(remoteFile.toUri()), "local.log");
+        try (RemoteFileDownloader downloader = new RemoteFileDownloader(1)) {
+            assertThatThrownBy(() -> downloader.downloadFileAsync(file, localDir.toPath(), 2).get())
+                    .hasRootCauseInstanceOf(EOFException.class);
+        }
+        assertThat(FileUtils.listDirectory(localDir.toPath())).isEmpty();
     }
 
     @Test
@@ -233,7 +318,8 @@ class RemoteLogDownloaderTest {
                                     downloader
                                             .downloadFileAsync(
                                                     new FsPathAndFileName(remotePath, "local.log"),
-                                                    localDir.toPath())
+                                                    localDir.toPath(),
+                                                    0)
                                             .get())
                     .hasCauseInstanceOf(OutOfMemoryError.class);
         }
@@ -254,7 +340,7 @@ class RemoteLogDownloaderTest {
             FsPath tabletDir =
                     remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, tableBucket);
 
-            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment);
+            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment, 0);
             future.discard();
             future.discard();
 
@@ -278,7 +364,8 @@ class RemoteLogDownloaderTest {
             }
 
             @Override
-            protected long downloadFile(Path targetFilePath, FsPath remoteFilePath)
+            protected long downloadFile(
+                    Path targetFilePath, FsPath remoteFilePath, long startPosition)
                     throws IOException {
                 downloadStarted.countDown();
                 try {
@@ -286,7 +373,7 @@ class RemoteLogDownloaderTest {
                 } catch (InterruptedException e) {
                     throw new IOException("Interrupted while blocking", e);
                 }
-                return super.downloadFile(targetFilePath, remoteFilePath);
+                return super.downloadFile(targetFilePath, remoteFilePath, startPosition);
             }
         }
 
@@ -303,7 +390,7 @@ class RemoteLogDownloaderTest {
                     remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, tableBucket);
             File localFile = localFile(downloader, tabletDir, segment);
 
-            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment);
+            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment, 0);
             downloader.fetchOnce();
             assertThat(downloadStarted.await(30, TimeUnit.SECONDS)).isTrue();
             assertThat(downloader.getPrefetchSemaphore().availablePermits()).isEqualTo(3);
@@ -340,7 +427,7 @@ class RemoteLogDownloaderTest {
                     remoteLogTabletDir(remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, tableBucket);
             File localFile = localFile(downloader, tabletDir, segment);
 
-            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment);
+            RemoteLogDownloadFuture future = downloader.requestRemoteLog(tabletDir, segment, 0);
             downloader.fetchOnce();
             retry(Duration.ofMinutes(1), () -> assertThat(future.isDone()).isTrue());
             assertThat(downloader.getPrefetchSemaphore().availablePermits()).isEqualTo(3);
@@ -368,10 +455,11 @@ class RemoteLogDownloaderTest {
             }
 
             @Override
-            protected long downloadFile(Path targetFilePath, FsPath remoteFilePath)
+            protected long downloadFile(
+                    Path targetFilePath, FsPath remoteFilePath, long startPosition)
                     throws IOException {
                 threadNames.add(Thread.currentThread().getName());
-                return super.downloadFile(targetFilePath, remoteFilePath);
+                return super.downloadFile(targetFilePath, remoteFilePath, startPosition);
             }
         }
 
@@ -408,7 +496,7 @@ class RemoteLogDownloaderTest {
                         remoteLogTabletDir(
                                 remoteLogDir, DATA1_PHYSICAL_TABLE_PATH, segment.tableBucket());
                 RemoteLogDownloadFuture future =
-                        remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment);
+                        remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment, 0);
                 futures.put(segment.remoteLogSegmentId(), future);
             }
 
@@ -523,7 +611,8 @@ class RemoteLogDownloaderTest {
             }
 
             @Override
-            protected long downloadFile(Path targetFilePath, FsPath remoteFilePath)
+            protected long downloadFile(
+                    Path targetFilePath, FsPath remoteFilePath, long startPosition)
                     throws IOException {
                 int count = enteredCount.incrementAndGet();
                 boolean shouldBlock = count > 1;
@@ -537,7 +626,7 @@ class RemoteLogDownloaderTest {
                     }
                 }
                 try {
-                    return super.downloadFile(targetFilePath, remoteFilePath);
+                    return super.downloadFile(targetFilePath, remoteFilePath, startPosition);
                 } finally {
                     if (shouldBlock) {
                         inFlightFinished.countDown();
@@ -596,6 +685,144 @@ class RemoteLogDownloaderTest {
         }
     }
 
+    @Test
+    void testDiscardDoesNotReportDownloadFailure() {
+        CompletableFuture<File> logFileFuture = new CompletableFuture<>();
+        AtomicInteger completionCount = new AtomicInteger();
+        RemoteLogDownloadFuture remoteLogDownloadFuture =
+                new RemoteLogDownloadFuture(
+                        logFileFuture, () -> {}, () -> logFileFuture.cancel(false));
+        remoteLogDownloadFuture.whenComplete(ignored -> completionCount.incrementAndGet());
+
+        remoteLogDownloadFuture.discard();
+
+        assertThat(logFileFuture).isCancelled();
+        assertThat(completionCount).hasValue(0);
+    }
+
+    @Test
+    void testFetchException() {
+        conf.set(ConfigOptions.CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM, 1);
+        RemoteFileDownloader remoteFileDownloader =
+                new RemoteFileDownloader(1) {
+                    @Override
+                    protected long downloadFile(
+                            Path targetFilePath, FsPath remoteFilePath, long startPosition)
+                            throws IOException {
+                        throw new IOException("Test fetch exception");
+                    }
+                };
+        RemoteLogDownloader remoteLogDownloader =
+                new RemoteLogDownloader(
+                        DATA1_TABLE_PATH.toString(),
+                        conf,
+                        remoteFileDownloader,
+                        scannerMetricGroup,
+                        10L);
+        try {
+            remoteLogDownloader.start();
+
+            TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 0);
+            RemoteLogSegment nonExistLogSegment =
+                    RemoteLogSegment.Builder.builder()
+                            .tableBucket(tableBucket)
+                            .physicalTablePath(DATA1_PHYSICAL_TABLE_PATH)
+                            .remoteLogSegmentId(UUID.randomUUID())
+                            .remoteLogStartOffset(1)
+                            .remoteLogEndOffset(2)
+                            .maxTimestamp(2)
+                            .segmentSizeInBytes(Integer.MAX_VALUE)
+                            .build();
+
+            RemoteLogDownloadFuture remoteLogDownloadFuture =
+                    remoteLogDownloader.requestRemoteLog(remoteLogDir, nonExistLogSegment, 0);
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> assertThat(remoteLogDownloadFuture.isDone()).isTrue());
+            assertThatThrownBy(remoteLogDownloadFuture::getFileLogRecords)
+                    .cause()
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining(
+                            String.format(
+                                    "Failed to download remote log segment file %s, retry count %d",
+                                    RemoteLogDownloader.getFsPathAndFileName(
+                                                    remoteLogDir, nonExistLogSegment, 0)
+                                            .getFileName(),
+                                    conf.getInt(
+                                            ConfigOptions
+                                                    .CLIENT_SCANNER_REMOTE_LOG_FETCH_MAX_RETRIES)))
+                    .rootCause()
+                    .hasMessageContaining("Test fetch exception");
+            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount()).isEqualTo(6);
+
+            RemoteLogSegment secondLogSegment =
+                    RemoteLogSegment.Builder.builder()
+                            .tableBucket(tableBucket)
+                            .physicalTablePath(DATA1_PHYSICAL_TABLE_PATH)
+                            .remoteLogSegmentId(UUID.randomUUID())
+                            .remoteLogStartOffset(3)
+                            .remoteLogEndOffset(4)
+                            .maxTimestamp(4)
+                            .segmentSizeInBytes(Integer.MAX_VALUE)
+                            .build();
+            RemoteLogDownloadFuture secondDownloadFuture =
+                    remoteLogDownloader.requestRemoteLog(remoteLogDir, secondLogSegment, 0);
+            retry(Duration.ofMinutes(1), () -> assertThat(secondDownloadFuture.isDone()).isTrue());
+            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount()).isEqualTo(12);
+        } finally {
+            IOUtils.closeQuietly(remoteLogDownloader);
+            IOUtils.closeQuietly(remoteFileDownloader);
+        }
+    }
+
+    @Test
+    void testConfigurableMaxRetryCount() {
+        conf.set(ConfigOptions.CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM, 1);
+        conf.set(ConfigOptions.CLIENT_SCANNER_REMOTE_LOG_FETCH_MAX_RETRIES, 0);
+        RemoteFileDownloader remoteFileDownloader =
+                new RemoteFileDownloader(1) {
+                    @Override
+                    protected long downloadFile(
+                            Path targetFilePath, FsPath remoteFilePath, long startPosition)
+                            throws IOException {
+                        throw new IOException("Test fetch exception");
+                    }
+                };
+        RemoteLogDownloader remoteLogDownloader =
+                new RemoteLogDownloader(
+                        DATA1_TABLE_PATH.toString(),
+                        conf,
+                        remoteFileDownloader,
+                        scannerMetricGroup,
+                        10L);
+        try {
+            remoteLogDownloader.start();
+            TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 0);
+            RemoteLogSegment segment =
+                    RemoteLogSegment.Builder.builder()
+                            .tableBucket(tableBucket)
+                            .physicalTablePath(DATA1_PHYSICAL_TABLE_PATH)
+                            .remoteLogSegmentId(UUID.randomUUID())
+                            .remoteLogStartOffset(1)
+                            .remoteLogEndOffset(2)
+                            .maxTimestamp(2)
+                            .segmentSizeInBytes(Integer.MAX_VALUE)
+                            .build();
+
+            RemoteLogDownloadFuture future =
+                    remoteLogDownloader.requestRemoteLog(remoteLogDir, segment, 0);
+            retry(Duration.ofMinutes(1), () -> assertThat(future.isDone()).isTrue());
+            assertThat(scannerMetricGroup.remoteFetchRequestCount().getCount()).isEqualTo(1);
+            assertThatThrownBy(future::getFileLogRecords)
+                    .cause()
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("retry count 0");
+        } finally {
+            IOUtils.closeQuietly(remoteLogDownloader);
+            IOUtils.closeQuietly(remoteFileDownloader);
+        }
+    }
+
     private static class BlockingRemoteFileDownloader extends RemoteFileDownloader {
         private final CountDownLatch duplicateDownloadCopyStarted;
         private final CountDownLatch continueDuplicateDownload;
@@ -610,7 +837,8 @@ class RemoteLogDownloaderTest {
         }
 
         @Override
-        protected long downloadFile(Path targetFilePath, FsPath remoteFilePath) throws IOException {
+        protected long downloadFile(Path targetFilePath, FsPath remoteFilePath, long startPosition)
+                throws IOException {
             if (downloadCount.incrementAndGet() == 2) {
                 FileSystem blockingFileSystem =
                         new LocalFileSystem() {
@@ -645,7 +873,7 @@ class RemoteLogDownloaderTest {
                             }
                         };
             }
-            return super.downloadFile(targetFilePath, remoteFilePath);
+            return super.downloadFile(targetFilePath, remoteFilePath, startPosition);
         }
     }
 
@@ -661,7 +889,7 @@ class RemoteLogDownloaderTest {
                         .maxTimestamp(maxTimestamp)
                         .segmentSizeInBytes(Integer.MAX_VALUE)
                         .build();
-        return new RemoteLogDownloadRequest(remoteLogSegment, remoteLogDir);
+        return new RemoteLogDownloadRequest(remoteLogSegment, remoteLogDir, 0);
     }
 
     private List<RemoteLogDownloadFuture> requestRemoteLogs(
@@ -671,7 +899,7 @@ class RemoteLogDownloaderTest {
         List<RemoteLogDownloadFuture> futures = new ArrayList<>();
         for (RemoteLogSegment segment : remoteLogSegments) {
             RemoteLogDownloadFuture future =
-                    remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment);
+                    remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment, 0);
             futures.add(future);
         }
         return futures;
@@ -713,7 +941,7 @@ class RemoteLogDownloaderTest {
                         segment ->
                                 new File(
                                                 RemoteLogDownloader.getFsPathAndFileName(
-                                                                remoteLogTabletDir, segment)
+                                                                remoteLogTabletDir, segment, 0)
                                                         .getPath()
                                                         .getPath())
                                         .length())
@@ -724,7 +952,7 @@ class RemoteLogDownloaderTest {
             RemoteLogDownloader downloader, FsPath remoteLogTabletDir, RemoteLogSegment segment) {
         return new File(
                 downloader.getLocalLogDir().toFile(),
-                RemoteLogDownloader.getFsPathAndFileName(remoteLogTabletDir, segment)
+                RemoteLogDownloader.getFsPathAndFileName(remoteLogTabletDir, segment, 0)
                         .getFileName());
     }
 }

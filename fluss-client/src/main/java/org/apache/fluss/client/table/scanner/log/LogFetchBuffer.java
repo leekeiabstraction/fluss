@@ -18,8 +18,10 @@
 package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.WakeupException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,7 +37,6 @@ import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -62,6 +63,10 @@ public class LogFetchBuffer implements AutoCloseable {
 
     private final Lock lock = new ReentrantLock();
     private final Condition notEmptyCondition = lock.newCondition();
+
+    @GuardedBy("lock")
+    private boolean offsetResetCompleted;
+
     private final AtomicBoolean wokenup = new AtomicBoolean(false);
 
     @GuardedBy("lock")
@@ -73,17 +78,19 @@ public class LogFetchBuffer implements AutoCloseable {
     @GuardedBy("lock")
     private @Nullable CompletedFetch nextInLineFetch;
 
+    @GuardedBy("lock")
+    private @Nullable Throwable throwable;
+
     public LogFetchBuffer() {
         this.completedFetches = new LinkedList<>();
     }
 
     /**
-     * Returns {@code true} if there are no completed fetches pending to return to the user.
-     *
-     * @return {@code true} if the buffer is empty, {@code false} otherwise
+     * @return {@code true} if there are no completed fetches pending to return to the user and no
+     *     error has been recorded, {@code false} otherwise
      */
     boolean isEmpty() {
-        return inLock(lock, completedFetches::isEmpty);
+        return inLock(lock, () -> completedFetches.isEmpty() && throwable == null);
     }
 
     void pend(PendingFetch pendingFetch) {
@@ -100,7 +107,11 @@ public class LogFetchBuffer implements AutoCloseable {
      * Tries to complete the pending fetches in order, convert them into completed fetches in the
      * buffer.
      */
-    void tryComplete(TableBucket tableBucket) {
+    void tryComplete(TableBucket tableBucket, Throwable t) {
+        if (t != null) {
+            recordException(t);
+            return;
+        }
         inLock(
                 lock,
                 () -> {
@@ -124,6 +135,15 @@ public class LogFetchBuffer implements AutoCloseable {
                             this.pendingFetches.remove(tableBucket);
                         }
                     }
+                });
+    }
+
+    void recordException(Throwable failure) {
+        inLock(
+                lock,
+                () -> {
+                    throwable = failure;
+                    notEmptyCondition.signalAll();
                 });
     }
 
@@ -157,12 +177,22 @@ public class LogFetchBuffer implements AutoCloseable {
         inLock(lock, () -> this.nextInLineFetch = nextInLineFetch);
     }
 
-    CompletedFetch peek() {
-        return inLock(lock, completedFetches::peek);
+    CompletedFetch peek() throws FetchException {
+        return inLock(
+                lock,
+                () -> {
+                    checkException();
+                    return completedFetches.peek();
+                });
     }
 
-    CompletedFetch poll() {
-        return inLock(lock, completedFetches::poll);
+    CompletedFetch poll() throws FetchException {
+        return inLock(
+                lock,
+                () -> {
+                    checkException();
+                    return completedFetches.poll();
+                });
     }
 
     /**
@@ -187,20 +217,31 @@ public class LogFetchBuffer implements AutoCloseable {
                         if (wokenup.compareAndSet(true, false)) {
                             throw new WakeupException("The await is wakeup.");
                         }
+                        if (offsetResetCompleted) {
+                            offsetResetCompleted = false;
+                            return true;
+                        }
                         long remainingNanos = deadlineNanos - System.nanoTime();
                         if (remainingNanos <= 0) {
                             // false for timeout
                             return false;
                         }
 
-                        if (notEmptyCondition.await(remainingNanos, TimeUnit.NANOSECONDS)) {
-                            // true for signal
-                            return true;
-                        }
+                        notEmptyCondition.awaitNanos(remainingNanos);
                     }
 
                     // true for wakeup or we have data to return
                     return true;
+                });
+    }
+
+    /** Let poll prepare new fetches even if the reset completed just before it began waiting. */
+    void signalOffsetReset() {
+        inLock(
+                lock,
+                () -> {
+                    offsetResetCompleted = true;
+                    notEmptyCondition.signalAll();
                 });
     }
 
@@ -280,6 +321,12 @@ public class LogFetchBuffer implements AutoCloseable {
     /** Return the set of {@link TableBucket buckets} for which we have pending fetches. */
     Set<TableBucket> pendedBuckets() {
         return inLock(lock, pendingFetches::keySet);
+    }
+
+    void checkException() throws FetchException {
+        if (throwable != null) {
+            throw new FetchException(ExceptionUtils.stripCompletionException(throwable));
+        }
     }
 
     @Override

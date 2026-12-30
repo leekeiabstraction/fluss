@@ -749,7 +749,7 @@ class ColumnGroupLogTest extends LogTestBase {
         logTablet.updateHighWatermark(60L);
         logTablet.updateLakeLogStartOffset(0L);
         assertThat(logTablet.logStartOffset()).isEqualTo(0L);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
 
         // The rows below 40 can no longer be enriched (their base rows are not in log storage),
         // so they count as complete: readers of the group are not stuck behind them and the
@@ -763,13 +763,13 @@ class ColumnGroupLogTest extends LogTestBase {
 
         // and a lake start offset that moves (or is loaded late) changes nothing
         logTablet.updateLakeLogStartOffset(45L);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
         assertThat(logTablet.getColumnGroupLogEndOffset(GROUP)).isEqualTo(50L);
         // rows tiered to remote storage and deleted locally still count as stored
-        logTablet.updateRemoteLogStartOffset(40L);
+        logTablet.updateRemoteLogOffsets(40L, -1L, -1L);
         logTablet.truncateFullyAndStartAt(60L);
         assertThat(logTablet.localLogStartOffset()).isEqualTo(60L);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
     }
 
     @Test

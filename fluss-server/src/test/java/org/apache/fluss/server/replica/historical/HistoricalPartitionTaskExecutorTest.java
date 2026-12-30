@@ -19,9 +19,12 @@ package org.apache.fluss.server.replica.historical;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.ConfigException;
+import org.apache.fluss.utils.function.SupplierWithException;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -31,13 +34,87 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link HistoricalPartitionTaskExecutor}. */
 class HistoricalPartitionTaskExecutorTest {
+
+    @ParameterizedTest
+    @EnumSource(ShutdownFailure.class)
+    void testCloseCancelsRequestsWithoutForcingShutdown(ShutdownFailure failure) {
+        ManualExecutor executor = new ManualExecutor();
+        AtomicInteger waits = new AtomicInteger();
+        executor.terminationResult =
+                () -> {
+                    waits.incrementAndGet();
+                    if (failure == ShutdownFailure.INTERRUPTED) {
+                        throw new InterruptedException("Simulated shutdown interruption.");
+                    }
+                    return false; // Simulate TIMEOUT without actually waiting ten seconds.
+                };
+
+        HistoricalPartitionTaskExecutor taskExecutor =
+                new HistoricalPartitionTaskExecutor(configuration(1), executor);
+        try {
+            CompletableFuture<String> request;
+            try (HistoricalPartitionTaskExecutor closingExecutor = taskExecutor) {
+                request = closingExecutor.submit(() -> "accepted", () -> "throttled");
+            }
+
+            // Neither timeout nor interruption should prevent the caller's remaining cleanup.
+            assertThat(waits).hasValue(1);
+            assertThat(request).isCancelled();
+            assertThat(taskExecutor.numInflightRequests()).isZero();
+            assertThat(executor.forcedShutdown).isFalse();
+            assertThat(Thread.currentThread().isInterrupted())
+                    .isEqualTo(failure == ShutdownFailure.INTERRUPTED);
+        } finally {
+            //noinspection ResultOfMethodCallIgnored -- clear the interrupt set by this test
+            Thread.interrupted();
+            executor.runAll();
+        }
+    }
+
+    @Test
+    void testCloseRejectsQueuedAndNewRequests() {
+        ManualExecutor executor = new ManualExecutor();
+        try (HistoricalPartitionTaskExecutor taskExecutor =
+                new HistoricalPartitionTaskExecutor(configuration(3), executor)) {
+            List<String> executed = new ArrayList<>();
+            CompletableFuture<Boolean> unordered =
+                    taskExecutor.submit(() -> executed.add("unordered"), () -> false);
+            CompletableFuture<Boolean> first =
+                    taskExecutor.submitOrdered("key", () -> executed.add("first"), () -> false);
+            CompletableFuture<Boolean> next =
+                    taskExecutor.submitOrdered("key", () -> executed.add("next"), () -> false);
+            executor.terminationResult =
+                    () -> {
+                        executor.runAll();
+                        return executor.isTerminated();
+                    };
+
+            taskExecutor.close();
+
+            assertThat(executed).isEmpty();
+            assertThatThrownBy(unordered::join)
+                    .hasCauseInstanceOf(RejectedExecutionException.class);
+            assertThatThrownBy(first::join).hasCauseInstanceOf(RejectedExecutionException.class);
+            assertThatThrownBy(next::join).hasCauseInstanceOf(RejectedExecutionException.class);
+            assertThat(taskExecutor.numInflightRequests()).isZero();
+            assertThatThrownBy(() -> taskExecutor.submit(() -> "accepted", () -> "throttled"))
+                    .isInstanceOf(RejectedExecutionException.class);
+            assertThatThrownBy(
+                            () ->
+                                    taskExecutor.submitOrdered(
+                                            "key", () -> "accepted", () -> "throttled"))
+                    .isInstanceOf(RejectedExecutionException.class);
+        }
+    }
 
     @Test
     void testSharedRequestLimit() throws Exception {
@@ -55,6 +132,33 @@ class HistoricalPartitionTaskExecutorTest {
         executor.runNext();
         assertThat(first).isCompletedWithValue("accepted");
         assertThat(taskExecutor.numInflightRequests()).isZero();
+    }
+
+    @Test
+    void testReconfiguresRequestLimitWhileRequestsAreInflight() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        HistoricalPartitionTaskExecutor taskExecutor =
+                new HistoricalPartitionTaskExecutor(configuration(2), executor);
+
+        CompletableFuture<String> first = taskExecutor.submit(() -> "accepted", () -> "throttled");
+        CompletableFuture<String> second = taskExecutor.submit(() -> "accepted", () -> "throttled");
+        taskExecutor.reconfigure(configuration(1));
+
+        CompletableFuture<String> third = taskExecutor.submit(() -> "accepted", () -> "throttled");
+        assertThat(third).isCompletedWithValue("throttled");
+        assertThat(taskExecutor.numInflightRequests()).isEqualTo(2);
+
+        executor.runNext();
+        executor.runNext();
+        assertThat(first).isCompletedWithValue("accepted");
+        assertThat(second).isCompletedWithValue("accepted");
+        assertThat(taskExecutor.numInflightRequests()).isZero();
+
+        taskExecutor.reconfigure(configuration(2));
+        CompletableFuture<String> fourth = taskExecutor.submit(() -> "accepted", () -> "throttled");
+        assertThat(fourth).isNotDone();
+        executor.runNext();
+        assertThat(fourth).isCompletedWithValue("accepted");
     }
 
     @Test
@@ -171,6 +275,51 @@ class HistoricalPartitionTaskExecutorTest {
                         ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE.key());
     }
 
+    @Test
+    void testReconfigureRejectsNonPositiveValues() {
+        HistoricalPartitionTaskExecutor taskExecutor =
+                new HistoricalPartitionTaskExecutor(configuration(1), new ManualExecutor());
+
+        Configuration invalidThreadPoolSize = configuration(1);
+        invalidThreadPoolSize.set(
+                ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE, 0);
+        assertThatThrownBy(() -> taskExecutor.reconfigure(invalidThreadPoolSize))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(
+                        ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE.key());
+
+        assertThatThrownBy(() -> taskExecutor.reconfigure(configuration(0)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(
+                        ConfigOptions.NETTY_SERVER_MAX_QUEUED_HISTORICAL_REQUESTS.key());
+    }
+
+    @Test
+    void testReconfiguresThreadPoolMaxSize() {
+        Configuration initialConf = configuration(1);
+        initialConf.set(ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE, 1);
+        ThreadPoolExecutor executor =
+                new ThreadPoolExecutor(1, 1, 1L, TimeUnit.MINUTES, new LinkedBlockingQueue<>());
+        HistoricalPartitionTaskExecutor taskExecutor =
+                new HistoricalPartitionTaskExecutor(initialConf, executor);
+
+        try {
+            Configuration largerConf = new Configuration(initialConf);
+            largerConf.set(ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE, 3);
+            taskExecutor.reconfigure(largerConf);
+            assertThat(executor.getCorePoolSize()).isEqualTo(3);
+            assertThat(executor.getMaximumPoolSize()).isEqualTo(3);
+
+            Configuration smallerConf = new Configuration(largerConf);
+            smallerConf.set(ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE, 1);
+            taskExecutor.reconfigure(smallerConf);
+            assertThat(executor.getCorePoolSize()).isEqualTo(1);
+            assertThat(executor.getMaximumPoolSize()).isEqualTo(1);
+        } finally {
+            taskExecutor.close();
+        }
+    }
+
     private static Configuration configuration(int maxQueuedHistoricalRequests) {
         Configuration conf = new Configuration();
         conf.set(
@@ -179,9 +328,17 @@ class HistoricalPartitionTaskExecutorTest {
         return conf;
     }
 
+    private enum ShutdownFailure {
+        TIMEOUT,
+        INTERRUPTED
+    }
+
     private static final class ManualExecutor extends AbstractExecutorService {
         private final BlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
         private volatile boolean shutdown;
+        private boolean forcedShutdown;
+        private SupplierWithException<Boolean, InterruptedException> terminationResult =
+                this::isTerminated;
 
         @Override
         public void shutdown() {
@@ -191,6 +348,7 @@ class HistoricalPartitionTaskExecutorTest {
         @Override
         public List<Runnable> shutdownNow() {
             shutdown = true;
+            forcedShutdown = true;
             List<Runnable> remainingTasks = new ArrayList<>();
             tasks.drainTo(remainingTasks);
             return remainingTasks;
@@ -207,8 +365,9 @@ class HistoricalPartitionTaskExecutorTest {
         }
 
         @Override
-        public boolean awaitTermination(long timeout, TimeUnit unit) {
-            return isTerminated();
+        public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            assertThat(unit.toSeconds(timeout)).isEqualTo(10);
+            return terminationResult.get();
         }
 
         @Override
@@ -227,6 +386,13 @@ class HistoricalPartitionTaskExecutorTest {
 
         private int numQueuedTasks() {
             return tasks.size();
+        }
+
+        private void runAll() {
+            Runnable task;
+            while ((task = tasks.poll()) != null) {
+                task.run();
+            }
         }
     }
 }

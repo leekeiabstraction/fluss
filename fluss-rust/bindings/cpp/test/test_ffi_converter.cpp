@@ -62,6 +62,83 @@ TEST(FfiConverterTest, KvBackpressureConfiguration) {
     EXPECT_TRUE(fluss::ErrorCode::IsRetriable(72));
 }
 
+TEST(FfiConverterTest, ScannerLogCheckCrcConfiguration) {
+    fluss::Configuration config;
+    EXPECT_TRUE(config.scanner_log_check_crc);
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).scanner_log_check_crc);
+    config.scanner_log_check_crc = false;
+    EXPECT_FALSE(fluss::utils::to_ffi_config(config).scanner_log_check_crc);
+}
+
+TEST(FfiConverterTest, RemoteLogDirectoryConfiguration) {
+    fluss::Configuration config;
+    EXPECT_TRUE(config.scanner_io_tmp_dir.empty());
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).scanner_io_tmp_dir.empty());
+    config.scanner_io_tmp_dir = "/tmp/fluss logs";
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(std::string(ffi_config.scanner_io_tmp_dir), "/tmp/fluss logs");
+}
+
+TEST(FfiConverterTest, FilesystemSecurityTokenRenewalBackoffConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(config.filesystem_security_token_renewal_backoff_ms, 30000u);
+
+    config.filesystem_security_token_renewal_backoff_ms = 2500;
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(ffi_config.filesystem_security_token_renewal_backoff_ms, 2500u);
+}
+
+TEST(FfiConverterTest, WriterRetryBackoffConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(config.writer_retry_backoff_ms, 100u);
+    EXPECT_EQ(config.writer_retry_max_backoff_ms, 1000u);
+
+    config.writer_retry_backoff_ms = 250;
+    config.writer_retry_max_backoff_ms = 5000;
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(ffi_config.writer_retry_backoff_ms, 250u);
+    EXPECT_EQ(ffi_config.writer_retry_max_backoff_ms, 5000u);
+}
+
+TEST(FfiConverterTest, ConnectionMaxIdleTimeConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(fluss::utils::to_ffi_config(config).connection_max_idle_time_ms, 600000u);
+
+    config.connection_max_idle_time_ms = 60000;
+    EXPECT_EQ(fluss::utils::to_ffi_config(config).connection_max_idle_time_ms, 60000u);
+
+    config.connection_max_idle_time_ms = 0;
+    EXPECT_EQ(fluss::utils::to_ffi_config(config).connection_max_idle_time_ms, 0u);
+}
+
+TEST(FfiConverterTest, LookupRetryBackoffConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(config.lookup_retry_backoff_ms, 100u);
+    EXPECT_EQ(config.lookup_retry_max_backoff_ms, 1000u);
+
+    config.lookup_retry_backoff_ms = 250;
+    config.lookup_retry_max_backoff_ms = 5000;
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(ffi_config.lookup_retry_backoff_ms, 250u);
+    EXPECT_EQ(ffi_config.lookup_retry_max_backoff_ms, 5000u);
+}
+
+TEST(FfiConverterTest, LookupPendingOperationsConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(config.lookup_max_pending_operations, 25600u);
+    config.lookup_max_pending_operations = 64;
+    EXPECT_EQ(fluss::utils::to_ffi_config(config).lookup_max_pending_operations, 64u);
+}
+
+TEST(FfiConverterTest, WriterDynamicCreatePartitionConfiguration) {
+    fluss::Configuration config;
+    EXPECT_TRUE(config.writer_dynamic_create_partition_enabled);
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).writer_dynamic_create_partition_enabled);
+
+    config.writer_dynamic_create_partition_enabled = false;
+    EXPECT_FALSE(fluss::utils::to_ffi_config(config).writer_dynamic_create_partition_enabled);
+}
+
 // --- DataType value semantics ---
 
 TEST(DataTypeTest, DefaultNullable) { EXPECT_TRUE(DataType::Int().nullable()); }

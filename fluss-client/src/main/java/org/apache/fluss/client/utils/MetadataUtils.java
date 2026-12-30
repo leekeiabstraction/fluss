@@ -19,11 +19,14 @@ package org.apache.fluss.client.utils;
 
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
@@ -31,31 +34,30 @@ import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbBucketMetadata;
+import org.apache.fluss.rpc.messages.PbIndexMetadata;
 import org.apache.fluss.rpc.messages.PbPartitionMetadata;
 import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /** Utils for metadata for client. */
 public class MetadataUtils {
-
-    private static final Logger LOG = LoggerFactory.getLogger(MetadataUtils.class);
 
     private static final Random randOffset = new Random();
 
@@ -100,6 +102,30 @@ public class MetadataUtils {
             @Nullable Collection<PhysicalTablePath> tablePartitions,
             @Nullable Collection<Long> tablePartitionIds)
             throws ExecutionException, InterruptedException, TimeoutException {
+        // TODO currently, we don't have timeout logic in RpcClient, it will let the get() block
+        // forever. So we time out here
+        return sendMetadataRequestAndRebuildClusterAsync(
+                        gateway,
+                        partialUpdate,
+                        originCluster,
+                        tablePaths,
+                        tablePartitions,
+                        tablePartitionIds)
+                .get(30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Like {@link #sendMetadataRequestAndRebuildCluster(AdminReadOnlyGateway, boolean, Cluster,
+     * Set, Collection, Collection)}, but without waiting. The future may never complete, as
+     * RpcClient has no request timeout.
+     */
+    public static CompletableFuture<Cluster> sendMetadataRequestAndRebuildClusterAsync(
+            AdminReadOnlyGateway gateway,
+            boolean partialUpdate,
+            Cluster originCluster,
+            @Nullable Set<TablePath> tablePaths,
+            @Nullable Collection<PhysicalTablePath> tablePartitions,
+            @Nullable Collection<Long> tablePartitionIds) {
         MetadataRequest metadataRequest =
                 ClientRpcMessageUtils.makeMetadataRequest(
                         tablePaths, tablePartitions, tablePartitionIds);
@@ -121,11 +147,14 @@ public class MetadataUtils {
                             Map<TablePath, Long> newTablePathToTableId;
                             Map<PhysicalTablePath, List<BucketLocation>> newBucketLocations;
                             Map<PhysicalTablePath, Long> newPartitionIdByPath;
+                            Map<TableOrPartition, Integer> newBucketCountByTableOrPartition;
+                            Map<Long, Long> newBucketCountEpochByTableId;
 
                             NewTableMetadata newTableMetadata =
                                     getTableMetadataToUpdate(originCluster, response);
 
                             if (partialUpdate) {
+                                newTableMetadata.mergeIndexes(originCluster);
                                 // If partial update, we will clear the to be updated table out ot
                                 // the origin cluster.
                                 newTablePathToTableId =
@@ -134,10 +163,19 @@ public class MetadataUtils {
                                         new HashMap<>(originCluster.getBucketLocationsByPath());
                                 newPartitionIdByPath =
                                         new HashMap<>(originCluster.getPartitionIdByPath());
+                                newBucketCountByTableOrPartition =
+                                        new HashMap<>(
+                                                originCluster.getBucketCountByTableOrPartition());
+                                newBucketCountEpochByTableId =
+                                        new HashMap<>(originCluster.getBucketCountEpochByTableId());
 
                                 newTablePathToTableId.putAll(newTableMetadata.tablePathToTableId);
                                 newBucketLocations.putAll(newTableMetadata.bucketLocations);
                                 newPartitionIdByPath.putAll(newTableMetadata.partitionIdByPath);
+                                newBucketCountByTableOrPartition.putAll(
+                                        newTableMetadata.bucketCountByTableOrPartition);
+                                newBucketCountEpochByTableId.putAll(
+                                        newTableMetadata.bucketCountEpochByTableId);
 
                             } else {
                                 // If full update, we will clear all tables info out ot the origin
@@ -145,6 +183,10 @@ public class MetadataUtils {
                                 newTablePathToTableId = newTableMetadata.tablePathToTableId;
                                 newBucketLocations = newTableMetadata.bucketLocations;
                                 newPartitionIdByPath = newTableMetadata.partitionIdByPath;
+                                newBucketCountByTableOrPartition =
+                                        newTableMetadata.bucketCountByTableOrPartition;
+                                newBucketCountEpochByTableId =
+                                        newTableMetadata.bucketCountEpochByTableId;
                             }
 
                             return new Cluster(
@@ -152,18 +194,30 @@ public class MetadataUtils {
                                     coordinatorServer,
                                     newBucketLocations,
                                     newTablePathToTableId,
-                                    newPartitionIdByPath);
-                        })
-                .get(30, TimeUnit.SECONDS); // TODO currently, we don't have timeout logic in
-        // RpcClient, it will let the get() block forever. So we
-        // time out here
+                                    newPartitionIdByPath,
+                                    newBucketCountByTableOrPartition,
+                                    newBucketCountEpochByTableId,
+                                    newTableMetadata.indexes,
+                                    newTableMetadata.indexLocations);
+                        });
     }
 
     private static NewTableMetadata getTableMetadataToUpdate(
             Cluster cluster, MetadataResponse metadataResponse) {
         Map<TablePath, Long> newTablePathToTableId = new HashMap<>();
+        Map<Long, TablePath> newTablePathByTableId = new HashMap<>();
         Map<PhysicalTablePath, List<BucketLocation>> newBucketLocations = new HashMap<>();
         Map<PhysicalTablePath, Long> newPartitionIdByPath = new HashMap<>();
+        Map<TableOrPartition, Integer> newBucketCountByTableOrPartition = new HashMap<>();
+        Map<Long, Long> newBucketCountEpochByTableId = new HashMap<>();
+
+        NewTableMetadata result =
+                new NewTableMetadata(
+                        newTablePathToTableId,
+                        newBucketLocations,
+                        newPartitionIdByPath,
+                        newBucketCountByTableOrPartition,
+                        newBucketCountEpochByTableId);
 
         // iterate all table metadata
         List<PbTableMetadata> pbTableMetadataList = metadataResponse.getTableMetadatasList();
@@ -176,7 +230,9 @@ public class MetadataUtils {
                             new TablePath(
                                     protoTablePath.getDatabaseName(),
                                     protoTablePath.getTableName());
+                    result.decodeIndexes(pbTableMetadata, tablePath, cluster);
                     newTablePathToTableId.put(tablePath, tableId);
+                    newTablePathByTableId.put(tableId, tablePath);
 
                     // Get all buckets for the table.
                     List<PbBucketMetadata> pbBucketMetadataList =
@@ -185,6 +241,60 @@ public class MetadataUtils {
                             PhysicalTablePath.of(tablePath),
                             toBucketLocations(
                                     tablePath, tableId, null, null, pbBucketMetadataList));
+                    if (pbTableMetadata.hasBucketCount()
+                            && !pbTableMetadata.hasBucketCountEpoch()) {
+                        throw new StaleMetadataException(
+                                "Explicit table count has no epoch: " + tablePath);
+                    }
+                    int count =
+                            pbTableMetadata.hasBucketCount()
+                                    ? pbTableMetadata.getBucketCount()
+                                    : TableDescriptor.fromJsonBytes(pbTableMetadata.getTableJson())
+                                            .getTableDistribution()
+                                            .flatMap(
+                                                    TableDescriptor.TableDistribution
+                                                            ::getBucketCount)
+                                            .orElseThrow(
+                                                    () ->
+                                                            new StaleMetadataException(
+                                                                    "Table bucket count is unavailable: "
+                                                                            + tablePath));
+                    long epoch =
+                            pbTableMetadata.hasBucketCountEpoch()
+                                    ? pbTableMetadata.getBucketCountEpoch()
+                                    : 0L;
+                    if (count <= 0 || epoch < 0) {
+                        throw new StaleMetadataException(
+                                "Invalid table bucket count or epoch: " + tablePath);
+                    }
+                    if (cluster != null && cluster.getBucketCountEpoch(tableId).isPresent()) {
+                        long previousEpoch = cluster.getBucketCountEpoch(tableId).getAsLong();
+                        Integer previousCount =
+                                cluster.getBucketCount(TableOrPartition.ofTable(tableId))
+                                        .orElse(null);
+                        if (epoch < previousEpoch) {
+                            // A delayed response must retain the newer cached count and locations.
+                            epoch = previousEpoch;
+                            if (previousCount == null) {
+                                throw new StaleMetadataException(
+                                        "A newer table layout is required: " + tablePath);
+                            }
+                            count = previousCount;
+                            newBucketLocations.put(
+                                    PhysicalTablePath.of(tablePath),
+                                    cluster.getBucketLocationsByPath()
+                                            .getOrDefault(
+                                                    PhysicalTablePath.of(tablePath),
+                                                    Collections.emptyList()));
+                        } else if (epoch == previousEpoch
+                                && previousCount != null
+                                && count != previousCount) {
+                            throw new StaleMetadataException(
+                                    "Conflicting table counts at the same epoch: " + tablePath);
+                        }
+                    }
+                    newBucketCountByTableOrPartition.put(TableOrPartition.ofTable(tableId), count);
+                    newBucketCountEpochByTableId.put(tableId, epoch);
                 });
 
         List<PbPartitionMetadata> pbPartitionMetadataList =
@@ -194,8 +304,15 @@ public class MetadataUtils {
         pbPartitionMetadataList.forEach(
                 pbPartitionMetadata -> {
                     long tableId = pbPartitionMetadata.getTableId();
-                    // the table path should be initialized at begin
-                    TablePath tablePath = cluster.getTablePathOrElseThrow(tableId);
+                    TablePath tablePath = newTablePathByTableId.get(tableId);
+                    if (tablePath == null) {
+                        tablePath =
+                                cluster == null ? null : cluster.getTablePath(tableId).orElse(null);
+                    }
+                    if (tablePath == null) {
+                        throw new StaleMetadataException(
+                                "Parent table metadata is unavailable for " + tableId);
+                    }
                     PhysicalTablePath physicalTablePath =
                             PhysicalTablePath.of(tablePath, pbPartitionMetadata.getPartitionName());
                     newPartitionIdByPath.put(
@@ -208,24 +325,144 @@ public class MetadataUtils {
                                     pbPartitionMetadata.getPartitionId(),
                                     pbPartitionMetadata.getPartitionName(),
                                     pbPartitionMetadata.getBucketMetadatasList()));
+                    Integer bucketCount =
+                            pbPartitionMetadata.hasBucketCount()
+                                    ? pbPartitionMetadata.getBucketCount()
+                                    : null;
+                    if (bucketCount == null) {
+                        Long epoch = newBucketCountEpochByTableId.get(tableId);
+                        if (epoch == null
+                                && cluster != null
+                                && cluster.getBucketCountEpoch(tableId).isPresent()) {
+                            epoch = cluster.getBucketCountEpoch(tableId).getAsLong();
+                        }
+                        if (epoch != null && epoch == 0L) {
+                            // At epoch zero all partitions share the table count. The first rescale
+                            // atomically persists existing partition counts and advances the epoch.
+                            bucketCount =
+                                    newBucketCountByTableOrPartition.get(
+                                            TableOrPartition.ofTable(tableId));
+                            if (bucketCount == null && cluster != null) {
+                                bucketCount =
+                                        cluster.getBucketCount(TableOrPartition.ofTable(tableId))
+                                                .orElse(null);
+                            }
+                        }
+                    }
+                    if (bucketCount == null || bucketCount <= 0) {
+                        throw new StaleMetadataException(
+                                "Partition bucket count is unavailable: " + physicalTablePath);
+                    }
+                    newBucketCountByTableOrPartition.put(
+                            TableOrPartition.ofPartition(pbPartitionMetadata.getPartitionId()),
+                            bucketCount);
                 });
 
-        return new NewTableMetadata(
-                newTablePathToTableId, newBucketLocations, newPartitionIdByPath);
+        return result;
     }
 
     private static final class NewTableMetadata {
         private final Map<TablePath, Long> tablePathToTableId;
         private final Map<PhysicalTablePath, List<BucketLocation>> bucketLocations;
         private final Map<PhysicalTablePath, Long> partitionIdByPath;
+        private final Map<TableOrPartition, Integer> bucketCountByTableOrPartition;
+        private final Map<Long, Long> bucketCountEpochByTableId;
+        private final Map<Long, IndexMetadata> indexes = new HashMap<>();
+        private final Map<Long, List<BucketLocation>> indexLocations = new HashMap<>();
 
         public NewTableMetadata(
                 Map<TablePath, Long> tablePathToTableId,
                 Map<PhysicalTablePath, List<BucketLocation>> bucketLocations,
-                Map<PhysicalTablePath, Long> partitionIdByPath) {
+                Map<PhysicalTablePath, Long> partitionIdByPath,
+                Map<TableOrPartition, Integer> bucketCountByTableOrPartition,
+                Map<Long, Long> bucketCountEpochByTableId) {
             this.tablePathToTableId = tablePathToTableId;
             this.bucketLocations = bucketLocations;
             this.partitionIdByPath = partitionIdByPath;
+            this.bucketCountByTableOrPartition = bucketCountByTableOrPartition;
+            this.bucketCountEpochByTableId = bucketCountEpochByTableId;
+        }
+
+        private void mergeIndexes(Cluster originCluster) {
+            for (IndexMetadata index : originCluster.getIndexMetadataById().values()) {
+                if (tablePathToTableId.containsKey(index.getMainTablePath())) {
+                    continue;
+                }
+                long id = index.getIndexTableId();
+                if (indexes.put(id, index) != null) {
+                    throw new StaleMetadataException("Duplicate index " + id);
+                }
+                List<BucketLocation> routes = originCluster.getIndexBucketLocationsById().get(id);
+                if (routes != null) {
+                    indexLocations.put(id, routes);
+                }
+            }
+        }
+
+        private void decodeIndexes(
+                PbTableMetadata tableMetadata,
+                TablePath tablePath,
+                @Nullable Cluster originCluster) {
+            if (tableMetadata.getIndexMetadatasCount() == 0) {
+                return;
+            }
+            Set<String> names = new HashSet<>();
+            for (PbIndexMetadata index : tableMetadata.getIndexMetadatasList()) {
+                if (index.hasDeleted() && index.isDeleted()) {
+                    continue;
+                }
+                long indexTableId = index.getIndexTableId();
+                if (indexTableId < 0
+                        || indexTableId == tableMetadata.getTableId()
+                        || indexes.containsKey(indexTableId)
+                        || !index.hasIndexName()
+                        || index.getIndexName().isEmpty()
+                        || !index.hasBucketCount()
+                        || index.getBucketCount() <= 0
+                        || !names.add(index.getIndexName())) {
+                    throw new StaleMetadataException(
+                            "Invalid or duplicate index " + indexTableId + " for " + tablePath);
+                }
+                if (originCluster != null
+                        && originCluster
+                                .getIndexMetadata(tableMetadata.getTableId(), index.getIndexName())
+                                .filter(existing -> existing.getIndexTableId() > indexTableId)
+                                .isPresent()) {
+                    throw new StaleMetadataException(
+                            "Received older index ID "
+                                    + indexTableId
+                                    + " for "
+                                    + index.getIndexName()
+                                    + " on "
+                                    + tablePath);
+                }
+                int bucketCount = index.getBucketCount();
+                for (PbBucketMetadata bucket : index.getBucketMetadatasList()) {
+                    if (bucket.getBucketId() < 0 || bucket.getBucketId() >= bucketCount) {
+                        throw new StaleMetadataException(
+                                "Invalid bucket "
+                                        + bucket.getBucketId()
+                                        + " for index "
+                                        + indexTableId);
+                    }
+                }
+                indexes.put(
+                        indexTableId,
+                        new IndexMetadata(
+                                indexTableId,
+                                tableMetadata.getTableId(),
+                                tablePath,
+                                index.getIndexName(),
+                                bucketCount));
+                indexLocations.put(
+                        indexTableId,
+                        toBucketLocations(
+                                tablePath,
+                                indexTableId,
+                                null,
+                                null,
+                                index.getBucketMetadatasList()));
+            }
         }
     }
 

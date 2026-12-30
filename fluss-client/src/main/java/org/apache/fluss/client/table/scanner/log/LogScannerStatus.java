@@ -18,6 +18,8 @@
 package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.config.ConsumerOffsetReset;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.log.FairBucketStatusMap;
 
@@ -25,12 +27,19 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
+import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.AWAITING_COMMITTED_OFFSET;
+import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.AWAITING_RESET;
+import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.FETCHING;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** The status of a {@link LogScanner}. */
@@ -38,6 +47,9 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 @Internal
 public class LogScannerStatus {
     private final FairBucketStatusMap<BucketScanStatus> bucketStatusMap;
+    // Earliest time at which poll needs to check for resets. Reassignment may make it fire early.
+    private long nextResetTimeMs = Long.MAX_VALUE;
+    private long assignmentVersion;
     // FIP-45: rows received but not emitted yet, per bucket; see RetainedRows
     private final Map<TableBucket, RetainedRows> retainedRows = new HashMap<>();
     private long maxRetainedBytes;
@@ -55,10 +67,21 @@ public class LogScannerStatus {
         bucketStatusMap.moveToEnd(tableBucket);
     }
 
-    /** Return the offset of the bucket, if the bucket have been unsubscribed, return null. */
+    /** Returns the fetch position, or null if the bucket is unassigned or awaiting a position. */
     synchronized @Nullable Long getBucketOffset(TableBucket tableBucket) {
+        return getBucketOffset(tableBucket, assignmentVersion);
+    }
+
+    synchronized long assignmentVersion() {
+        return assignmentVersion;
+    }
+
+    /** Ignores data fetched before the bucket's most recent subscription. */
+    synchronized @Nullable Long getBucketOffset(TableBucket tableBucket, long requestVersion) {
         BucketScanStatus bucketScanStatus = bucketStatus(tableBucket);
-        if (bucketScanStatus == null) {
+        if (bucketScanStatus == null
+                || bucketScanStatus.state() != FETCHING
+                || bucketScanStatus.assignmentVersion() > requestVersion) {
             return null;
         } else {
             return bucketScanStatus.getOffset();
@@ -73,27 +96,137 @@ public class LogScannerStatus {
         bucketStatus(tableBucket).setOffset(offset);
     }
 
-    synchronized void assignScanBuckets(Map<TableBucket, Long> scanBucketAndOffsets) {
-        for (Map.Entry<TableBucket, Long> entry : scanBucketAndOffsets.entrySet()) {
-            TableBucket scanBucket = entry.getKey();
-            long offset = entry.getValue();
-            // a (re)subscription or seek: what was held for the old position is void
-            dropRetainedRows(scanBucket);
-            BucketScanStatus bucketScanStatus = bucketStatusMap.statusValue(scanBucket);
-            if (bucketScanStatus == null) {
-                bucketScanStatus = new BucketScanStatus(offset);
-            } else {
-                bucketScanStatus.setOffset(offset);
-            }
-            bucketStatusMap.update(scanBucket, bucketScanStatus);
+    synchronized long recordsLag() {
+        long recordsLag = 0L;
+        for (BucketScanStatus bucketScanStatus : bucketStatusMap.bucketStatusMap().values()) {
+            recordsLag += bucketScanStatus.recordsLag();
+        }
+        return recordsLag;
+    }
+
+    synchronized void assignFromCommittedOffset(TableBucket tableBucket) {
+        // a new subscription: what was held for the old position is void (FIP-45)
+        dropRetainedRows(tableBucket);
+        bucketStatusMap.update(tableBucket, new BucketScanStatus(++assignmentVersion));
+    }
+
+    synchronized Set<TableBucket> missingCommittedOffsets() {
+        Set<TableBucket> missing = new HashSet<>();
+        bucketStatusMap.forEach(
+                (bucket, status) -> {
+                    if (status.state() == AWAITING_COMMITTED_OFFSET) {
+                        missing.add(bucket);
+                    }
+                });
+        return missing;
+    }
+
+    synchronized void resolveCommittedOffsets(
+            Map<TableBucket, OffsetMetadata> committedOffsets, ConsumerOffsetReset resetPolicy) {
+        Set<TableBucket> unresolved = new HashSet<>();
+        bucketStatusMap.forEach(
+                (bucket, status) -> {
+                    if (status.state() != AWAITING_COMMITTED_OFFSET) {
+                        return;
+                    }
+                    OffsetMetadata committed = committedOffsets.get(bucket);
+                    if (committed != null) {
+                        status.setOffset(committed.getOffset());
+                    } else if (resetPolicy == ConsumerOffsetReset.EARLIEST) {
+                        // Fetch resolves the earliest sentinel on the server.
+                        status.setOffset(LogScanner.EARLIEST_OFFSET);
+                    } else if (resetPolicy == ConsumerOffsetReset.LATEST) {
+                        status.setOffset(LogScanner.LATEST_OFFSET);
+                        nextResetTimeMs = 0L;
+                    } else {
+                        unresolved.add(bucket);
+                    }
+                });
+        if (!unresolved.isEmpty()) {
+            throw new IllegalStateException(
+                    "No committed offset for table buckets and the reset policy is none: "
+                            + unresolved);
         }
     }
 
-    synchronized void unassignScanBuckets(List<TableBucket> buckets) {
-        for (TableBucket bucket : buckets) {
-            bucketStatusMap.remove(bucket);
-            dropRetainedRows(bucket);
+    /** Claims eligible resets. Each status instance identifies one subscription to a bucket. */
+    synchronized Map<TableBucket, BucketScanStatus> beginOffsetResets(long nowMs) {
+        if (nowMs < nextResetTimeMs) {
+            return Collections.emptyMap();
         }
+        Map<TableBucket, BucketScanStatus> resets = new LinkedHashMap<>();
+        long nextRetry = Long.MAX_VALUE;
+        for (Map.Entry<TableBucket, BucketScanStatus> entry :
+                bucketStatusMap.bucketStatusMap().entrySet()) {
+            BucketScanStatus status = entry.getValue();
+            if (status.state() == AWAITING_RESET) {
+                status.maybeThrowResetError();
+                if (status.nextAllowedResetMs() <= nowMs) {
+                    resets.put(entry.getKey(), status);
+                } else {
+                    nextRetry = Math.min(nextRetry, status.nextAllowedResetMs());
+                }
+            }
+        }
+        resets.values().forEach(BucketScanStatus::markResetPending);
+        nextResetTimeMs = nextRetry;
+        return resets;
+    }
+
+    synchronized void completeOffsetReset(
+            TableBucket bucket, BucketScanStatus assignment, long offset) {
+        if (bucketStatus(bucket) == assignment) {
+            // the position jumps: what was held for the old one is void (FIP-45)
+            dropRetainedRows(bucket);
+            assignment.setOffset(offset);
+        }
+    }
+
+    synchronized boolean failOffsetReset(
+            TableBucket bucket,
+            BucketScanStatus assignment,
+            @Nullable Throwable error,
+            long retryAtMs) {
+        if (bucketStatus(bucket) != assignment) {
+            return false;
+        }
+        assignment.resetFailed(error, retryAtMs);
+        nextResetTimeMs = Math.min(nextResetTimeMs, retryAtMs);
+        return true;
+    }
+
+    synchronized long nextResetTimeMs() {
+        return nextResetTimeMs;
+    }
+
+    /** Returns a snapshot of the next offsets for subscribed buckets with a known position. */
+    public synchronized Map<TableBucket, OffsetMetadata> allConsumed() {
+        Map<TableBucket, OffsetMetadata> offsets = new LinkedHashMap<>();
+        bucketStatusMap.forEach(
+                (tableBucket, status) -> {
+                    if (status.state() == FETCHING && status.getOffset() >= 0) {
+                        offsets.put(tableBucket, new OffsetMetadata(status.getOffset()));
+                    }
+                });
+        return offsets;
+    }
+
+    synchronized void assignScanBuckets(Map<TableBucket, Long> scanBucketAndOffsets) {
+        scanBucketAndOffsets.forEach(
+                (bucket, offset) -> {
+                    // a (re)subscription or seek: what was held for the old position is void
+                    dropRetainedRows(bucket);
+                    bucketStatusMap.update(
+                            bucket, new BucketScanStatus(++assignmentVersion, offset));
+                    if (offset == LogScanner.LATEST_OFFSET) {
+                        nextResetTimeMs = 0L;
+                    }
+                });
+    }
+
+    synchronized void unassignScanBuckets(List<TableBucket> buckets) {
+        buckets.forEach(bucketStatusMap::remove);
+        buckets.forEach(this::dropRetainedRows);
     }
 
     /**
@@ -193,7 +326,7 @@ public class LogScannerStatus {
         List<TableBucket> result = new ArrayList<>();
         bucketStatusMap.forEach(
                 ((tableBucket, bucketScanStatus) -> {
-                    if (isAvailable.test(tableBucket)) {
+                    if (bucketScanStatus.state() == FETCHING && isAvailable.test(tableBucket)) {
                         result.add(tableBucket);
                     }
                 }));

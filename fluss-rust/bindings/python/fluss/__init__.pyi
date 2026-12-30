@@ -102,6 +102,22 @@ class RecordBatch:
     def last_offset(self) -> int:
         """The offset of the last record in this batch."""
         ...
+    @property
+    def commit_timestamp(self) -> int:
+        """Server-side commit timestamp in epoch milliseconds.
+
+        `NO_COMMIT_TIMESTAMP` when the batch carries no single timestamp, which
+        is the case for a limit scan that merges several log batches.
+        """
+        ...
+    @property
+    def schema_id(self) -> int:
+        """Source log batch schema ID, before projection or schema alignment.
+
+        This does not identify the output Arrow schema. `NO_SCHEMA_ID` is
+        returned when there is no single source schema, including limit scans.
+        """
+        ...
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...
 
@@ -182,6 +198,10 @@ class Config:
     @writer_bucket_no_key_assigner.setter
     def writer_bucket_no_key_assigner(self, value: str) -> None: ...
     @property
+    def writer_dynamic_create_partition_enabled(self) -> bool: ...
+    @writer_dynamic_create_partition_enabled.setter
+    def writer_dynamic_create_partition_enabled(self, enabled: bool) -> None: ...
+    @property
     def scanner_remote_log_prefetch_num(self) -> int: ...
     @scanner_remote_log_prefetch_num.setter
     def scanner_remote_log_prefetch_num(self, num: int) -> None: ...
@@ -190,9 +210,17 @@ class Config:
     @remote_file_download_thread_num.setter
     def remote_file_download_thread_num(self, num: int) -> None: ...
     @property
+    def filesystem_security_token_renewal_backoff_ms(self) -> int: ...
+    @filesystem_security_token_renewal_backoff_ms.setter
+    def filesystem_security_token_renewal_backoff_ms(self, backoff: int) -> None: ...
+    @property
     def scanner_remote_log_read_concurrency(self) -> int: ...
     @scanner_remote_log_read_concurrency.setter
     def scanner_remote_log_read_concurrency(self, num: int) -> None: ...
+    @property
+    def scanner_io_tmp_dir(self) -> Optional[str]: ...
+    @scanner_io_tmp_dir.setter
+    def scanner_io_tmp_dir(self, path: Optional[str]) -> None: ...
     @property
     def scanner_log_max_poll_records(self) -> int: ...
     @scanner_log_max_poll_records.setter
@@ -213,6 +241,38 @@ class Config:
     def scanner_log_fetch_max_bytes_for_bucket(self) -> int: ...
     @scanner_log_fetch_max_bytes_for_bucket.setter
     def scanner_log_fetch_max_bytes_for_bucket(self, bytes: int) -> None: ...
+    @property
+    def scanner_log_check_crc(self) -> bool: ...
+    @scanner_log_check_crc.setter
+    def scanner_log_check_crc(self, enabled: bool) -> None: ...
+    @property
+    def lookup_queue_size(self) -> int: ...
+    @lookup_queue_size.setter
+    def lookup_queue_size(self, value: int) -> None: ...
+    @property
+    def lookup_max_batch_size(self) -> int: ...
+    @lookup_max_batch_size.setter
+    def lookup_max_batch_size(self, value: int) -> None: ...
+    @property
+    def lookup_batch_timeout_ms(self) -> int: ...
+    @lookup_batch_timeout_ms.setter
+    def lookup_batch_timeout_ms(self, value: int) -> None: ...
+    @property
+    def lookup_max_inflight_requests(self) -> int: ...
+    @lookup_max_inflight_requests.setter
+    def lookup_max_inflight_requests(self, value: int) -> None: ...
+    @property
+    def lookup_max_retries(self) -> int: ...
+    @lookup_max_retries.setter
+    def lookup_max_retries(self, value: int) -> None: ...
+    @property
+    def lookup_retry_backoff_ms(self) -> int: ...
+    @lookup_retry_backoff_ms.setter
+    def lookup_retry_backoff_ms(self, backoff: int) -> None: ...
+    @property
+    def lookup_retry_max_backoff_ms(self) -> int: ...
+    @lookup_retry_max_backoff_ms.setter
+    def lookup_retry_max_backoff_ms(self, backoff: int) -> None: ...
     @property
     def writer_batch_timeout_ms(self) -> int: ...
     @writer_batch_timeout_ms.setter
@@ -238,9 +298,21 @@ class Config:
     @writer_kv_backpressure_max_throttle_ms.setter
     def writer_kv_backpressure_max_throttle_ms(self, timeout: int) -> None: ...
     @property
+    def writer_retry_backoff_ms(self) -> int: ...
+    @writer_retry_backoff_ms.setter
+    def writer_retry_backoff_ms(self, backoff: int) -> None: ...
+    @property
+    def writer_retry_max_backoff_ms(self) -> int: ...
+    @writer_retry_max_backoff_ms.setter
+    def writer_retry_max_backoff_ms(self, backoff: int) -> None: ...
+    @property
     def connect_timeout_ms(self) -> int: ...
     @connect_timeout_ms.setter
     def connect_timeout_ms(self, timeout: int) -> None: ...
+    @property
+    def connection_max_idle_time_ms(self) -> int: ...
+    @connection_max_idle_time_ms.setter
+    def connection_max_idle_time_ms(self, max_idle_time: int) -> None: ...
     @property
     def security_protocol(self) -> str: ...
     @security_protocol.setter
@@ -257,6 +329,10 @@ class Config:
     def security_sasl_password(self) -> str: ...
     @security_sasl_password.setter
     def security_sasl_password(self, password: str) -> None: ...
+    @property
+    def security_sasl_authorization_id(self) -> Optional[str]: ...
+    @security_sasl_authorization_id.setter
+    def security_sasl_authorization_id(self, authorization_id: Optional[str]) -> None: ...
 
 @final
 class FlussConnection:
@@ -494,7 +570,9 @@ class Predicate:
         silently return one side."""
         ...
     def __and__(self, other: Predicate, /) -> Predicate: ...
+    def __rand__(self, other: Predicate, /) -> Predicate: ...
     def __or__(self, other: Predicate, /) -> Predicate: ...
+    def __ror__(self, other: Predicate, /) -> Predicate: ...
     def __repr__(self) -> str: ...
 
 @final
@@ -856,20 +934,26 @@ class AppendWriter:
     def write_arrow(self, table: pa.Table) -> None:
         """Write a PyArrow Table (one batch at a time).
 
-        For a partitioned table, every batch must contain rows of a single
-        partition (see write_arrow_batch()).
+        Rows are routed to their respective partitions within each batch.
+        No write handles are returned and flush() doesn't raise write errors, so
+        use write_arrow_batch() and wait on its handle when a failed write must
+        be noticed.
         """
         ...
     def write_arrow_batch(self, batch: pa.RecordBatch) -> WriteResultHandle:
         """Write a PyArrow RecordBatch.
 
-        For a partitioned table the partition is derived from the first row, so
-        all rows must belong to the same partition. Rows are distributed across
-        buckets by their bucket key automatically.
+        Rows are routed to their respective partitions and distributed across
+        buckets by their bucket key when configured.
         """
         ...
     def write_pandas(self, df: pd.DataFrame) -> None: ...
-    async def flush(self) -> None: ...
+    async def flush(self) -> None:
+        """Flush all pending writes to the server.
+
+        Doesn't raise the error of a failed write, wait on its handle for that.
+        """
+        ...
     async def __aenter__(self) -> AppendWriter:
         """
         Enter the async context manager.
@@ -923,7 +1007,10 @@ class UpsertWriter:
         """
         ...
     async def flush(self) -> None:
-        """Flush all pending upsert/delete operations to the server."""
+        """Flush all pending upsert/delete operations to the server.
+
+        Doesn't raise the error of a failed write, wait on its handle for that.
+        """
         ...
     async def __aenter__(self) -> UpsertWriter:
         """
@@ -951,7 +1038,11 @@ class UpsertWriter:
 
 @final
 class WriteResultHandle:
-    """Handle for a pending write (append/upsert/delete). Ignore for fire-and-forget, or await handle.wait() for ack."""
+    """Handle for a pending write (append/upsert/delete). Ignore for fire-and-forget, or await handle.wait() for ack.
+
+    flush() doesn't raise the error of a failed write, so an ignored handle
+    means the failure goes unnoticed.
+    """
 
     async def wait(self) -> None:
         """Wait for server acknowledgment of this write."""
@@ -1344,6 +1435,10 @@ class PartitionInfo:
     def partition_name(self) -> str:
         """Get the partition name."""
         ...
+    @property
+    def bucket_count(self) -> int:
+        """Get the partition's bucket count."""
+        ...
     def __repr__(self) -> str: ...
 
 @final
@@ -1416,7 +1511,23 @@ class ErrorCode:
     INELIGIBLE_REPLICA_EXCEPTION: int
     INVALID_ALTER_TABLE_EXCEPTION: int
     DELETION_DISABLED_EXCEPTION: int
+    SERVER_NOT_EXIST_EXCEPTION: int
+    SERVER_TAG_ALREADY_EXIST_EXCEPTION: int
+    SERVER_TAG_NOT_EXIST_EXCEPTION: int
+    REBALANCE_FAILURE_EXCEPTION: int
+    NO_REBALANCE_IN_PROGRESS_EXCEPTION: int
+    INVALID_PRODUCER_ID_EXCEPTION: int
+    CONFIG_EXCEPTION: int
+    NOT_COORDINATOR_LEADER_EXCEPTION: int
+    SCANNER_EXPIRED: int
+    UNKNOWN_SCANNER_ID: int
+    INVALID_SCAN_REQUEST: int
+    TOO_MANY_SCANNERS: int
+    DISK_WRITE_LOCKED: int
+    INSUFFICIENT_KV_LEADER_REPLICA_CAPACITY: int
     STORAGE_BACKPRESSURE_EXCEPTION: int
+    HISTORICAL_PARTITION_THROTTLED: int
+    INVALID_BUCKET_ROUTING: int
 
 @final
 class OffsetSpec:
@@ -1444,5 +1555,12 @@ class OffsetSpec:
 
 # Constant for earliest offset (-2)
 EARLIEST_OFFSET: int
+
+# Reported by `RecordBatch.commit_timestamp` when the batch carries no single
+# commit timestamp, for example a limit scan that merges several log batches (-1)
+NO_COMMIT_TIMESTAMP: int
+
+# No single source log batch schema ID, including limit scan results.
+NO_SCHEMA_ID: int
 
 __version__: str

@@ -17,7 +17,6 @@
 
 package org.apache.fluss.spark.read
 
-import org.apache.fluss.client.{Connection, ConnectionFactory}
 import org.apache.fluss.client.admin.Admin
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.client.metadata.{KvSnapshots, LakeSnapshot}
@@ -29,25 +28,23 @@ import org.apache.fluss.metadata.{LogFormat, PartitionInfo, ResolvedPartitionSpe
 import org.apache.fluss.predicate.{Predicate => FlussPredicate}
 import org.apache.fluss.spark.SparkFlussConf
 import org.apache.fluss.spark.read.lake.{FlussLakeInputPartition, FlussLakeUpsertInputPartition, FlussLakeUtils}
-import org.apache.fluss.spark.utils.SparkPartitionPredicate
+import org.apache.fluss.spark.utils.{FlussConnectionCache, SparkPartitionPredicate}
 import org.apache.fluss.utils.{ExceptionUtils, Preconditions}
 
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-
-import java.util
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 /**
  * Plans Spark [[InputPartition]]s for a Fluss batch scan. The plan-time metadata RPCs (partition
- * listing, offset/kv-snapshot lookups) run on a connection opened lazily inside `plan()` and
- * released in its finally block. The lake-snapshot probe uses its own short-lived connection,
- * because it may be read earlier — at planning/description time via [[hasLakeSnapshot]] — possibly
- * before `plan()` runs or when it never runs at all. The planner does NOT rely on the enclosing
- * batch being closed, because the Spark DSv2 Batch interface exposes no `close()` lifecycle that
- * Spark would invoke.
+ * listing, offset/kv-snapshot lookups) run on a connection borrowed lazily inside `plan()` and
+ * returned to the connection cache in its finally block. The lake-snapshot probe uses its own
+ * connection lease, because it may be read earlier — at planning/description time via
+ * [[hasLakeSnapshot]] — possibly before `plan()` runs or when it never runs at all. The planner
+ * does NOT rely on the enclosing batch being closed, because the Spark DSv2 Batch interface exposes
+ * no `close()` lifecycle that Spark would invoke.
  *
  * Concrete planners probe for a readable lake snapshot (once, memoized) and branch inside `plan()`:
  *   - Lake-union branch (snapshot present): unions lake splits with a Fluss log-tail (append) or
@@ -98,9 +95,9 @@ sealed trait AppendSplitPlanner extends SplitPlanner
 sealed trait UpsertSplitPlanner extends SplitPlanner
 
 /**
- * Base implementation: lazily opens a Fluss client Connection + Admin for the plan-time metadata
- * RPCs and tears it down in [[close]] (scoped to a single `plan()` call, not to a Spark-managed
- * batch lifecycle). The lake-snapshot probe deliberately uses its own short-lived connection — see
+ * Base implementation: lazily borrows a Fluss client Connection + Admin for the plan-time metadata
+ * RPCs and returns its lease in [[close]] (scoped to a single `plan()` call, not to a Spark-managed
+ * batch lifecycle). The lake-snapshot probe deliberately uses its own connection lease — see
  * [[probeLakeSnapshot]] — since it can fire before or independently of `plan()`.
  *
  * Also centralizes the lake-snapshot probe: if data lake is enabled at the table level, try loading
@@ -110,35 +107,59 @@ sealed trait UpsertSplitPlanner extends SplitPlanner
 abstract class AbstractSplitPlanner(
     override val tablePath: TablePath,
     override val tableInfo: TableInfo,
-    override val flussConfig: Configuration)
+    override val flussConfig: Configuration,
+    partitionPruningPredicate: Option[FlussPredicate])
   extends SplitPlanner {
 
   // Fluss client connection scoped to plan()-time metadata RPCs (partition/offset/kv-snapshot
-  // lookups). Opened lazily on first use and released in plan()'s finally block. We deliberately do
+  // lookups). Borrowed lazily on first use and returned in plan()'s finally block. We deliberately do
   // NOT rely on the enclosing batch being closed: the Spark DSv2 Batch interface exposes no close()
-  // lifecycle, so the planner itself must release the connection once planning finishes. The probe
-  // does not use this connection (see probeLakeSnapshot). Not synchronized: Spark plans on a single
+  // lifecycle, so the planner itself must return the lease once planning finishes. The probe
+  // uses a separate lease (see probeLakeSnapshot). Not synchronized: Spark plans on a single
   // driver thread.
-  private var conn: Connection = _
+  private var connectionLease: FlussConnectionCache.Lease = _
   private var admin0: Admin = _
 
   protected def admin: Admin = {
     if (admin0 == null) {
-      conn = ConnectionFactory.createConnection(flussConfig)
-      admin0 = conn.getAdmin
+      connectionLease = FlussConnectionCache.acquire(flussConfig)
+      try {
+        admin0 = connectionLease.connection.getAdmin
+      } catch {
+        case error: Throwable =>
+          close()
+          throw error
+      }
     }
     admin0
   }
 
-  protected lazy val partitionInfos: util.List[PartitionInfo] =
-    admin.listPartitionInfos(tablePath).get()
+  protected lazy val partitionInfos: Seq[PartitionInfo] = {
+    val infos = (partitionPruningPredicate match {
+      case Some(predicate) => admin.listPartitionInfosByPredicate(tableInfo, predicate, false).get()
+      case None => admin.listPartitionInfos(tablePath).get()
+    }).asScala.toSeq
+    // Fail fast if any partition's bucket count differs from the table-level count.
+    // Per-partition bucket count rescale (ALTER bucket.num) is not yet supported in Spark.
+    val tableBucketCount = tableInfo.getNumBuckets
+    infos.foreach {
+      info =>
+        if (info.getBucketCount != tableBucketCount) {
+          throw new UnsupportedOperationException(
+            s"Spark does not yet support per-partition bucket count rescale. " +
+              s"Table $tablePath partition ${info.getPartitionName} has bucket count " +
+              s"${info.getBucketCount} but the table-level count is $tableBucketCount.")
+        }
+    }
+    infos
+  }
 
   protected def stoppingOffsetsInitializer: OffsetsInitializer
 
   // Memoized lake-snapshot probe: computed at most once per planner instance. It can be triggered
   // as early as ScanBuilder.build()/EXPLAIN time, because FlussScan.scanType (via description())
   // reads hasLakeSnapshot — before plan() runs, or even when plan() never runs. The probe manages
-  // its own short-lived connection (see probeLakeSnapshot); this only caches the result. Not
+  // its own connection lease (see probeLakeSnapshot); this only caches the result. Not
   // synchronized: Spark plans on a single driver thread.
   private var probed = false
   private var cachedLakeSnapshot: Option[LakeSnapshot] = None
@@ -156,20 +177,20 @@ abstract class AbstractSplitPlanner(
    * disabled at the table level, OR the readable snapshot admin call reported no snapshot; Present =
    * snapshot to union with the Fluss tail. Other exceptions propagate.
    *
-   * The probe uses its own short-lived connection, closed before returning, independent of the
-   * plan-scoped [[admin]] connection. This is required because the probe can be read from
+   * The probe uses its own connection lease, returned to the cache before returning, independent of
+   * the plan-scoped [[admin]] connection. This is required because the probe can be read from
    * FlussScan.scanType/description() at planning (build) time — possibly before plan() runs, or
    * when plan() never runs at all (EXPLAIN, pruned/duplicated scans). Borrowing the plan-scoped
-   * connection here would leak it in exactly those cases, since that connection is only released in
+   * connection here would leak it in exactly those cases, since that connection is only returned in
    * plan()'s finally block.
    */
   protected def probeLakeSnapshot(): Option[LakeSnapshot] = {
     if (!tableInfo.getTableConfig.isDataLakeEnabled) {
       None
     } else {
-      val probeConn = ConnectionFactory.createConnection(flussConfig)
+      val probeLease = FlussConnectionCache.acquire(flussConfig)
       try {
-        val probeAdmin = probeConn.getAdmin
+        val probeAdmin = probeLease.connection.getAdmin
         try {
           Some(probeAdmin.getReadableLakeSnapshot(tablePath).get())
         } catch {
@@ -183,11 +204,9 @@ abstract class AbstractSplitPlanner(
             } else {
               throw e
             }
-        } finally {
-          probeAdmin.close()
         }
       } finally {
-        probeConn.close()
+        probeLease.close()
       }
     }
   }
@@ -205,17 +224,14 @@ abstract class AbstractSplitPlanner(
   }
 
   /**
-   * Releases the Fluss client connection. Idempotent and null-safe; it never forces the lazily
+   * Returns the Fluss client connection lease. Idempotent and null-safe; it never forces the lazily
    * opened connection into existence, so it is a no-op when no metadata access ever occurred.
    */
   override def close(): Unit = {
-    if (admin0 != null) {
-      admin0.close()
-      admin0 = null
-    }
-    if (conn != null) {
-      conn.close()
-      conn = null
+    admin0 = null
+    if (connectionLease != null) {
+      connectionLease.close()
+      connectionLease = null
     }
   }
 }
@@ -252,7 +268,7 @@ class AppendPlanner(
     projection: Array[Int],
     options: CaseInsensitiveStringMap,
     override val flussConfig: Configuration)
-  extends AbstractSplitPlanner(tablePath, tableInfo, flussConfig)
+  extends AbstractSplitPlanner(tablePath, tableInfo, flussConfig, partitionPredicate)
   with AppendSplitPlanner {
 
   override def hasLakeSnapshot: Boolean = readableLakeSnapshot.isDefined && !incrementalMode
@@ -368,11 +384,7 @@ class AppendPlanner(
     }
 
     if (tableInfo.isPartitioned) {
-      val matching = SparkPartitionPredicate.filterPartitions(
-        tableInfo,
-        partitionInfos.asScala.toSeq,
-        partitionPredicate)
-      matching
+      partitionInfos
         .map {
           partitionInfo =>
             val partitionName = partitionInfo.getPartitionName
@@ -475,15 +487,8 @@ class AppendPlanner(
       bucketOffsetsRetriever: BucketOffsetsRetrieverImpl): Array[InputPartition] = {
     val tableId = tableInfo.getTableId
 
-    val filteredPartitionInfos = SparkPartitionPredicate.filterPartitions(
-      tableInfo,
-      partitionInfos.asScala.toSeq,
-      partitionPredicate)
-
     val flussPartitionIdByName = mutable.LinkedHashMap.empty[String, Long]
-    filteredPartitionInfos.foreach {
-      pi => flussPartitionIdByName(pi.getPartitionName) = pi.getPartitionId
-    }
+    partitionInfos.foreach { pi => flussPartitionIdByName(pi.getPartitionName) = pi.getPartitionId }
 
     val lakeSplitsByPartition = groupLakeSplitsByPartitionBuffered(lakeSplits)
     var lakeSplitPartitionId = -1L
@@ -522,6 +527,10 @@ class AppendPlanner(
         }
     }.toSeq
 
+    // Partitions without lake splits: either not tiered yet, or every lake file was pruned by the
+    // pushed filter. In the second case the snapshot still has the bucket's lake offset, and no row
+    // before it can match the filter, so the log is read from there, not from the earliest offset
+    // (which may only exist in remote storage by now).
     val flussOnlyPartitions = flussPartitionIdByName.flatMap {
       case (partitionName, partitionId) =>
         val stoppingOffsets = getBucketOffsets(
@@ -531,17 +540,8 @@ class AppendPlanner(
           bucketOffsetsRetriever)
         buckets.flatMap {
           bucketId =>
-            val stoppingOffset = stoppingOffsets(bucketId)
-            if (stoppingOffset > 0) {
-              val tableBucket = new TableBucket(tableId, partitionId, bucketId)
-              Some(
-                FlussAppendInputPartition(
-                  tableBucket,
-                  LogScanner.EARLIEST_OFFSET,
-                  stoppingOffset): InputPartition)
-            } else {
-              None
-            }
+            val tableBucket = new TableBucket(tableId, partitionId, bucketId)
+            createLogTailPartition(tableBucket, tableBucketsOffset, stoppingOffsets(bucketId))
         }
     }.toSeq
 
@@ -617,7 +617,7 @@ class UpsertPlanner(
     projection: Array[Int],
     options: CaseInsensitiveStringMap,
     override val flussConfig: Configuration)
-  extends AbstractSplitPlanner(tablePath, tableInfo, flussConfig)
+  extends AbstractSplitPlanner(tablePath, tableInfo, flussConfig, partitionPredicate)
   with UpsertSplitPlanner {
 
   override def hasLakeSnapshot: Boolean = readableLakeSnapshot.isDefined && !incrementalMode
@@ -665,11 +665,7 @@ class UpsertPlanner(
     val bucketOffsetsRetriever = new BucketOffsetsRetrieverImpl(admin, tablePath)
 
     if (tableInfo.isPartitioned) {
-      val matching = SparkPartitionPredicate.filterPartitions(
-        tableInfo,
-        partitionInfos.asScala.toSeq,
-        partitionPredicate)
-      matching.flatMap {
+      partitionInfos.flatMap {
         partitionInfo =>
           val partitionName = partitionInfo.getPartitionName
           val kvSnapshots = admin.getLatestKvSnapshots(tablePath, partitionName).get()
@@ -738,11 +734,7 @@ class UpsertPlanner(
     val buckets = (0 until tableInfo.getNumBuckets).toSeq
 
     if (tableInfo.isPartitioned) {
-      val matching = SparkPartitionPredicate.filterPartitions(
-        tableInfo,
-        partitionInfos.asScala.toSeq,
-        partitionPredicate)
-      matching.flatMap {
+      partitionInfos.flatMap {
         partitionInfo =>
           createIncrementalUpsertPartitions(
             partitionInfo.getPartitionName,
@@ -858,15 +850,8 @@ class UpsertPlanner(
     val tableId = tableInfo.getTableId
     val buckets = (0 until tableInfo.getNumBuckets).toSeq
 
-    val filteredPartitionInfos = SparkPartitionPredicate.filterPartitions(
-      tableInfo,
-      partitionInfos.asScala.toSeq,
-      partitionPredicate)
-
     val flussPartitionIdByName = mutable.LinkedHashMap.empty[String, Long]
-    filteredPartitionInfos.foreach {
-      pi => flussPartitionIdByName(pi.getPartitionName) = pi.getPartitionId
-    }
+    partitionInfos.foreach { pi => flussPartitionIdByName(pi.getPartitionName) = pi.getPartitionId }
 
     val lakeSplitsByPartition = groupLakeSplitsByPartition(lakeSplits)
 

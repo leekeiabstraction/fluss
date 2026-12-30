@@ -199,7 +199,7 @@ public final class ColumnGroupReads {
             long baseHeldEndOffset,
             Map<String, Long> groupHeldEndOffsets,
             Map<String, Long> groupStarts) {
-        boolean heldUsable = readOffset >= logTablet.logStorageStartOffset();
+        boolean heldUsable = readOffset >= logTablet.logStartOffsetExcludingLake();
         long baseStart = heldUsable && baseHeldEndOffset > readOffset ? baseHeldEndOffset : -1L;
         boolean everyStreamHeld = baseStart >= 0;
         for (String group : touchedGroups) {
@@ -279,7 +279,7 @@ public final class ColumnGroupReads {
                 baseHeldEndOffset,
                 fetchParams.currentColumnGroupHeldEndOffsets(),
                 (offset, bound) ->
-                        logTablet.read(
+                        logTablet.readWithUpperBound(
                                 offset,
                                 fetchParams.maxFetchBytes(),
                                 fetchParams.isolation(),

@@ -22,6 +22,7 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
@@ -39,6 +40,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
@@ -46,6 +48,8 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.DatabaseExistsRequest;
 import org.apache.fluss.rpc.messages.DatabaseExistsResponse;
+import org.apache.fluss.rpc.messages.DescribeBucketsRequest;
+import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsResponse;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
@@ -73,12 +77,15 @@ import org.apache.fluss.rpc.messages.ListTablesResponse;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbTablePath;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
 import org.apache.fluss.security.acl.OperationType;
@@ -87,6 +94,7 @@ import org.apache.fluss.server.authorizer.Authorizer;
 import org.apache.fluss.server.coordinator.CoordinatorService;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.MetadataProvider;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.PartitionNegativeCache;
@@ -95,9 +103,11 @@ import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.TabletService;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
+import org.apache.fluss.types.RowType;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -106,6 +116,8 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -129,7 +141,9 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toListPartitio
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPbConfigEntries;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPbDatabaseSummary;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.NO_LEADER;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
+import static org.apache.fluss.utils.PartitionUtils.partitionRowType;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -319,8 +333,125 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                 .setTableId(tableInfo.getTableId())
                 .setRemoteDataDir(tableInfo.getRemoteDataDir())
                 .setCreatedTime(tableInfo.getCreatedTime())
-                .setModifiedTime(tableInfo.getModifiedTime());
+                .setModifiedTime(tableInfo.getModifiedTime())
+                .setBucketCountEpoch(tableInfo.getBucketCountEpoch());
         return CompletableFuture.completedFuture(response);
+    }
+
+    @Override
+    public CompletableFuture<DescribeBucketsResponse> describeBuckets(
+            DescribeBucketsRequest request) {
+        TablePath tablePath = toTablePath(request.getTablePath());
+        authorizeTable(OperationType.DESCRIBE, tablePath);
+
+        TableInfo tableInfo = metadataManager.getTable(tablePath);
+        DescribeBucketsResponse response =
+                new DescribeBucketsResponse().setTableId(tableInfo.getTableId());
+        response.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        if (tableInfo.isPartitioned()) {
+            Map<String, PartitionRegistration> partitionRegistrations =
+                    listPartitionsForDescribeBuckets(request, tablePath, tableInfo);
+            partitionRegistrations.remove(HISTORICAL_PARTITION_VALUE);
+            Map<Long, List<BucketMetadata>> partitionBucketMetadata =
+                    getPartitionBucketMetadataForDescribeBuckets(
+                            tablePath,
+                            partitionRegistrations.values().stream()
+                                    .map(PartitionRegistration::getPartitionId)
+                                    .collect(Collectors.toList()));
+            partitionRegistrations.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(
+                            entry -> {
+                                long partitionId = entry.getValue().getPartitionId();
+                                addBucketInfos(
+                                        response,
+                                        partitionId,
+                                        entry.getKey(),
+                                        partitionBucketMetadata.getOrDefault(
+                                                partitionId, Collections.emptyList()));
+                            });
+        } else {
+            if (request.hasPartitionSpec()) {
+                throw new TableNotPartitionedException(
+                        "Table '" + tablePath + "' is not a partitioned table.");
+            }
+            addBucketInfos(
+                    response,
+                    null,
+                    null,
+                    getTableBucketMetadataForDescribeBuckets(tablePath, tableInfo.getTableId()));
+        }
+        return CompletableFuture.completedFuture(response);
+    }
+
+    private Map<String, PartitionRegistration> listPartitionsForDescribeBuckets(
+            DescribeBucketsRequest request, TablePath tablePath, TableInfo tableInfo) {
+        if (request.hasPartitionSpec()) {
+            return metadataManager.listPartitions(
+                    tablePath, tableInfo, toResolvedPartitionSpec(request.getPartitionSpec()));
+        }
+        return metadataManager.listPartitions(tablePath, tableInfo, null);
+    }
+
+    private Map<Long, List<BucketMetadata>> getPartitionBucketMetadataForDescribeBuckets(
+            TablePath tablePath, Collection<Long> partitionIds) {
+        try {
+            return ZooKeeperUtils.describePartitionBuckets(zkClient, partitionIds);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format("Failed to describe buckets for table '%s'.", tablePath), e);
+        }
+    }
+
+    private List<BucketMetadata> getTableBucketMetadataForDescribeBuckets(
+            TablePath tablePath, long tableId) {
+        try {
+            return ZooKeeperUtils.describeTableBuckets(zkClient, tableId);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format("Failed to describe buckets for table '%s'.", tablePath), e);
+        }
+    }
+
+    private static void addBucketInfos(
+            DescribeBucketsResponse response,
+            @Nullable Long partitionId,
+            @Nullable String partitionName,
+            List<BucketMetadata> bucketMetadataList) {
+        bucketMetadataList.stream()
+                .sorted(Comparator.comparingInt(BucketMetadata::getBucketId))
+                .forEach(
+                        bucketMetadata ->
+                                addBucketInfo(
+                                        response, partitionId, partitionName, bucketMetadata));
+    }
+
+    @VisibleForTesting
+    static void addBucketInfo(
+            DescribeBucketsResponse response,
+            @Nullable Long partitionId,
+            @Nullable String partitionName,
+            BucketMetadata bucketMetadata) {
+        PbBucketInfo pbBucketInfo =
+                response.addBucketInfo().setBucketId(bucketMetadata.getBucketId());
+        if (partitionId != null) {
+            pbBucketInfo.setPartitionId(partitionId);
+        }
+        if (partitionName != null) {
+            pbBucketInfo.setPartitionName(partitionName);
+        }
+        if (bucketMetadata.getLeaderId().isPresent()
+                && bucketMetadata.getLeaderId().getAsInt() != NO_LEADER) {
+            pbBucketInfo.setLeaderId(bucketMetadata.getLeaderId().getAsInt());
+            bucketMetadata.getLeaderEpoch().ifPresent(pbBucketInfo::setLeaderEpoch);
+        }
+        if (bucketMetadata.getBucketEpoch() != null) {
+            pbBucketInfo.setBucketEpoch(bucketMetadata.getBucketEpoch());
+        }
+        bucketMetadata.getReplicas().forEach(pbBucketInfo::addReplicaId);
+        bucketMetadata.getIsr().forEach(pbBucketInfo::addIsr);
     }
 
     @Override
@@ -370,6 +501,17 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         // get table info
         TableInfo tableInfo = metadataManager.getTable(tablePath);
 
+        if (request.hasReadMode()
+                && currentApiVersion() < ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Read mode requires GET_LATEST_KV_SNAPSHOTS version "
+                            + ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION
+                            + " or newer.");
+        }
+        boolean sync =
+                request.hasReadMode()
+                        && ReadMode.from(request.getReadMode()) == ReadMode.SYNC_INDEX_WATERMARK
+                        && tableInfo.getSchema().hasSyncIndex();
         boolean hasPrimaryKey = tableInfo.hasPrimaryKey();
         boolean hasPartitionName = request.hasPartitionName();
         boolean isPartitioned = tableInfo.isPartitioned();
@@ -391,22 +533,30 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
             // get table id
             long tableId = tableInfo.getTableId();
             int numBuckets = tableInfo.getNumBuckets();
-            Long partitionId =
-                    hasPartitionName ? getPartitionId(tablePath, request.getPartitionName()) : null;
+            Long partitionId = null;
+            if (hasPartitionName) {
+                PartitionRegistration partition =
+                        getPartition(tablePath, request.getPartitionName());
+                partitionId = partition.getPartitionId();
+                numBuckets =
+                        partition.getBucketCountOrDefault(
+                                numBuckets, tableInfo.getBucketCountEpoch());
+            }
             Map<Integer, Optional<BucketSnapshot>> snapshots;
             if (partitionId != null) {
-                snapshots = zkClient.getPartitionLatestBucketSnapshot(partitionId);
+                snapshots = zkClient.getPartitionLatestBucketSnapshot(partitionId, sync);
             } else {
-                snapshots = zkClient.getTableLatestBucketSnapshot(tableId);
+                snapshots = zkClient.getTableLatestBucketSnapshot(tableId, sync);
             }
             return CompletableFuture.completedFuture(
-                    makeGetLatestKvSnapshotsResponse(tableId, partitionId, snapshots, numBuckets));
+                    makeGetLatestKvSnapshotsResponse(
+                            tableId, partitionId, snapshots, numBuckets, sync));
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
     }
 
-    private long getPartitionId(TablePath tablePath, String partitionName) {
+    private PartitionRegistration getPartition(TablePath tablePath, String partitionName) {
         Optional<PartitionRegistration> optPartitionRegistration;
         try {
             optPartitionRegistration = zkClient.getPartition(tablePath, partitionName);
@@ -421,7 +571,7 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                             "The partition '%s' of table '%s' does not exist.",
                             partitionName, tablePath));
         }
-        return optPartitionRegistration.get().getPartitionId();
+        return optPartitionRegistration.get();
     }
 
     @Override
@@ -495,21 +645,58 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         TablePath tablePath = toTablePath(request.getTablePath());
         authorizeTable(OperationType.DESCRIBE, tablePath);
 
+        // Read table metadata before reading partitions. This prevents a read spanning ALTER from
+        // combining a pre-ALTER PartitionRegistration (without bucketCount) with a post-ALTER
+        // TableInfo.
+        TableInfo tableInfo = metadataManager.getTable(tablePath);
+        List<String> partitionKeys = tableInfo.getPartitionKeys();
+
+        boolean includeSystemPartitions =
+                request.hasIncludeSystemPartitions() && request.isIncludeSystemPartitions();
         Map<String, PartitionRegistration> partitionRegistrations;
-        if (request.hasPartialPartitionSpec()) {
+        if (request.hasPartitionPredicate()) {
+            if (request.hasPartialPartitionSpec()) {
+                throw new InvalidPartitionException(
+                        "A partition predicate cannot be combined with a partition spec.");
+            }
+            if (!tableInfo.isPartitioned()) {
+                throw new TableNotPartitionedException(
+                        "Table '" + tablePath + "' is not a partitioned table.");
+            }
+            RowType partitionType = partitionRowType(tableInfo);
+            Predicate predicate;
+            try {
+                predicate =
+                        PredicateMessageUtils.toPredicate(
+                                request.getPartitionPredicate(), partitionType);
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                throw new InvalidPartitionException(
+                        "Invalid partition predicate: " + e.getMessage());
+            }
+            partitionRegistrations =
+                    metadataManager.listPartitionsByPredicate(
+                            tableInfo, partitionType, predicate, includeSystemPartitions);
+        } else if (request.hasPartialPartitionSpec()) {
             ResolvedPartitionSpec partitionSpecFromRequest =
                     toResolvedPartitionSpec(request.getPartialPartitionSpec());
             partitionRegistrations =
-                    metadataManager.listPartitions(tablePath, partitionSpecFromRequest);
+                    metadataManager.listPartitions(tablePath, tableInfo, partitionSpecFromRequest);
         } else {
-            partitionRegistrations = metadataManager.listPartitions(tablePath);
+            partitionRegistrations = metadataManager.listPartitions(tablePath, tableInfo, null);
         }
-        // TODO: Return the actual lake partitions instead of the internal historical partition.
-        partitionRegistrations.remove(HISTORICAL_PARTITION_VALUE);
-        TableInfo tableInfo = metadataManager.getTable(tablePath);
-        List<String> partitionKeys = tableInfo.getPartitionKeys();
-        return CompletableFuture.completedFuture(
-                toListPartitionInfosResponse(partitionKeys, partitionRegistrations));
+        if (!includeSystemPartitions) {
+            partitionRegistrations.remove(HISTORICAL_PARTITION_VALUE);
+        }
+        ListPartitionInfosResponse response =
+                toListPartitionInfosResponse(
+                        partitionKeys,
+                        partitionRegistrations,
+                        tableInfo.getNumBuckets(),
+                        tableInfo.getBucketCountEpoch());
+        if (includeSystemPartitions) {
+            response.setSystemPartitionsIncluded(true);
+        }
+        return CompletableFuture.completedFuture(response);
     }
 
     @Override
@@ -585,7 +772,8 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         AclBindingFilter aclBindingFilter = toAclFilter(request.getAclFilter());
         try {
             Collection<AclBinding> acls = authorizer.listAcls(currentSession(), aclBindingFilter);
-            return CompletableFuture.completedFuture(makeListAclsResponse(acls));
+            boolean includeGroupAcls = currentApiVersion() >= 1;
+            return CompletableFuture.completedFuture(makeListAclsResponse(acls, includeGroupAcls));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format("Failed to list acls for resource: %s", aclBindingFilter), e);
@@ -604,6 +792,16 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                 new DescribeClusterConfigsResponse().addAllConfigs(toPbConfigEntries(configs)));
     }
 
+    /** Shared DESCRIBE authorization for native and protocol-adapter metadata requests. */
+    protected static boolean isTableMetadataAuthorized(
+            Session session, Authorizer authorizer, TablePath path) {
+        return authorizer == null
+                || authorizer.isAuthorized(
+                        session,
+                        OperationType.DESCRIBE,
+                        Resource.table(path.getDatabaseName(), path.getTableName()));
+    }
+
     protected MetadataResponse processMetadataRequest(
             MetadataRequest request,
             String listenerName,
@@ -613,12 +811,8 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
             MetadataProvider metadataProvider) {
         List<TablePath> authorizedTables = new ArrayList<>();
         for (PbTablePath pbTablePath : request.getTablePathsList()) {
-            if (authorizer == null
-                    || authorizer.isAuthorized(
-                            session,
-                            OperationType.DESCRIBE,
-                            Resource.table(
-                                    pbTablePath.getDatabaseName(), pbTablePath.getTableName()))) {
+            if (isTableMetadataAuthorized(
+                    session, authorizer, ServerRpcMessageUtils.toTablePath(pbTablePath))) {
                 authorizedTables.add(ServerRpcMessageUtils.toTablePath(pbTablePath));
             }
         }
@@ -691,21 +885,21 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         // collect partition metadata
         List<PhysicalTablePath> authorizedPartitions = new ArrayList<>();
         for (PhysicalTablePath path : partitionPaths) {
-            if (authorizer == null
-                    || authorizer.isAuthorized(
-                            session,
-                            OperationType.DESCRIBE,
-                            Resource.table(path.getDatabaseName(), path.getTableName()))) {
+            if (isTableMetadataAuthorized(
+                    session,
+                    authorizer,
+                    TablePath.of(path.getDatabaseName(), path.getTableName()))) {
                 authorizedPartitions.add(path);
             }
         }
+        Map<PhysicalTablePath, PartitionMetadata> metadataFromCache =
+                metadataProvider.getPartitionsMetadataFromCache(authorizedPartitions);
         List<PartitionMetadata> partitionsMetadata = new ArrayList<>();
         List<PhysicalTablePath> unknownPartitions = new ArrayList<>();
         for (PhysicalTablePath partitionPath : authorizedPartitions) {
-            Optional<PartitionMetadata> metadataFromCache =
-                    metadataProvider.getPartitionMetadataFromCache(partitionPath);
-            if (metadataFromCache.isPresent()) {
-                partitionsMetadata.add(metadataFromCache.get());
+            PartitionMetadata cached = metadataFromCache.get(partitionPath);
+            if (cached != null) {
+                partitionsMetadata.add(cached);
             } else {
                 unknownPartitions.add(partitionPath);
             }

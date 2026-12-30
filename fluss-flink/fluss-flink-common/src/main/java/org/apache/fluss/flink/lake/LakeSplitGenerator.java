@@ -20,7 +20,10 @@ package org.apache.fluss.flink.lake;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplitPlanner;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
@@ -34,10 +37,10 @@ import org.apache.fluss.utils.ExceptionUtils;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -46,8 +49,10 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.client.utils.ClientUtils.checkLakeBucket;
 import static org.apache.fluss.flink.source.split.LogSplit.NO_STOPPING_OFFSET;
 import static org.apache.fluss.metadata.ResolvedPartitionSpec.PARTITION_SPEC_SEPARATOR;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 
 /** A generator for lake splits. */
 public class LakeSplitGenerator {
@@ -58,6 +63,7 @@ public class LakeSplitGenerator {
     private final OffsetsInitializer stoppingOffsetInitializer;
     private final int bucketCount;
     private final Supplier<Set<PartitionInfo>> listPartitionSupplier;
+    private final boolean streaming;
 
     private final LakeSource<LakeSplit> lakeSource;
 
@@ -68,7 +74,8 @@ public class LakeSplitGenerator {
             OffsetsInitializer.BucketOffsetsRetriever bucketOffsetsRetriever,
             OffsetsInitializer stoppingOffsetInitializer,
             int bucketCount,
-            Supplier<Set<PartitionInfo>> listPartitionSupplier) {
+            Supplier<Set<PartitionInfo>> listPartitionSupplier,
+            boolean streaming) {
         this.tableInfo = tableInfo;
         this.flussAdmin = flussAdmin;
         this.lakeSource = lakeSource;
@@ -76,12 +83,17 @@ public class LakeSplitGenerator {
         this.stoppingOffsetInitializer = stoppingOffsetInitializer;
         this.bucketCount = bucketCount;
         this.listPartitionSupplier = listPartitionSupplier;
+        this.streaming = streaming;
     }
 
     /**
      * Return A list of hybrid lake snapshot {@link LakeSnapshotSplit}, {@link
      * LakeSnapshotAndFlussLogSplit} and the corresponding Fluss {@link LogSplit} based on the lake
      * snapshot. Return null if no lake snapshot exists.
+     *
+     * <p>For a batch read of a table with deletion vectors, return {@link
+     * DeletionVectorAwareSourceSplit}s, and {@link LakeSnapshotSplit}s for the partitions that are
+     * only in the lake.
      */
     @Nullable
     public List<SourceSplitBase> generateHybridLakeFlussSplits() throws Exception {
@@ -96,27 +108,27 @@ public class LakeSplitGenerator {
             throw exception;
         }
 
+        List<LakeSplit> plannedLakeSplits =
+                lakeSource
+                        .createPlanner((LakeSource.PlannerContext) lakeSnapshotInfo::getSnapshotId)
+                        .plan();
+        Map<String, Map<Integer, List<LakeSplit>>> lakeSplits = groupLakeSplits(plannedLakeSplits);
+
+        // deletion vectors cover the log up to a fixed offset, so only batch reads use them
+        if (tableInfo.getTableConfig().isDeletionVectorsEnabled() && !streaming) {
+            return generateDeletionVectorAwareSplits(
+                    lakeSplits,
+                    Collections.singletonMap(lakeSnapshotInfo.getSnapshotId(), plannedLakeSplits));
+        }
+
         boolean isLogTable = !tableInfo.hasPrimaryKey();
         boolean isPartitioned = tableInfo.isPartitioned();
-
-        Map<String, Map<Integer, List<LakeSplit>>> lakeSplits =
-                groupLakeSplits(
-                        lakeSource
-                                .createPlanner(
-                                        (LakeSource.PlannerContext) lakeSnapshotInfo::getSnapshotId)
-                                .plan());
 
         Map<TableBucket, Long> tableBucketsOffset = lakeSnapshotInfo.getTableBucketsOffset();
         if (isPartitioned) {
             Set<PartitionInfo> partitionInfos = listPartitionSupplier.get();
-            Map<Long, String> partitionNameById =
-                    partitionInfos.stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            PartitionInfo::getPartitionId,
-                                            PartitionInfo::getPartitionName));
             return generatePartitionTableSplit(
-                    lakeSplits, isLogTable, tableBucketsOffset, partitionNameById);
+                    lakeSplits, isLogTable, tableBucketsOffset, partitionInfos);
         } else {
             Map<Integer, List<LakeSplit>> nonPartitionLakeSplits =
                     lakeSplits.isEmpty() ? null : lakeSplits.values().iterator().next();
@@ -124,6 +136,74 @@ public class LakeSplitGenerator {
             return generateNoPartitionedTableSplit(
                     nonPartitionLakeSplits, isLogTable, tableBucketsOffset);
         }
+    }
+
+    private List<SourceSplitBase> generateDeletionVectorAwareSplits(
+            Map<String, Map<Integer, List<LakeSplit>>> lakeSplits,
+            Map<Long, List<LakeSplit>> plannedLakeSplits)
+            throws IOException, InterruptedException {
+        List<SourceSplitBase> splits = new ArrayList<>();
+        List<TableBucket> tableBuckets = new ArrayList<>();
+        Map<Long, String> partitionNames = new HashMap<>();
+        if (tableInfo.isPartitioned()) {
+            Set<PartitionInfo> partitionInfos = listPartitionSupplier.get();
+            for (PartitionInfo partition : partitionInfos) {
+                partitionNames.put(partition.getPartitionId(), partition.getPartitionName());
+                tableBuckets.addAll(
+                        getTableBuckets(partition.getPartitionId(), partition.getBucketCount()));
+            }
+            // no leader has deletion vectors for the partitions that are only in the lake
+            splits.addAll(
+                    generateLakeOnlySplits(
+                            getLakeOnlySplitsByPartition(lakeSplits, partitionInfos)));
+        } else {
+            tableBuckets.addAll(getTableBuckets(null, bucketCount));
+        }
+
+        DeletionVectorAwareSplitPlanner planner =
+                new DeletionVectorAwareSplitPlanner(
+                        flussAdmin, tableInfo.getTablePath(), lakeSource);
+        int splitIndex = 0;
+        for (DeletionVectorAwareSplit split :
+                planner.plan(tableBuckets, partitionNames, plannedLakeSplits)) {
+            String partitionName = partitionNames.get(split.getTableBucket().getPartitionId());
+            splits.add(new DeletionVectorAwareSourceSplit(split, partitionName, splitIndex++, 0));
+        }
+        return splits;
+    }
+
+    private List<TableBucket> getTableBuckets(@Nullable Long partitionId, int bucketCount) {
+        return IntStream.range(0, bucketCount)
+                .mapToObj(bucket -> new TableBucket(tableInfo.getTableId(), partitionId, bucket))
+                .collect(Collectors.toList());
+    }
+
+    /** Returns the lake splits of the partitions that are not in {@code partitionsToExclude}. */
+    private static Map<String, Map<Integer, List<LakeSplit>>> getLakeOnlySplitsByPartition(
+            Map<String, Map<Integer, List<LakeSplit>>> lakeSplits,
+            Set<PartitionInfo> partitionsToExclude) {
+        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition =
+                new HashMap<>(lakeSplits);
+        partitionsToExclude.forEach(
+                partitionInfo ->
+                        lakeOnlySplitsByPartition.remove(partitionInfo.getPartitionName()));
+        return lakeOnlySplitsByPartition;
+    }
+
+    private List<SourceSplitBase> generateLakeOnlySplits(
+            Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition) {
+        List<SourceSplitBase> splits = new ArrayList<>();
+        // now, we can't get partition id for the partition only in lake, set them to a arbitrary
+        // partition id, but make sure different partition have different partition id to enable
+        // different partition can be distributed to different tasks
+        long lakeSplitPartitionId = -1L;
+        for (Map.Entry<String, Map<Integer, List<LakeSplit>>> partition :
+                lakeOnlySplitsByPartition.entrySet()) {
+            splits.addAll(
+                    toLakeSnapshotSplits(
+                            partition.getValue(), partition.getKey(), lakeSplitPartitionId--));
+        }
+        return splits;
     }
 
     private Map<String, Map<Integer, List<LakeSplit>>> groupLakeSplits(List<LakeSplit> lakeSplits) {
@@ -144,74 +224,58 @@ public class LakeSplitGenerator {
             Map<String, Map<Integer, List<LakeSplit>>> lakeSplits,
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
-            Map<Long, String> partitionNameById) {
+            Set<PartitionInfo> partitionInfos) {
         List<SourceSplitBase> splits = new ArrayList<>();
-        Map<String, Long> flussPartitionIdByName =
-                partitionNameById.entrySet().stream()
-                        .collect(
-                                Collectors.toMap(
-                                        Map.Entry::getValue,
-                                        Map.Entry::getKey,
-                                        (existing, replacement) -> existing,
-                                        LinkedHashMap::new));
-        long lakeSplitPartitionId = -1L;
-
-        // iterate lake splits
-        for (Map.Entry<String, Map<Integer, List<LakeSplit>>> lakeSplitEntry :
-                lakeSplits.entrySet()) {
-            String partitionName = lakeSplitEntry.getKey();
-            Map<Integer, List<LakeSplit>> lakeSplitsOfPartition = lakeSplitEntry.getValue();
-            Long partitionId = flussPartitionIdByName.remove(partitionName);
-            if (partitionId != null) {
-                // mean the partition also exist in fluss partition
-                Map<Integer, Long> bucketEndOffset =
-                        stoppingOffsetInitializer.getBucketOffsets(
-                                partitionName,
-                                IntStream.range(0, bucketCount)
-                                        .boxed()
-                                        .collect(Collectors.toList()),
-                                bucketOffsetsRetriever);
-                splits.addAll(
-                        generateSplit(
-                                lakeSplitsOfPartition,
-                                partitionId,
-                                partitionName,
-                                isLogTable,
-                                tableBucketSnapshotLogOffset,
-                                bucketEndOffset));
-
-            } else {
-                // only lake data
-                splits.addAll(
-                        toLakeSnapshotSplits(
-                                lakeSplitsOfPartition,
-                                partitionName,
-                                // now, we can't get partition id for the partition only
-                                // in lake, set them to a arbitrary partition id, but
-                                // make sure different partition have different partition id
-                                // to enable different partition can be distributed to different
-                                // tasks
-                                lakeSplitPartitionId--));
+        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition =
+                getLakeOnlySplitsByPartition(lakeSplits, partitionInfos);
+        // Primary-key tables must emit a key's snapshot row before its later updates/deletes.
+        // Group their lake splits with the historical log to preserve this order.
+        // Log tables only append records, so their lake splits can be read independently.
+        boolean groupHistoricalLakeSplits =
+                !isLogTable
+                        && partitionInfos.stream()
+                                .map(PartitionInfo::getPartitionName)
+                                .anyMatch(HISTORICAL_PARTITION_VALUE::equals);
+        Map<Integer, List<LakeSplit>> historicalLakeSplits = new HashMap<>();
+        if (groupHistoricalLakeSplits) {
+            // Expired business partitions still have data in the lake, but share the
+            // historical partition for later writes. Lake data and historical writes use the
+            // same bucket IDs, so collect all expired partitions' lake splits for each bucket.
+            // A single hybrid split will read these snapshots before that bucket's log.
+            for (Map<Integer, List<LakeSplit>> lakeSplitsOfPartition :
+                    lakeOnlySplitsByPartition.values()) {
+                lakeSplitsOfPartition.forEach(
+                        (bucket, bucketSplits) ->
+                                historicalLakeSplits
+                                        .computeIfAbsent(bucket, ignored -> new ArrayList<>())
+                                        .addAll(bucketSplits));
             }
+        } else {
+            splits.addAll(generateLakeOnlySplits(lakeOnlySplitsByPartition));
         }
 
-        // iterate remain fluss splits
-        for (Map.Entry<String, Long> partitionIdByNameEntry : flussPartitionIdByName.entrySet()) {
-            String partitionName = partitionIdByNameEntry.getKey();
-            Long partitionId = partitionIdByNameEntry.getValue();
+        for (PartitionInfo flussPartition : partitionInfos) {
+            String partitionName = flussPartition.getPartitionName();
+            boolean historical =
+                    groupHistoricalLakeSplits && HISTORICAL_PARTITION_VALUE.equals(partitionName);
+            int partitionBucketCount = flussPartition.getBucketCount();
             Map<Integer, Long> bucketEndOffset =
                     stoppingOffsetInitializer.getBucketOffsets(
                             partitionName,
-                            IntStream.range(0, bucketCount).boxed().collect(Collectors.toList()),
+                            IntStream.range(0, partitionBucketCount)
+                                    .boxed()
+                                    .collect(Collectors.toList()),
                             bucketOffsetsRetriever);
             splits.addAll(
                     generateSplit(
-                            null,
-                            partitionId,
+                            historical ? historicalLakeSplits : lakeSplits.get(partitionName),
+                            flussPartition.getPartitionId(),
                             partitionName,
+                            partitionBucketCount,
                             isLogTable,
-                            // pass empty map since we won't read lake splits
-                            Collections.emptyMap(),
+                            // Lake splits may be pruned while the partition still has tiered
+                            // offsets.
+                            tableBucketSnapshotLogOffset,
                             bucketEndOffset));
         }
         return splits;
@@ -221,6 +285,7 @@ public class LakeSplitGenerator {
             @Nullable Map<Integer, List<LakeSplit>> lakeSplits,
             @Nullable Long partitionId,
             @Nullable String partitionName,
+            int numBuckets,
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
             Map<Integer, Long> bucketEndOffset) {
@@ -229,7 +294,7 @@ public class LakeSplitGenerator {
             if (lakeSplits != null) {
                 splits.addAll(toLakeSnapshotSplits(lakeSplits, partitionName, partitionId));
             }
-            for (int bucket = 0; bucket < bucketCount; bucket++) {
+            for (int bucket = 0; bucket < numBuckets; bucket++) {
                 TableBucket tableBucket =
                         new TableBucket(tableInfo.getTableId(), partitionId, bucket);
                 Long snapshotLogOffset = tableBucketSnapshotLogOffset.get(tableBucket);
@@ -259,7 +324,12 @@ public class LakeSplitGenerator {
             }
         } else {
             // it's primary key table
-            for (int bucket = 0; bucket < bucketCount; bucket++) {
+            if (lakeSplits != null) {
+                for (int bucket : lakeSplits.keySet()) {
+                    checkLakeBucket(tableInfo.getTablePath(), partitionName, bucket, numBuckets);
+                }
+            }
+            for (int bucket = 0; bucket < numBuckets; bucket++) {
                 TableBucket tableBucket =
                         new TableBucket(tableInfo.getTableId(), partitionId, bucket);
                 Long snapshotLogOffset = tableBucketSnapshotLogOffset.get(tableBucket);
@@ -300,15 +370,24 @@ public class LakeSplitGenerator {
             @Nullable String partitionName,
             @Nullable Long snapshotLogOffset,
             long stoppingOffset) {
-        // no snapshot data for this bucket or no a corresponding log offset in this bucket,
-        // can only scan from change log
-        if (snapshotLogOffset == null || snapshotLogOffset < 0) {
+        if (snapshotLogOffset != null && snapshotLogOffset >= 0) {
+            // Read the lake snapshot, then continue from its corresponding log offset.
             return new LakeSnapshotAndFlussLogSplit(
-                    tableBucket, partitionName, null, EARLIEST_OFFSET, stoppingOffset);
+                    tableBucket, partitionName, lakeSplits, snapshotLogOffset, stoppingOffset);
         }
 
+        if (HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+            // Rows may have been tiered before their business partition expired, while no
+            // historical writes have been tiered yet. Keep those lake rows and read the
+            // historical log from earliest; the historical log alone cannot recover those rows.
+            return new LakeSnapshotAndFlussLogSplit(
+                    tableBucket, partitionName, lakeSplits, EARLIEST_OFFSET, stoppingOffset);
+        }
+
+        // Without a snapshot offset, we cannot tell where an ordinary partition's lake snapshot
+        // ends in its log. Fall back to reading only the retained log to avoid overlapping reads.
         return new LakeSnapshotAndFlussLogSplit(
-                tableBucket, partitionName, lakeSplits, snapshotLogOffset, stoppingOffset);
+                tableBucket, partitionName, null, EARLIEST_OFFSET, stoppingOffset);
     }
 
     private List<SourceSplitBase> generateNoPartitionedTableSplit(
@@ -323,6 +402,12 @@ public class LakeSplitGenerator {
                         IntStream.range(0, bucketCount).boxed().collect(Collectors.toList()),
                         bucketOffsetsRetriever);
         return generateSplit(
-                lakeSplits, null, null, isLogTable, tableBucketSnapshotLogOffset, bucketEndOffset);
+                lakeSplits,
+                null,
+                null,
+                bucketCount,
+                isLogTable,
+                tableBucketSnapshotLogOffset,
+                bucketEndOffset);
     }
 }

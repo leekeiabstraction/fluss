@@ -23,7 +23,7 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogIndexCache.Entry;
 import org.apache.fluss.server.replica.Replica;
@@ -37,7 +37,6 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
-import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for remote log ttl in {@link RemoteLogManager}. */
@@ -51,12 +50,7 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testRemoteLogTTL(boolean partitionTable) throws Exception {
-        TableBucket tb;
-        if (partitionTable) {
-            tb = new TableBucket(DATA1_TABLE_ID, 0L, 0);
-        } else {
-            tb = new TableBucket(DATA1_TABLE_ID, 0);
-        }
+        TableBucket tb = makeTableBucket(partitionTable);
         // Need to make leader by ReplicaManager.
         makeLogTableAsLeader(tb, partitionTable);
         Replica replica = replicaManager.getReplicaOrException(tb);
@@ -143,15 +137,13 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
         assertThat(remoteLog.getRemoteLogStartOffset()).isEqualTo(Long.MAX_VALUE);
         assertThat(remoteLog.getHighestCopiedEndOffset()).isEqualTo(40L);
 
-        // Fetch records from remote.
-        // mock to update remote log end offset and remote log start offset as
-        // NotifyRemoteLogOffsetsRequest do.
-        logTablet.updateRemoteLogStartOffset(40L);
-        logTablet.updateRemoteLogEndOffset(40L);
+        // Fetch records from remote. Mock the empty manifest state propagated by
+        // NotifyRemoteLogOffsetsRequest.
+        logTablet.updateRemoteLogOffsets(Long.MAX_VALUE, -1L, 40L);
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0L, 1024 * 1024)),
                 null,
                 future::complete);

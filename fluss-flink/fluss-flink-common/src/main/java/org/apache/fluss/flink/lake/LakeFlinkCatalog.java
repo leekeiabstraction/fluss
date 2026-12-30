@@ -24,10 +24,15 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.utils.PropertiesUtils;
 
 import org.apache.flink.table.catalog.Catalog;
+import org.apache.flink.table.factories.CatalogFactory;
+import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.FlinkCatalogFactory;
 import org.apache.paimon.flink.FlinkFileIOLoader;
 import org.apache.paimon.options.Options;
+
+import javax.annotation.Nullable;
 
 import java.lang.reflect.Method;
 import java.util.HashMap;
@@ -39,6 +44,11 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** A lake flink catalog to delegate the operations on lake table. */
 public class LakeFlinkCatalog implements AutoCloseable {
+
+    // Must match IcebergCatalogUtils in fluss-lake-iceberg, which the server and the tiering
+    // service use: catalogs such as JdbcCatalog scope their tables by catalog name.
+    private static final String ICEBERG_CATALOG_NAME_KEY = "name";
+    private static final String ICEBERG_CATALOG_DEFAULT_NAME = "fluss-iceberg-catalog";
 
     private final String catalogName;
     private final ClassLoader classLoader;
@@ -84,7 +94,12 @@ public class LakeFlinkCatalog implements AutoCloseable {
                                         catalogName, catalogProperties, classLoader);
                         this.lakeFormat = PAIMON;
                     } else if (lakeFormat == ICEBERG) {
-                        catalog = IcebergCatalogFactory.create(catalogName, catalogProperties);
+                        catalog =
+                                IcebergCatalogFactory.create(
+                                        catalogProperties.getOrDefault(
+                                                ICEBERG_CATALOG_NAME_KEY,
+                                                ICEBERG_CATALOG_DEFAULT_NAME),
+                                        catalogProperties);
                         this.lakeFormat = ICEBERG;
                     } else {
                         throw new UnsupportedOperationException(
@@ -101,6 +116,25 @@ public class LakeFlinkCatalog implements AutoCloseable {
                 lakeFormat,
                 "DataLake format is null, must call getLakeCatalog first to initialize lake format.");
         return lakeFormat;
+    }
+
+    /** Resolves a table name using the target lake format's branch syntax. */
+    public static String resolveTableName(
+            @Nullable DataLakeFormat lakeFormat, String tableName, @Nullable String branch) {
+        if (branch == null) {
+            return tableName;
+        }
+        if (lakeFormat == PAIMON) {
+            return tableName
+                    + Identifier.SYSTEM_TABLE_SPLITTER
+                    + Identifier.SYSTEM_BRANCH_PREFIX
+                    + branch;
+        }
+        throw new UnsupportedOperationException(
+                "Option '"
+                        + ConfigOptions.TABLE_DATALAKE_BRANCH.key()
+                        + "' is not supported for lake format: "
+                        + lakeFormat);
     }
 
     @Override
@@ -154,11 +188,23 @@ public class LakeFlinkCatalog implements AutoCloseable {
                 Object factoryInstance =
                         flinkCatalogFactoryClass.getDeclaredConstructor().newInstance();
 
-                Method createCatalogMethod =
-                        flinkCatalogFactoryClass.getMethod(
-                                "createCatalog", String.class, Map.class);
-                return (Catalog)
-                        createCatalogMethod.invoke(factoryInstance, catalogName, catalogProperties);
+                try {
+                    Method createCatalogMethod =
+                            flinkCatalogFactoryClass.getMethod(
+                                    "createCatalog", String.class, Map.class);
+                    return (Catalog)
+                            createCatalogMethod.invoke(
+                                    factoryInstance, catalogName, catalogProperties);
+                } catch (NoSuchMethodException e) {
+                    // Iceberg's Flink 2.x connectors only implement createCatalog(Context).
+                    CatalogFactory.Context context =
+                            new FactoryUtil.DefaultCatalogContext(
+                                    catalogName,
+                                    catalogProperties,
+                                    new org.apache.flink.configuration.Configuration(),
+                                    flinkCatalogFactoryClass.getClassLoader());
+                    return ((CatalogFactory) factoryInstance).createCatalog(context);
+                }
             } catch (Exception e) {
                 throw new RuntimeException(
                         "Failed to create Iceberg catalog using reflection. Please make sure iceberg-flink-runtime is on the classpath.",

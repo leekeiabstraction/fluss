@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /** Represents the future of a remote log download request. */
 public class RemoteLogDownloadFuture {
@@ -51,14 +52,9 @@ public class RemoteLogDownloadFuture {
         return logFileFuture.isDone();
     }
 
-    public FileLogRecords getFileLogRecords(int startPosition) {
+    public FileLogRecords getFileLogRecords() {
         try {
-            FileLogRecords fileLogRecords = FileLogRecords.open(logFileFuture.join(), false);
-            if (startPosition > 0) {
-                return fileLogRecords.slice(startPosition, Integer.MAX_VALUE);
-            } else {
-                return fileLogRecords;
-            }
+            return FileLogRecords.open(logFileFuture.join(), false);
         } catch (IOException e) {
             throw new FlussRuntimeException(e);
         }
@@ -76,5 +72,14 @@ public class RemoteLogDownloadFuture {
 
     public void onComplete(Runnable callback) {
         logFileFuture.thenRun(callback);
+    }
+
+    public void whenComplete(Consumer<Throwable> callback) {
+        logFileFuture.whenComplete(
+                (file, throwable) -> {
+                    if (!logFileFuture.isCancelled()) {
+                        callback.accept(throwable);
+                    }
+                });
     }
 }

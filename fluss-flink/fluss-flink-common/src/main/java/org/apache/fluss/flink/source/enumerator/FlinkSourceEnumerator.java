@@ -32,6 +32,7 @@ import org.apache.fluss.config.KvBatchStrategy;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.lake.LakeSplitGenerator;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.FlinkSource;
@@ -52,10 +53,9 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Lists;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
-import org.apache.fluss.utils.PartitionUtils;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.annotation.VisibleForTesting;
@@ -87,6 +87,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -100,7 +102,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  *   <li>Get the all splits(lake split + kv snapshot split + log split) for a table of Fluss to be
  *       read.
  *   <li>Assign the splits to readers with the guarantee that the splits belong to the same bucket
- *       will be assigned to same reader.
+ *       will be assigned to same reader, except for {@link DeletionVectorAwareSourceSplit}s.
  * </ul>
  */
 @Internal
@@ -155,6 +157,7 @@ public class FlinkSourceEnumerator
     private final long scanPartitionDiscoveryIntervalMs;
 
     private final boolean streaming;
+    private final ReadMode readMode;
     private final Boundedness boundedness;
     private final OffsetsInitializer startingOffsetsInitializer;
     private final OffsetsInitializer stoppingOffsetsInitializer;
@@ -275,6 +278,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
                 streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
+                ReadMode.HIGH_WATERMARK,
                 scanPartitionDiscoveryIntervalMs,
                 FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
                 streaming,
@@ -307,6 +311,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
                 streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
+                ReadMode.HIGH_WATERMARK,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -325,6 +330,7 @@ public class FlinkSourceEnumerator
             OffsetsInitializer startingOffsetsInitializer,
             OffsetsInitializer stoppingOffsetsInitializer,
             Boundedness boundedness,
+            ReadMode readMode,
             long scanPartitionDiscoveryIntervalMs,
             int splitPerAssignmentBatchSize,
             boolean streaming,
@@ -344,6 +350,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 stoppingOffsetsInitializer,
                 boundedness,
+                readMode,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -426,6 +433,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
                 streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
+                ReadMode.HIGH_WATERMARK,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -450,6 +458,7 @@ public class FlinkSourceEnumerator
             OffsetsInitializer startingOffsetsInitializer,
             OffsetsInitializer stoppingOffsetsInitializer,
             Boundedness boundedness,
+            ReadMode readMode,
             long scanPartitionDiscoveryIntervalMs,
             int splitPerAssignmentBatchSize,
             boolean streaming,
@@ -471,6 +480,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 stoppingOffsetsInitializer,
                 boundedness,
+                readMode,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -512,6 +522,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
                 streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
+                ReadMode.HIGH_WATERMARK,
                 scanPartitionDiscoveryIntervalMs,
                 FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
                 streaming,
@@ -556,6 +567,7 @@ public class FlinkSourceEnumerator
                 startingOffsetsInitializer,
                 streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
                 streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
+                ReadMode.HIGH_WATERMARK,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -580,6 +592,7 @@ public class FlinkSourceEnumerator
             OffsetsInitializer startingOffsetsInitializer,
             OffsetsInitializer stoppingOffsetsInitializer,
             Boundedness boundedness,
+            ReadMode readMode,
             long scanPartitionDiscoveryIntervalMs,
             int splitPerAssignmentBatchSize,
             boolean streaming,
@@ -610,6 +623,7 @@ public class FlinkSourceEnumerator
         this.newDiscoveryOffsetsInitializer = OffsetsInitializer.earliest();
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
         this.streaming = streaming;
+        this.readMode = checkNotNull(readMode);
         this.boundedness = checkNotNull(boundedness);
         this.partitionFilters = partitionFilters;
         this.stoppingOffsetsInitializer = checkNotNull(stoppingOffsetsInitializer);
@@ -643,7 +657,12 @@ public class FlinkSourceEnumerator
 
         // init admin client
         connection = ConnectionFactory.createConnection(flussConf);
-        flussAdmin = connection.getAdmin();
+        start(connection.getAdmin());
+    }
+
+    @VisibleForTesting
+    void start(Admin admin) {
+        flussAdmin = admin;
         bucketOffsetsRetriever = new BucketOffsetsRetrieverImpl(flussAdmin, tablePath);
         try {
             tableInfo = flussAdmin.getTableInfo(tablePath).get();
@@ -713,6 +732,9 @@ public class FlinkSourceEnumerator
     }
 
     private void startInBatchMode() {
+        if (readMode != ReadMode.HIGH_WATERMARK) {
+            throw new UnsupportedOperationException("Batch scans do not support " + readMode);
+        }
         boolean serverScan =
                 flussConf.get(ConfigOptions.CLIENT_SCANNER_KV_BATCH_STRATEGY)
                         == KvBatchStrategy.SERVER_SCAN;
@@ -772,22 +794,25 @@ public class FlinkSourceEnumerator
                 Set<PartitionInfo> partitionInfos = listPartitions();
                 List<SourceSplitBase> splits = new ArrayList<>();
                 for (PartitionInfo partitionInfo : partitionInfos) {
-                    splits.addAll(
-                            buildKvBatchSplits(
-                                    partitionInfo.getPartitionId(),
-                                    partitionInfo.getPartitionName()));
+                    splits.addAll(buildKvBatchSplits(partitionInfo));
                 }
                 return splits;
             }
-            return buildKvBatchSplits(null, null);
+            return buildKvBatchSplits(null);
         }
         return flussOnlyBatchSplitGenerator.generate();
     }
 
-    private List<SourceSplitBase> buildKvBatchSplits(
-            @Nullable Long partitionId, @Nullable String partitionName) {
+    private List<SourceSplitBase> buildKvBatchSplits(@Nullable PartitionInfo partitionInfo) {
+        // A partition keeps the bucket count it was created with, so its buckets must be
+        // enumerated by that count; the table-level count only applies to a non-partitioned
+        // table, whose single bucket layout is the table's own.
+        int bucketCount =
+                partitionInfo != null ? partitionInfo.getBucketCount() : tableInfo.getNumBuckets();
+        Long partitionId = partitionInfo != null ? partitionInfo.getPartitionId() : null;
+        String partitionName = partitionInfo != null ? partitionInfo.getPartitionName() : null;
         List<SourceSplitBase> splits = new ArrayList<>();
-        for (int bucketId = 0; bucketId < tableInfo.getNumBuckets(); bucketId++) {
+        for (int bucketId = 0; bucketId < bucketCount; bucketId++) {
             TableBucket tb = new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
             if (ignoreTableBucket(tb)) {
                 continue;
@@ -834,7 +859,7 @@ public class FlinkSourceEnumerator
         if (hasPrimaryKey && startingOffsetsInitializer instanceof SnapshotOffsetsInitializer) {
             return getSnapshotAndLogSplits(getLatestKvSnapshotsAndRegister(null), null);
         } else {
-            return getLogSplit(null, null);
+            return getNonPartitionedLogSplit();
         }
     }
 
@@ -843,52 +868,31 @@ public class FlinkSourceEnumerator
             return Collections.emptySet();
         }
         try {
-            List<PartitionInfo> partitionInfos = flussAdmin.listPartitionInfos(tablePath).get();
-            partitionInfos = applyPartitionFilter(partitionInfos);
+            boolean includeHistoricalPartition =
+                    streaming
+                            && flussConf
+                                    .getOptional(TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)
+                                    .orElse(
+                                            tableInfo
+                                                    .getTableConfig()
+                                                    .isHistoricalPartitionEnabled());
+
+            List<PartitionInfo> partitionInfos;
+            if (partitionFilters == null) {
+                partitionInfos =
+                        flussAdmin.listPartitionInfos(tablePath, includeHistoricalPartition).get();
+            } else {
+                partitionInfos =
+                        flussAdmin
+                                .listPartitionInfosByPredicate(
+                                        tableInfo, partitionFilters, includeHistoricalPartition)
+                                .get();
+            }
             return new LinkedHashSet<>(partitionInfos);
         } catch (Exception e) {
             throw new FlinkRuntimeException(
                     String.format("Failed to list partitions for %s", tablePath),
                     ExceptionUtils.stripCompletionException(e));
-        }
-    }
-
-    /** Apply partition filter. */
-    private List<PartitionInfo> applyPartitionFilter(List<PartitionInfo> partitionInfos) {
-        if (partitionFilters == null) {
-            return partitionInfos;
-        } else {
-            int originalSize = partitionInfos.size();
-            RowType partitionRowType = PartitionUtils.partitionRowType(tableInfo);
-            List<PartitionInfo> filteredPartitionInfos =
-                    partitionInfos.stream()
-                            .filter(
-                                    partition ->
-                                            partitionFilters.test(
-                                                    PartitionUtils.toPartitionRow(
-                                                            partition
-                                                                    .getResolvedPartitionSpec()
-                                                                    .getPartitionValues(),
-                                                            partitionRowType)))
-                            .collect(Collectors.toList());
-
-            int filteredSize = filteredPartitionInfos.size();
-            if (originalSize != filteredSize) {
-                LOG.debug(
-                        "Applied partition filter for table {}: {} partitions filtered down to {} "
-                                + "matching partitions with predicate: {}. Matching partitions after filtering: {}",
-                        tablePath,
-                        originalSize,
-                        filteredSize,
-                        partitionFilters,
-                        filteredPartitionInfos);
-            } else {
-                LOG.debug(
-                        "Partition filter applied for table {}, but all {} partitions matched the predicate",
-                        tablePath,
-                        originalSize);
-            }
-            return filteredPartitionInfos;
         }
     }
 
@@ -967,7 +971,12 @@ public class FlinkSourceEnumerator
             Set<PartitionInfo> fetchedPartitionInfos, boolean initialDiscovery) {
         final Set<Partition> allNewPartitions =
                 fetchedPartitionInfos.stream()
-                        .map(p -> new Partition(p.getPartitionId(), p.getPartitionName()))
+                        .map(
+                                p ->
+                                        new Partition(
+                                                p.getPartitionId(),
+                                                p.getPartitionName(),
+                                                p.getBucketCount()))
                         .collect(Collectors.toSet());
         final Set<Partition> removedPartitions = new HashSet<>();
 
@@ -1058,7 +1067,8 @@ public class FlinkSourceEnumerator
                     getLogSplit(
                             partition.getPartitionId(),
                             partition.getPartitionName(),
-                            effectiveOffsetsInitializer));
+                            effectiveOffsetsInitializer,
+                            partition.getBucketCount()));
         }
         return splits;
     }
@@ -1068,6 +1078,17 @@ public class FlinkSourceEnumerator
         List<SourceSplitBase> splits = new ArrayList<>();
         for (Partition partition : newPartitions) {
             String partitionName = partition.getPartitionName();
+            if (HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+                // Historical partitions have no KV snapshot. Without a lake snapshot, consume
+                // their retained changelog using the existing full-mode fallback.
+                splits.addAll(
+                        getLogSplit(
+                                partition.getPartitionId(),
+                                partitionName,
+                                OffsetsInitializer.earliest(),
+                                partition.getBucketCount()));
+                continue;
+            }
             splits.addAll(
                     getSnapshotAndLogSplits(
                             getLatestKvSnapshotsAndRegister(partitionName), partitionName));
@@ -1083,7 +1104,8 @@ public class FlinkSourceEnumerator
 
         // Get the latest kv snapshots and acquire kvSnapshot lease.
         try {
-            KvSnapshots kvSnapshots = getLatestKvSnapshots(partitionName);
+            KvSnapshots kvSnapshots =
+                    flussAdmin.getLatestKvSnapshots(tablePath, partitionName, readMode).get();
 
             tableId = kvSnapshots.getTableId();
             partitionId = kvSnapshots.getPartitionId();
@@ -1147,14 +1169,6 @@ public class FlinkSourceEnumerator
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
     }
 
-    private KvSnapshots getLatestKvSnapshots(@Nullable String partitionName) throws Exception {
-        if (partitionName == null) {
-            return flussAdmin.getLatestKvSnapshots(tablePath).get();
-        } else {
-            return flussAdmin.getLatestKvSnapshots(tablePath, partitionName).get();
-        }
-    }
-
     private List<SourceSplitBase> getSnapshotAndLogSplits(
             KvSnapshots snapshots, @Nullable String partitionName) {
         long tableId = snapshots.getTableId();
@@ -1170,9 +1184,9 @@ public class FlinkSourceEnumerator
                 continue;
             }
             OptionalLong snapshotId = snapshots.getSnapshotId(bucketId);
+            OptionalLong logOffset = snapshots.getLogOffset(bucketId);
             if (snapshotId.isPresent()) {
                 // hybrid snapshot log split;
-                OptionalLong logOffset = snapshots.getLogOffset(bucketId);
                 checkState(
                         logOffset.isPresent(),
                         "Log offset should be present if snapshot id is present.");
@@ -1186,6 +1200,8 @@ public class FlinkSourceEnumerator
                                 logOffset.getAsLong(),
                                 LogSplit.NO_STOPPING_OFFSET,
                                 false));
+            } else if (logOffset.isPresent()) {
+                splits.add(new LogSplit(tb, partitionName, logOffset.getAsLong()));
             } else {
                 bucketsNeedInitOffset.add(bucketId);
             }
@@ -1206,19 +1222,19 @@ public class FlinkSourceEnumerator
         return splits;
     }
 
-    private List<SourceSplitBase> getLogSplit(
-            @Nullable Long partitionId, @Nullable String partitionName) {
-        return getLogSplit(partitionId, partitionName, startingOffsetsInitializer);
+    private List<SourceSplitBase> getNonPartitionedLogSplit() {
+        return getLogSplit(null, null, startingOffsetsInitializer, tableInfo.getNumBuckets());
     }
 
     private List<SourceSplitBase> getLogSplit(
             @Nullable Long partitionId,
             @Nullable String partitionName,
-            OffsetsInitializer effectiveStartingOffsetsInitializer) {
+            OffsetsInitializer effectiveStartingOffsetsInitializer,
+            int bucketCount) {
         // always assume the bucket is from 0 to bucket num
         List<SourceSplitBase> splits = new ArrayList<>();
         List<Integer> bucketsNeedInitOffset = new ArrayList<>();
-        for (int bucketId = 0; bucketId < tableInfo.getNumBuckets(); bucketId++) {
+        for (int bucketId = 0; bucketId < bucketCount; bucketId++) {
             TableBucket tableBucket =
                     new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
             if (ignoreTableBucket(tableBucket)) {
@@ -1278,7 +1294,8 @@ public class FlinkSourceEnumerator
                             bucketOffsetsRetriever,
                             stoppingOffsetsInitializer,
                             tableInfo.getNumBuckets(),
-                            this::listPartitions);
+                            this::listPartitions,
+                            streaming);
             List<SourceSplitBase> generatedSplits =
                     lakeSplitGenerator.generateHybridLakeFlussSplits();
             if (generatedSplits == null) {
@@ -1512,7 +1529,8 @@ public class FlinkSourceEnumerator
      * <p>The resulting distribution of splits of a single table has the following contract:
      *
      * <ul>
-     *   <li>1. Splits in same bucket are assigned to same subtask
+     *   <li>1. Splits in same bucket are assigned to same subtask, except for the {@link
+     *       DeletionVectorAwareSourceSplit}s, which don't depend on each other
      *   <li>2. Uniformly distributed across subtasks
      *   <li>3. For partitioned table, the buckets in same partition are round-robin distributed
      *       (strictly clockwise w.r.t. ascending subtask indices) by using the partition id as the
@@ -1526,6 +1544,11 @@ public class FlinkSourceEnumerator
      */
     @VisibleForTesting
     protected int getSplitOwner(SourceSplitBase split) {
+        if (split instanceof DeletionVectorAwareSourceSplit) {
+            return ((DeletionVectorAwareSourceSplit) split).getSplitIndex()
+                    % context.currentParallelism();
+        }
+
         TableBucket tableBucket = split.getTableBucket();
         int startIndex =
                 tableBucket.getPartitionId() == null
@@ -1799,6 +1822,7 @@ public class FlinkSourceEnumerator
     }
 
     // --------------- private class ---------------
+
     /** A container class to hold the newly added partitions and removed partitions. */
     private static class PartitionChange {
         private final Collection<Partition> initialPartitions;
@@ -1823,12 +1847,27 @@ public class FlinkSourceEnumerator
 
     /** A container class to hold the partition id and partition name. */
     private static class Partition {
+        /** Marks comparison-only instances that do not carry a bucket count. */
+        private static final int NO_BUCKET_COUNT = -1;
+
         final long partitionId;
         final String partitionName;
 
+        /**
+         * The actual bucket count of this partition, already resolved by {@link PartitionInfo}. It
+         * is {@link #NO_BUCKET_COUNT} only for instances created for diff comparison or removal
+         * handling, which never generate splits.
+         */
+        final int bucketCount;
+
         Partition(long partitionId, String partitionName) {
+            this(partitionId, partitionName, NO_BUCKET_COUNT);
+        }
+
+        Partition(long partitionId, String partitionName, int bucketCount) {
             this.partitionId = partitionId;
             this.partitionName = partitionName;
+            this.bucketCount = bucketCount;
         }
 
         public long getPartitionId() {
@@ -1837,6 +1876,16 @@ public class FlinkSourceEnumerator
 
         public String getPartitionName() {
             return partitionName;
+        }
+
+        public int getBucketCount() {
+            checkState(
+                    bucketCount != NO_BUCKET_COUNT,
+                    "Partition %s (id %s) does not carry a bucket count; comparison-only "
+                            + "instances must not be used to generate splits.",
+                    partitionName,
+                    partitionId);
+            return bucketCount;
         }
 
         @Override

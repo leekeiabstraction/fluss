@@ -21,7 +21,6 @@ package org.apache.fluss.server.replica.delay;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.TableBucket;
@@ -46,6 +45,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -87,7 +87,7 @@ public class DelayedFetchLog extends DelayedOperation {
     public void onComplete() {
         Map<TableBucket, FetchLogResultForBucket> result = new HashMap<>();
 
-        Map<TableBucket, FetchReqInfo> reFetchBuckets = new HashMap<>();
+        Map<TableBucket, FetchReqInfo> reFetchBuckets = new LinkedHashMap<>();
         for (Map.Entry<TableBucket, FetchBucketStatus> fetchBucketStatusEntry :
                 fetchBucketStatusMap.entrySet()) {
             FetchBucketStatus fetchBucketStatus = fetchBucketStatusEntry.getValue();
@@ -148,7 +148,7 @@ public class DelayedFetchLog extends DelayedOperation {
                         // Case A, before anything else: only the leader knows the watermarks
                         return forceComplete();
                     }
-                    if (groupFetchOffset < replica.getLogTablet().logStorageStartOffset()) {
+                    if (groupFetchOffset < replica.getLogTablet().logStartOffsetExcludingLake()) {
                         if (replica.getLogTablet().canFetchFromLakeLog(groupFetchOffset)) {
                             // The offset only lives in the lake. Such a fetch is answered
                             // empty (there is no out-of-range answer for it), so completing
@@ -183,9 +183,22 @@ public class DelayedFetchLog extends DelayedOperation {
                         continue;
                     }
                 }
-                if (!fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()
-                        && fetchOffset != LogOffsetMetadata.UNKNOWN_OFFSET_METADATA) {
+                if (!fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()) {
                     Replica replica = replicaManager.getReplicaOrException(tb);
+                    if (fetchOffset == LogOffsetMetadata.UNKNOWN_OFFSET_METADATA) {
+                        // A remote-only range has no local position for the byte calculation.
+                        long reqOffset = fetchBucketStatus.fetchReqInfo.getFetchOffset();
+                        if (reqOffset == FetchParams.FETCH_FROM_EARLIEST_OFFSET) {
+                            reqOffset = replica.getLogStartOffset();
+                        }
+                        if (params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
+                                && replica.fetchVisibleEndOffset(
+                                                params, replica.getLogHighWatermark())
+                                        > reqOffset) {
+                            return forceComplete();
+                        }
+                        continue;
+                    }
                     // FIP-45: a follower fetch is also satisfied by new column-group rows or
                     // by an advanced column-group high watermark.
                     Map<String, Long> groupCursors =
@@ -198,15 +211,14 @@ public class DelayedFetchLog extends DelayedOperation {
                                             .columnGroups())) {
                         return forceComplete();
                     }
-                    LogOffsetSnapshot logOffsetSnapshot =
-                            replica.fetchOffsetSnapshot(params.fetchOnlyLeader());
-                    LogOffsetMetadata endOffset;
-                    if (params.isolation() == FetchIsolation.LOG_END) {
-                        endOffset = logOffsetSnapshot.logEndOffset;
-                    } else if (params.isolation() == FetchIsolation.HIGH_WATERMARK) {
-                        endOffset = logOffsetSnapshot.highWatermark;
-                    } else {
-                        throw new FlussRuntimeException("Unknown fetch isolation.");
+                    LogOffsetSnapshot snapshot = replica.fetchOffsetSnapshot(params);
+                    LogOffsetMetadata endOffset =
+                            params.isolation() == FetchIsolation.LOG_END
+                                    ? snapshot.logEndOffset
+                                    : snapshot.highWatermark;
+                    if (params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
+                            && endOffset.getMessageOffset() <= fetchOffset.getMessageOffset()) {
+                        continue;
                     }
 
                     // Go directly to the check for Case E if the log offsets are the same. If

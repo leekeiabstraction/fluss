@@ -17,14 +17,18 @@
 
 package org.apache.fluss.config;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
 import java.time.Duration;
@@ -58,9 +62,32 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_REPLICATION_FACTOR);
     }
 
+    /** Gets the managed RocksDB budget override, or empty to inherit the server default. */
+    public Optional<MemorySize> getRocksDBManagedMemoryMaxBudgetPerReplica() {
+        return config.getOptional(
+                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA);
+    }
+
+    /** Gets the minimum ISR override, or empty to inherit the current server configuration. */
+    public Optional<Integer> getMinInSyncReplicas() {
+        return config.getOptional(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS);
+    }
+
     /** Gets the log format of the table. */
     public LogFormat getLogFormat() {
         return config.get(ConfigOptions.TABLE_LOG_FORMAT);
+    }
+
+    /** Gets the fixed persisted internal key layout of the table. */
+    @Internal
+    public KvKeyLayout getKvKeyLayout() {
+        return config.get(ConfigOptions.TABLE_KV_KEY_LAYOUT);
+    }
+
+    /** Gets the fixed internal selection of fields persisted in KV values. */
+    @Internal
+    public KvValueEncoding getKvValueEncoding() {
+        return config.get(ConfigOptions.TABLE_KV_VALUE_ENCODING);
     }
 
     /** Gets the kv format of the table. */
@@ -129,9 +156,19 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_DATALAKE_ENABLED);
     }
 
-    /** Whether historical partition lookup is enabled. */
+    /** Gets the target branch, or empty to retain the lake's default behavior. */
+    public Optional<String> getDataLakeBranch() {
+        return config.getOptional(ConfigOptions.TABLE_DATALAKE_BRANCH);
+    }
+
+    /** Whether historical partition access is enabled. */
     public boolean isHistoricalPartitionEnabled() {
         return config.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED);
+    }
+
+    /** Gets the lookup mode for historical partitions of the table. */
+    public LakeLookupMode getHistoricalLookupMode() {
+        return config.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE);
     }
 
     /**
@@ -155,6 +192,11 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION);
     }
 
+    /** Whether the table has deletion vectors. */
+    public boolean isDeletionVectorsEnabled() {
+        return config.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
+    }
+
     /** Whether auto expire snapshot is enabled. */
     public boolean isDataLakeAutoExpireSnapshot() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_EXPIRE_SNAPSHOT);
@@ -163,6 +205,11 @@ public class TableConfig {
     /** Gets the optional merge engine type of the table. */
     public Optional<MergeEngineType> getMergeEngineType() {
         return config.getOptional(ConfigOptions.TABLE_MERGE_ENGINE);
+    }
+
+    /** Whether an unchanged upsert should skip the state write and changelog. */
+    public boolean isUpsertSkipUnchanged() {
+        return config.get(ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED);
     }
 
     /**

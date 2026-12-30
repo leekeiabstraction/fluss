@@ -18,7 +18,9 @@
 package org.apache.fluss.server.metadata;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
@@ -32,6 +34,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,10 +81,48 @@ public class CoordinatorMetadataProvider extends ZkBasedMetadataProvider {
             return Optional.empty();
         }
         TableInfo tableInfo = ctx.getTableInfoById(tableId);
+        Map<Integer, List<Integer>> assignment = ctx.getTableAssignment(tableId);
+        if (!tableInfo.isPartitioned()
+                && !isCompleteAssignment(assignment, tableInfo.getNumBuckets())) {
+            return Optional.empty();
+        }
 
         List<BucketMetadata> bucketMetadataList =
-                getBucketMetadataFromContext(ctx, tableId, null, ctx.getTableAssignment(tableId));
-        return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+                getBucketMetadataFromContext(ctx, tableId, null, assignment);
+        if (tableInfo.getSchema().getIndexes().isEmpty()) {
+            return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+        }
+        Map<String, IndexTableInfo> indexesByName = new HashMap<>();
+        for (long indexTableId : ctx.getIndexTableIds(tableId)) {
+            TableInfo indexTable = ctx.getTableInfoById(indexTableId);
+            if (indexTable instanceof IndexTableInfo
+                    && !ctx.isTableQueuedForDeletion(indexTableId)) {
+                IndexTableInfo indexInfo = (IndexTableInfo) indexTable;
+                if (indexesByName.put(indexInfo.getIndexName(), indexInfo) != null) {
+                    return Optional.empty();
+                }
+            }
+        }
+        List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+        for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+            IndexTableInfo indexInfo = indexesByName.get(index.getIndexName());
+            if (indexInfo == null) {
+                return Optional.empty();
+            }
+            long indexTableId = indexInfo.getTableId();
+            Map<Integer, List<Integer>> indexAssignment = ctx.getTableAssignment(indexTableId);
+            if (!isCompleteAssignment(indexAssignment, indexInfo.getNumBuckets())) {
+                return Optional.empty();
+            }
+            indexes.add(
+                    new TableMetadata.IndexMetadata(
+                            indexTableId,
+                            index.getIndexName(),
+                            indexInfo.getNumBuckets(),
+                            getBucketMetadataFromContext(ctx, indexTableId, null, indexAssignment),
+                            false));
+        }
+        return Optional.of(new TableMetadata(tableInfo, bucketMetadataList, false, null, indexes));
     }
 
     @Override
@@ -98,19 +139,34 @@ public class CoordinatorMetadataProvider extends ZkBasedMetadataProvider {
             return Optional.empty();
         }
         long partitionId = partitionIdOpt.get();
+        Map<Integer, List<Integer>> assignment =
+                ctx.getPartitionAssignment(new TablePartition(tableId, partitionId));
+        Integer count = ctx.getPartitionBucketCount(new TablePartition(tableId, partitionId));
+        if (count == null || !isCompleteAssignment(assignment, count)) {
+            return Optional.empty();
+        }
         List<BucketMetadata> bucketMetadataList =
-                getBucketMetadataFromContext(
-                        ctx,
-                        tableId,
-                        partitionId,
-                        ctx.getPartitionAssignment(new TablePartition(tableId, partitionId)));
+                getBucketMetadataFromContext(ctx, tableId, partitionId, assignment);
         return Optional.of(
-                new PartitionMetadata(tableId, partitionName, partitionId, bucketMetadataList));
+                new PartitionMetadata(
+                        tableId, partitionName, partitionId, bucketMetadataList, count));
     }
 
     @Override
     public Optional<PhysicalTablePath> getPhysicalTablePathFromCache(long partitionId) {
         return ctx.getPhysicalTablePath(partitionId);
+    }
+
+    private static boolean isCompleteAssignment(Map<Integer, List<Integer>> assignment, int count) {
+        if (count <= 0 || assignment.size() != count) {
+            return false;
+        }
+        for (int bucket : assignment.keySet()) {
+            if (bucket < 0 || bucket >= count) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

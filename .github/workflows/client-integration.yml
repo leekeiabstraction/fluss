@@ -27,12 +27,17 @@ on:
   push:
     branches:
       - main
+    # Covers every input of the server image key, so main saves a new image
+    # whenever the key changes.
     paths:
-      - 'fluss-rpc/src/main/proto/**'
+      - 'fluss-rpc/**'
       - 'fluss-server/**'
       - 'fluss-common/**'
       - 'fluss-dist/**'
+      - 'LICENSE-bin'
+      - 'NOTICE-bin'
       - 'docker/fluss/**'
+      - 'pom.xml'
       - 'fluss-rust/crates/**'
       - 'fluss-rust/bindings/**'
       - 'fluss-rust/Cargo.toml'
@@ -47,6 +52,8 @@ on:
       - 'fluss-server/**'
       - 'fluss-common/**'
       - 'fluss-dist/**'
+      - 'LICENSE-bin'
+      - 'NOTICE-bin'
       - 'docker/fluss/**'
       - 'fluss-rust/crates/**'
       - 'fluss-rust/bindings/**'
@@ -55,24 +62,34 @@ on:
       - 'fluss-gateway/**'
       - '.github/workflows/client-integration.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '0 20 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# Debug info makes the Rust caches much larger.
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+# At peak hours ubuntu-latest jobs wait over an hour, while jobs on an explicit
+# label start within minutes. So jobs here name a label directly.
 jobs:
   # Decide which client suites to run, mirroring the per-binding scoping the
   # standalone fluss-rust repo had: a client suite runs only when its own
   # sources, the core fluss-rs crate, or the server/proto changed. On non-PR
-  # events (push to main, manual) everything runs.
+  # events (push to main, manual) everything runs. It only needs git and grep,
+  # so the small ubuntu-slim runner is enough.
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
       cpp: ${{ steps.filter.outputs.cpp }}
       elixir: ${{ steps.filter.outputs.elixir }}
       gateway: ${{ steps.filter.outputs.gateway }}
+      runner: ${{ steps.filter.outputs.runner }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -90,7 +107,7 @@ jobs:
           # a change to this workflow itself should exercise every suite
           has '^\.github/workflows/client-integration\.yml' && all=true || true
           protocol=false; core=false; py=false; cpp=false; ex=false; gateway=false
-          has '^(fluss-rpc/src/main/proto/|fluss-server/|fluss-common/|fluss-dist/|docker/fluss/)' && protocol=true || true
+          has '^(fluss-rpc/src/main/proto/|fluss-server/|fluss-common/|fluss-dist/|LICENSE-bin$|NOTICE-bin$|docker/fluss/)' && protocol=true || true
           has '^(fluss-rust/crates/|fluss-rust/Cargo\.)' && core=true || true
           has '^fluss-rust/bindings/python/' && py=true || true
           has '^fluss-rust/bindings/cpp/' && cpp=true || true
@@ -98,7 +115,11 @@ jobs:
           has '^fluss-gateway/' && gateway=true || true
           # a suite runs if: non-PR (all) OR core crate OR server/proto OR its own sources changed
           gate() { if [ "$all" = true ] || [ "$core" = true ] || [ "$protocol" = true ] || [ "$1" = true ]; then echo true; else echo false; fi; }
+          # Runs on arm64, whose queue stays short at peak hours. Main uses the same
+          # arch, so PRs restore its caches. x86 runs nightly.
+          if [ "${{ github.event_name }}" = "schedule" ]; then runner=ubuntu-24.04; else runner=ubuntu-24.04-arm; fi
           {
+            echo "runner=$runner"
             echo "rust=$(gate false)"
             echo "python=$(gate $py)"
             echo "cpp=$(gate $cpp)"
@@ -107,39 +128,55 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # Build the server image from THIS source tree once; cache it on server/proto
-  # hashes so client-only PRs restore it instead of rebuilding. The saved image
-  # is uploaded as an artifact and loaded by every client integration job.
+  # hashes so client-only PRs restore it instead of rebuilding. The key also
+  # holds the CPU architecture, because the nightly run uses x86, and leaves
+  # out tests, which the image doesn't contain. Only main saves it: a PR's
+  # image is rarely restored, as its next push changes the key.
+  # The image is uploaded as an artifact and loaded by every client
+  # integration job.
   build-server-image:
     needs: detect-changes
     if: needs.detect-changes.outputs.rust == 'true' || needs.detect-changes.outputs.python == 'true' || needs.detect-changes.outputs.cpp == 'true' || needs.detect-changes.outputs.elixir == 'true' || needs.detect-changes.outputs.gateway == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Cache server image
+      - name: Restore server image
         id: image-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/fluss-dev.tar
-          key: fluss-dev-image-${{ hashFiles('fluss-server/**', 'fluss-common/**', 'fluss-rpc/**', 'fluss-dist/**', 'docker/fluss/**', 'pom.xml') }}
+          key: fluss-dev-image-${{ runner.arch }}-${{ hashFiles('fluss-server/**', 'fluss-common/**', 'fluss-rpc/**', 'fluss-dist/**', 'LICENSE-bin', 'NOTICE-bin', 'docker/fluss/**', 'pom.xml', '!**/src/test/**') }}
 
+      # The nightly x86 run skips the Maven cache: only the next nightly would restore it.
       - name: Set up JDK 17
         if: steps.image-cache.outputs.cache-hit != 'true'
         uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
-          cache: maven
+          cache: ${{ github.event_name != 'schedule' && 'maven' || '' }}
 
       - name: Build server image (fluss:dev) from source
         if: steps.image-cache.outputs.cache-hit != 'true'
         run: |
           ./mvnw -B --no-transfer-progress clean package -pl fluss-dist -am -DskipTests
+          cmp LICENSE-bin build-target/LICENSE
+          cmp NOTICE-bin build-target/NOTICE
           rm -rf docker/fluss/build-target
           mkdir -p docker/fluss/build-target
           cp -r build-target/* docker/fluss/build-target/
           docker build -t fluss:dev docker/fluss
+          docker run --rm --network none --read-only --entrypoint /bin/sh fluss:dev \
+            -c 'test -s /opt/fluss/LICENSE && test -s /opt/fluss/NOTICE'
           docker save fluss:dev -o /tmp/fluss-dev.tar
+
+      - name: Save server image
+        if: steps.image-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/fluss-dev.tar
+          key: ${{ steps.image-cache.outputs.cache-primary-key }}
 
       - name: Upload server image
         uses: actions/upload-artifact@v4
@@ -152,7 +189,7 @@ jobs:
     needs: [detect-changes, build-server-image]
     if: needs.detect-changes.outputs.rust == 'true'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     defaults:
       run:
         working-directory: fluss-rust
@@ -167,12 +204,32 @@ jobs:
           path: /tmp
       - name: Load server image
         run: docker load -i /tmp/fluss-dev.tar
+      - name: Install RocksDB build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Integration tests
-        run: cargo test --features integration_tests --test test_fluss -p fluss-rs
+        run: cargo test --features integration_tests,kv-snapshot --test test_fluss -p fluss-rs
+        env:
+          RUST_LOG: DEBUG
+          RUST_BACKTRACE: full
+      - name: SASL proxy authorization integration test
+        run: >-
+          cargo test --features integration_tests,kv-snapshot --test test_fluss -p fluss-rs
+          -- --ignored --exact integration::sasl_auth::sasl_auth_test::test_sasl_proxy_authorization
+      - name: UnionRead integration tests
+        run: cargo test --locked -p fluss-lake --features integration_tests,kv-snapshot --test test_prepare --test test_union_read
+        env:
+          RUST_LOG: DEBUG
+          RUST_BACKTRACE: full
+      - name: UnionRead partition discovery without KV snapshots
+        run: cargo test --locked -p fluss-lake --features integration_tests --test test_union_read discovery_
+      # Needs crate-private APIs, so it lives in the library rather than in test_fluss.
+      - name: Lookup failover integration test
+        run: cargo test --features integration_tests --lib -p fluss-rs client::lookup::lookup_sender::tests::integration
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
@@ -181,7 +238,7 @@ jobs:
     needs: [detect-changes, build-server-image]
     if: needs.detect-changes.outputs.gateway == 'true'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     defaults:
       run:
         working-directory: fluss-gateway
@@ -196,11 +253,12 @@ jobs:
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             fluss-gateway
             fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build Fluss test cluster helper
         run: cargo build --locked --manifest-path ../fluss-rust/Cargo.toml -p fluss-test-cluster
       - name: Integration Test
@@ -216,7 +274,7 @@ jobs:
     needs: [detect-changes, build-server-image]
     if: needs.detect-changes.outputs.python == 'true'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     strategy:
       matrix:
         python: ["3.9", "3.10", "3.11", "3.12"]
@@ -240,11 +298,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build fluss-test-cluster binary
         run: cargo build -p fluss-test-cluster
       - name: Build Python bindings
@@ -280,7 +341,7 @@ jobs:
     needs: [detect-changes]
     if: needs.detect-changes.outputs.python == 'true'
     timeout-minutes: 30
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     defaults:
       run:
         working-directory: fluss-rust
@@ -291,11 +352,14 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build Python bindings
         working-directory: fluss-rust/bindings/python
         run: |
@@ -312,11 +376,12 @@ jobs:
     needs: [detect-changes, build-server-image]
     if: needs.detect-changes.outputs.cpp == 'true'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     defaults:
       run:
         working-directory: fluss-rust
     env:
+      RUSTUP_TOOLCHAIN: 1.95.0
       FLUSS_TEST_CLUSTER_BIN: ${{ github.workspace }}/fluss-rust/target/debug/fluss-test-cluster
       FLUSS_IMAGE: fluss
       FLUSS_VERSION: dev
@@ -334,13 +399,16 @@ jobs:
           wget https://apache.jfrog.io/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
           sudo apt-get install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
           sudo apt-get update
-          sudo apt-get install -y -V libarrow-dev
+          sudo apt-get install -y -V libarrow-dev libssl-dev libclang-dev lld
+      - name: Install C++ binding MSRV
+        run: rustup toolchain install 1.95.0 --profile minimal
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Setup sccache
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Build fluss-test-cluster binary
         run: cargo build -p fluss-test-cluster
       - name: Build C++ bindings and tests
@@ -348,13 +416,18 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
+          # Every binary links the whole debug libfluss_cpp.a. GNU ld copies its inputs into memory,
+          # so parallel links can run the runner out of it; lld maps them instead.
           cmake -B build \
             -DFLUSS_ENABLE_TESTING=ON \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build --parallel
+          cmake --build build --parallel 4
           sccache --show-stats
+      - name: Run fluss-cpp Rust unit tests
+        run: cargo test -p fluss-cpp --lib
       - name: Run C++ integration tests (parallel)
         working-directory: fluss-rust/bindings/cpp
         run: cd build && ctest -j$(nproc) --output-on-failure --timeout 300
@@ -366,7 +439,7 @@ jobs:
     needs: [detect-changes, build-server-image]
     if: needs.detect-changes.outputs.elixir == 'true'
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.detect-changes.outputs.runner }}
     defaults:
       run:
         working-directory: fluss-rust
@@ -386,14 +459,15 @@ jobs:
       - name: Load server image
         run: docker load -i /tmp/fluss-dev.tar
       - name: Set up BEAM
-        uses: erlef/setup-beam@fc68ffb90438ef2936bbb3251622353b3dcb2f93 # v1.24.0
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Cache Mix deps
         uses: actions/cache@v4
         with:

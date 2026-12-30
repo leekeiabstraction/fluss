@@ -19,14 +19,18 @@ package org.apache.fluss.rpc.util;
 
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbAclFilter;
 import org.apache.fluss.rpc.messages.PbAclInfo;
@@ -34,8 +38,10 @@ import org.apache.fluss.rpc.messages.PbColumnGroupRecords;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbPartitionSpec;
+import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbRemoteLogFetchInfo;
 import org.apache.fluss.rpc.messages.PbRemoteLogSegment;
+import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.security.acl.AccessControlEntry;
@@ -49,6 +55,8 @@ import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceFilter;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+
+import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -64,6 +72,19 @@ import java.util.stream.Collectors;
  * request/response for client and server.
  */
 public class CommonRpcMessageUtils {
+
+    /** Returns the schema for version checks, leaving missing or malformed JSON to the server. */
+    @Nullable
+    public static Schema getCreateTableSchema(CreateTableRequest request) {
+        if (!request.hasTableJson()) {
+            return null;
+        }
+        try {
+            return TableDescriptor.fromJsonBytes(request.getTableJson()).getSchema();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
 
     /**
      * Returns whether the lookup request is for historical partition lookup.
@@ -85,6 +106,35 @@ public class CommonRpcMessageUtils {
     public static boolean hasHistoricalPut(PutKvRequest putKvRequest) {
         return putKvRequest.getBucketsReqsCount() > 0
                 && putKvRequest.getBucketsReqAt(0).hasOriginalPartitionName();
+    }
+
+    /** Returns whether any batch in a put-KV request carries explicit mutation types. */
+    public static boolean hasKvMutationType(PutKvRequest request) {
+        int headerSize = DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE;
+        for (int i = 0; i < request.getBucketsReqsCount(); i++) {
+            PbPutKvReqForBucket bucketReq = request.getBucketsReqAt(i);
+            if (!bucketReq.hasRecords()) {
+                continue;
+            }
+            ByteBuf records = bucketReq.getRecordsSlice();
+            if (records.readableBytes() >= headerSize
+                    && DefaultKvRecordBatch.hasMutationType(
+                            records.nioBuffer(records.readerIndex(), headerSize))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether the produce-log request is for historical partition writes.
+     *
+     * <p>Normal and historical write buckets cannot be mixed in the same request, so the first
+     * bucket determines the request type.
+     */
+    public static boolean hasHistoricalProduce(ProduceLogRequest produceLogRequest) {
+        return produceLogRequest.getBucketsReqsCount() > 0
+                && produceLogRequest.getBucketsReqAt(0).hasOriginalPartitionName();
     }
 
     public static List<PbAclInfo> toPbAclInfos(Collection<AclBinding> aclBindings) {
@@ -187,8 +237,18 @@ public class CommonRpcMessageUtils {
         FetchLogResultForBucket fetchLogResultForBucket;
         if (respForBucket.hasErrorCode()) {
             fetchLogResultForBucket =
-                    new FetchLogResultForBucket(tb, ApiError.fromErrorMessage(respForBucket));
+                    FetchLogResultForBucket.error(tb, ApiError.fromErrorMessage(respForBucket));
         } else {
+            long minRetainOffset =
+                    respForBucket.hasMinRetainOffset() ? respForBucket.getMinRetainOffset() : -1L;
+            long allIndexAckedOffset =
+                    respForBucket.hasAllIndexAckedOffset()
+                            ? respForBucket.getAllIndexAckedOffset()
+                            : -1L;
+            Long syncIndexWatermark =
+                    respForBucket.hasSyncIndexWatermark()
+                            ? respForBucket.getSyncIndexWatermark()
+                            : null;
             if (respForBucket.hasRemoteLogFetchInfo()) {
                 PbRemoteLogFetchInfo pbRlfInfo = respForBucket.getRemoteLogFetchInfo();
                 String partitionName =
@@ -222,27 +282,31 @@ public class CommonRpcMessageUtils {
                                 remoteLogSegmentList,
                                 pbRlfInfo.getFirstStartPos());
                 fetchLogResultForBucket =
-                        new FetchLogResultForBucket(
-                                tb, rlFetchInfo, respForBucket.getHighWatermark());
+                        FetchLogResultForBucket.remote(
+                                tb,
+                                rlFetchInfo,
+                                respForBucket.getHighWatermark(),
+                                minRetainOffset,
+                                allIndexAckedOffset,
+                                syncIndexWatermark);
             } else {
                 ByteBuffer recordsBuffer = toByteBuffer(respForBucket.getRecordsSlice());
                 LogRecords records =
                         respForBucket.hasRecords()
                                 ? MemoryLogRecords.pointToByteBuffer(recordsBuffer)
                                 : MemoryLogRecords.EMPTY;
-                if (respForBucket.hasFilteredEndOffset()
-                        && respForBucket.getFilteredEndOffset() >= 0) {
-                    fetchLogResultForBucket =
-                            new FetchLogResultForBucket(
-                                    tb,
-                                    records,
-                                    respForBucket.getHighWatermark(),
-                                    respForBucket.getFilteredEndOffset());
-                } else {
-                    fetchLogResultForBucket =
-                            new FetchLogResultForBucket(
-                                    tb, records, respForBucket.getHighWatermark());
-                }
+                boolean hasFilteredEndOffset =
+                        respForBucket.hasFilteredEndOffset()
+                                && respForBucket.getFilteredEndOffset() >= 0;
+                fetchLogResultForBucket =
+                        FetchLogResultForBucket.records(
+                                tb,
+                                records,
+                                respForBucket.getHighWatermark(),
+                                hasFilteredEndOffset ? respForBucket.getFilteredEndOffset() : -1L,
+                                minRetainOffset,
+                                allIndexAckedOffset,
+                                syncIndexWatermark);
             }
             // FIP-45: column-group records accompany local records and remote fetch info alike
             if (respForBucket.getColumnGroupsCount() > 0) {

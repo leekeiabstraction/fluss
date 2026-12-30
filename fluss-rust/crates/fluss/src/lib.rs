@@ -63,7 +63,7 @@
 //!     upsert_writer.upsert(&row)?;
 //!     upsert_writer.flush().await?;
 //!
-//!     let mut lookuper = kv_table.new_lookup()?.create_lookuper()?;
+//!     let lookuper = kv_table.new_lookup()?.create_lookuper()?;
 //!     let mut key = GenericRow::new(1);
 //!     key.set_field(0, 1i32);
 //!     let result = lookuper.lookup(&key).await?;
@@ -136,6 +136,8 @@ pub mod error;
 pub mod metrics;
 
 mod bucketing;
+pub use bucketing::BucketingFunction;
+pub use util::partition::{convert_value_of_type, parse_value_of_type};
 mod compression;
 pub mod io;
 mod util;
@@ -154,4 +156,15 @@ pub(crate) mod proto {
     #![allow(dead_code)]
     #![allow(clippy::doc_lazy_continuation)]
     include!("proto/fluss.rs");
+}
+
+/// Shared protobuf messages for engine-owned UnionRead boundary transport.
+///
+/// These messages describe source boundaries, not physical tasks or scheduling.
+/// Consumers must validate versions and semantic discriminants before use.
+pub mod protocol {
+    pub use crate::proto::{
+        PbCompoundPredicate, PbLeafPredicate, PbLiteralValue, PbPredicate, PbUnionReadContext,
+        PbUnionReadLake, PbUnionReadLogRange,
+    };
 }

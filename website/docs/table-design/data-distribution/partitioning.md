@@ -15,6 +15,10 @@ For partitioned tables, Fluss supports three strategies of managing partitions.
    
 These three strategies are orthogonal and can coexist on the same table.
 
+:::note
+Each partition's bucket count is fixed at the moment the partition is created: no matter which of the three strategies above creates the partition, it takes the table's current `bucket.num` as its own bucket count and keeps it for its entire lifetime. Changing `bucket.num` with `ALTER TABLE ... SET ('bucket.num' = ...)` only affects partitions created afterwards — existing partitions, including partitions pre-created for future dates, keep their original bucket count. See [Rescaling Bucket Count for Future Partitions](bucketing.md#rescaling-bucket-count-for-future-partitions).
+:::
+
 ### Multi-Field Partitioned Tables
 
 Partitioned tables (either primary-key table or log table) support configuring partition keys based on multiple fields. This allows users to segment data using combinations of field values, enabling more granular data organization, management, and query optimization.
@@ -28,9 +32,29 @@ For example, in an `Order` primary key table, the partition key can be defined a
 
 ## Restrictions
 - The partition key must be a Fluss native data type and cannot be contained in a map or list.
+- Each new partition value must follow the [format for its partition key type](#partition-value-formats). For example, Fluss rejects `2026-02-30` for a `DATE` key but accepts it for a `STRING` key.
 - For auto partition table, the partition keys can be one or more. If the table has only one partition key, it supports automatic creation and automatic expiration of partitions. Otherwise, only automatic expiration is allowed.
 - If the table is a primary key table, the partition key must be a subset of the primary key.
 - Auto-partitioning rules can only be configured at the time of creating the partitioned table, except `table.auto-partition.num-retention` and `table.auto-partition.num-precreate`, which can be modified by `ALTER TABLE ... SET` or `ALTER TABLE ... RESET` after table creation. For a table with multiple partition keys, `table.auto-partition.num-precreate` must remain `0`.
+
+### Partition Value Formats
+
+When creating partitions manually, use the same format as the writer so that rows reach the intended partition.
+
+| Partition key type | Format | Example |
+|---|---|---|
+| `CHAR`, `STRING` | Literal text | `east` |
+| `BOOLEAN` | `true` or `false` | `true` |
+| `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | Decimal integer without leading zeros | `-42` |
+| `FLOAT`, `DOUBLE` | Use `_` for the decimal point | `3_14` |
+| `BINARY`, `BYTES` | Two lowercase hexadecimal digits per byte | `0aff` |
+| `DATE` | `yyyy-MM-dd` | `2026-01-01` |
+| `TIME` | `HH-mm-ss_SSS` (milliseconds required) | `10-00-00_000` |
+| `TIMESTAMP`, `TIMESTAMP_LTZ` | `yyyy-MM-dd-HH-mm-ss_` followed by 0–9 fractional digits. Use UTC for `TIMESTAMP_LTZ`. | `2026-01-01-10-00-00_123` |
+
+For `TIMESTAMP` and `TIMESTAMP_LTZ`, writers omit trailing zeros from the fractional seconds and always keep the underscore. For example, `10:00:00.120` becomes `10-00-00_12`, and `10:00:00.000` becomes `10-00-00_`.
+
+For compatibility with older Rust clients, Fluss also accepts alternative encodings for `FLOAT`, `DOUBLE`, `TIMESTAMP`, and `TIMESTAMP_LTZ`.
 
 ## Auto Partitioning
 ### Example
@@ -64,6 +88,73 @@ In this case, when automatic partitioning occurs (Fluss will periodically operat
 | table.auto-partition.num-precreate | Integer | no       | 2                    | The number of partitions to pre-create for auto created partitions in each check for auto partition. For example, if the current check time is 2024-11-11 and the value is configured as 3, then partitions 20241111, 20241112, 20241113 will be pre-created. If any one partition exists, it'll skip creating the partition. The default value is 2, which means 2 partitions will be pre-created. If the 'table.auto-partition.time-unit' is 'DAY'(default), one precreated partition is for today and another one is for tomorrow. For a partition table with multiple partition keys, pre-create is unsupported and will be set to 0 automatically when creating table if it is not explicitly specified. This option can be modified after table creation by `ALTER TABLE ... SET` or `ALTER TABLE ... RESET`. |
 | table.auto-partition.num-retention | Integer | no       | 7                    | The number of history partitions to retain for auto created partitions in each check for auto partition. For example, if the current check time is 2024-11-11, time-unit is DAY, and the value is configured as 3, then the history partitions 20241108, 20241109, 20241110 will be retained. The partitions earlier than 20241108 will be deleted. The default value is 7. This option can be modified after table creation by `ALTER TABLE ... SET` or `ALTER TABLE ... RESET`.                                                                                                                                                                                                                                       |
 | table.auto-partition.time-zone     | String  | no       | the system time zone | The time zone for auto partitions, which is by default the same as the system time zone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+
+### Historical Partition Access
+
+Before using historical partition access, make sure the [Paimon server-side setup](../../streaming-lakehouse/datalake-formats/paimon.md#historical-partition-access-setup) is completed.
+
+Auto partitioning eventually removes partitions that fall outside the configured retention window.
+After an original Fluss partition is removed, late records cannot be written to it and primary-key
+lookups cannot find its rows in Fluss, even when the existing data has already been tiered to
+Paimon. Historical partition access provides read and write access without recreating the expired
+partition. This is a table-level capability and is independent of the compute engine used to access
+the table.
+
+Enable the capability on an eligible table:
+
+```sql
+ALTER TABLE my_partitioned_table SET (
+  'table.datalake.historical-partition.enabled' = 'true'
+);
+```
+
+:::warning
+After enabling or disabling `table.datalake.historical-partition.enabled`, restart any existing
+writer, lookup, and Flink streaming read jobs that require historical partition access so that they
+reload the updated table configuration.
+
+An older checkpoint may not contain consumption offsets for `__historical__`, for example if it
+was taken before historical changelog consumption was enabled. If the source discovers
+`__historical__` as a new partition after restoring such a checkpoint, it starts at the earliest
+retained log offset, even when `scan.startup.mode` is `latest`. This can replay changes already
+reflected in downstream state.
+:::
+
+When enabled, the Coordinator creates and retains an internal `__historical__` system partition:
+
+- **Writes:** Log tables and primary-key tables route records for expired partitions through the
+  system partition while preserving each record's original partition name. The tiering service
+  writes the records back to their original Paimon partitions.
+- **Reads:** Primary-key point lookups continue to resolve rows after the original Fluss partition
+  no longer exists. [Flink streaming reads](../../engine-flink/reads.md#streaming-read)
+  also consume historical changelogs for both log tables and primary-key tables.
+
+:::warning Partition expiration during streaming reads
+If a Fluss partition expires while a streaming job is running, a later historical update can be
+emitted before an older record for the same primary key from the original partition. This can
+produce incorrect downstream materialized results or aggregations.
+
+When the source discovers the partition removal, it stops consuming that partition's log without
+first draining its unread records. Those records may be skipped; consuming the historical changelog
+does not recover them. These limitations apply to both `full` and changelog-only startup modes;
+complete, ordered consumption across partition expiration is not guaranteed.
+:::
+
+For primary-key tables, `table.datalake.historical-partition.lookup-mode` selects how historical
+partition lookups read Paimon when `table.datalake.historical-partition.enabled` is `true`.
+`SST`, the default, creates and caches local lookup files. `SCAN` applies primary-key filters while
+scanning Paimon and does not create local lookup files. Change the mode with `ALTER TABLE SET`
+or reset it to `SST` with `ALTER TABLE RESET`; subsequent historical lookups use the new mode.
+
+The option is disabled by default and currently has the following requirements and limitations:
+
+- The table must use Paimon lakehouse storage, with `table.datalake.enabled` and
+  `table.auto-partition.enabled` set to `true`.
+- The table must have exactly one partition key.
+- The bucket count cannot be rescaled while historical partition access is enabled, and the option
+  cannot be enabled after the table's bucket count has been rescaled.
+
+Disabling the option removes the internal system partition.
 
 ### Partition Generation Rules
 The time unit for the automatic partition table `auto-partition.time-unit` can take values of HOUR, DAY, MONTH, QUARTER, or YEAR. Automatic partitioning will use the following format to create partitions.

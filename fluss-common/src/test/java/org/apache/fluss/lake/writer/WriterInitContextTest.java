@@ -54,11 +54,19 @@ class WriterInitContextTest {
                     public TableInfo tableInfo() {
                         return null;
                     }
+
+                    @Override
+                    public int bucketCount() {
+                        throw new UnsupportedOperationException("not used in this test");
+                    }
                 };
 
         assertThat(context.splitIndex()).isEqualTo(WriterInitContext.UNKNOWN_SPLIT_INDEX);
         assertThat(context.tieringRoundTimestamp())
                 .isEqualTo(WriterInitContext.UNKNOWN_TIERING_ROUND_TIMESTAMP);
         assertThat(context.ioTmpDirs()).isNull();
+        assertThat(context.baseSnapshotId()).isEqualTo(-1L);
+        assertThat(context.positionIndexDir()).isNull();
+        assertThat(context.writerMemoryPool()).isNull();
     }
 }

@@ -33,6 +33,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.utils.IOUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -70,16 +71,23 @@ public class RebalanceITCase {
 
     @AfterEach
     protected void teardown() throws Exception {
-        admin.cancelRebalance(null).get();
-        FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
-
-        if (admin != null) {
-            admin.close();
+        try {
+            admin.cancelRebalance(null).get();
+            // Running migrations may still be draining after cancellation is accepted.
+            retry(
+                    Duration.ofMinutes(2),
+                    () -> {
+                        Optional<RebalanceProgress> progress =
+                                admin.listRebalanceProgress(null).get();
+                        if (progress.isPresent()) {
+                            assertThat(progress.get().status())
+                                    .isIn(RebalanceStatus.FINAL_STATUSES);
+                        }
+                    });
+            FLUSS_CLUSTER_EXTENSION.getZooKeeperClient().deleteRebalanceTask();
+        } finally {
+            IOUtils.closeAll(admin, conn);
             admin = null;
-        }
-
-        if (conn != null) {
-            conn.close();
             conn = null;
         }
     }
@@ -186,27 +194,98 @@ public class RebalanceITCase {
                     assertThat(progressOpt).isPresent();
                     assertThat(rebalanceId2).isEqualTo(progressOpt.get().rebalanceId());
                     assertThat(progressOpt.get().status()).isEqualTo(RebalanceStatus.COMPLETED);
+
+                    // Removed replicas can still be stopping after the leader acknowledges
+                    // completion.
+                    ReplicaManager replicaManager0 =
+                            FLUSS_CLUSTER_EXTENSION.getTabletServerById(0).getReplicaManager();
+                    // TODO It needs to be 0 here, but currently there might be an issue
+                    // where one leader remains unmigrated. However, since the reproduction
+                    // probability is extremely low, we'll prioritize test stability first.
+                    // The issue will be tracked at:
+                    // https://github.com/apache/fluss/issues/2405
+                    assertThat(replicaManager0.onlineReplicas().count()).isLessThanOrEqualTo(1);
+                    assertThat(replicaManager0.leaderCount()).isLessThanOrEqualTo(1);
+                    for (int i = 1; i < 4; i++) {
+                        ReplicaManager replicaManager =
+                                FLUSS_CLUSTER_EXTENSION.getTabletServerById(i).getReplicaManager();
+                        // average will be 12
+                        assertThat(replicaManager.onlineReplicas().count()).isBetween(10L, 14L);
+                        long leaderCount = replicaManager.leaderCount();
+                        // average will be 4
+                        assertThat(leaderCount).isBetween(2L, 7L);
+                    }
                 });
-        ReplicaManager replicaManager0 =
-                FLUSS_CLUSTER_EXTENSION.getTabletServerById(0).getReplicaManager();
-        // TODO It needs to be 0 here, but currently there might be an issue where one leader
-        // remains unmigrated. However, since the reproduction probability is extremely low, we'll
-        // prioritize test stability first. The issue will be tracked at:
-        // https://github.com/apache/fluss/issues/2405
-        assertThat(replicaManager0.onlineReplicas().count()).isLessThanOrEqualTo(1);
-        assertThat(replicaManager0.leaderCount()).isLessThanOrEqualTo(1);
-        for (int i = 1; i < 4; i++) {
-            ReplicaManager replicaManager =
-                    FLUSS_CLUSTER_EXTENSION.getTabletServerById(i).getReplicaManager();
-            // average will be 12
-            assertThat(replicaManager.onlineReplicas().count()).isBetween(10L, 14L);
-            long leaderCount = replicaManager.leaderCount();
-            // average will be 4
-            assertThat(leaderCount).isBetween(2L, 7L);
-        }
 
         // clean the server tag.
         admin.removeServerTag(Collections.singletonList(0), ServerTag.PERMANENT_OFFLINE).get();
+    }
+
+    @Test
+    void testRebalanceFullGoalChainBalancesEachTable() throws Exception {
+        String dbName = "db-table-goal-chain";
+        admin.createDatabase(dbName, DatabaseDescriptor.EMPTY, false).get();
+        admin.addServerTag(Collections.singletonList(3), ServerTag.PERMANENT_OFFLINE).get();
+        long[] tableIds = new long[2];
+        for (int i = 0; i < tableIds.length; i++) {
+            tableIds[i] =
+                    createTable(
+                            new TablePath(dbName, "table-goal-chain-" + i), DATA1_TABLE_DESCRIPTOR);
+            FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableIds[i]);
+        }
+        admin.removeServerTag(Collections.singletonList(3), ServerTag.PERMANENT_OFFLINE).get();
+
+        String rebalanceId =
+                admin.rebalance(
+                                Arrays.asList(
+                                        GoalType.RACK_AWARE,
+                                        GoalType.TABLE_REPLICA_DISTRIBUTION,
+                                        GoalType.REPLICA_DISTRIBUTION,
+                                        GoalType.TABLE_LEADER_DISTRIBUTION,
+                                        GoalType.LEADER_DISTRIBUTION))
+                        .get();
+        retry(
+                Duration.ofMinutes(2),
+                () -> {
+                    Optional<RebalanceProgress> progress = admin.listRebalanceProgress(null).get();
+                    assertThat(progress).isPresent();
+                    assertThat(progress.get().rebalanceId()).isEqualTo(rebalanceId);
+                    assertThat(progress.get().status()).isEqualTo(RebalanceStatus.COMPLETED);
+                    for (long tableId : tableIds) {
+                        for (int serverId = 0; serverId < 4; serverId++) {
+                            ReplicaManager replicaManager =
+                                    FLUSS_CLUSTER_EXTENSION
+                                            .getTabletServerById(serverId)
+                                            .getReplicaManager();
+                            long replicas =
+                                    replicaManager
+                                            .onlineReplicas()
+                                            .filter(
+                                                    replica ->
+                                                            replica.getTableBucket().getTableId()
+                                                                    == tableId)
+                                            .count();
+                            long leaders =
+                                    replicaManager
+                                            .onlineReplicas()
+                                            .filter(
+                                                    replica ->
+                                                            replica.getTableBucket().getTableId()
+                                                                            == tableId
+                                                                    && replica.isLeader())
+                                            .count();
+                            // Each table has 3 buckets with replication factor 3 over 4 alive
+                            // servers, so the per-table balance windows are [2, 3] replicas and
+                            // [0, 1] leaders. The replica window is asserted exactly: the offline
+                            // tag is removed before the rebalance, so no evacuation happens and
+                            // the replica placement is deterministic. The leader window keeps one
+                            // extra unit of tolerance because a leader is occasionally left
+                            // unmigrated, tracked at https://github.com/apache/fluss/issues/2405.
+                            assertThat(replicas).isBetween(2L, 3L);
+                            assertThat(leaders).isBetween(0L, 2L);
+                        }
+                    }
+                });
     }
 
     @Test
@@ -255,6 +334,8 @@ public class RebalanceITCase {
         RebalanceProgress progress = progressOpt.get();
         assertThat(progress.progress()).isEqualTo(1d);
         assertThat(progress.status()).isEqualTo(RebalanceStatus.COMPLETED);
+        assertThat(progress.startedAtMs()).isGreaterThanOrEqualTo(0);
+        assertThat(progress.completedAtMs()).isGreaterThanOrEqualTo(progress.startedAtMs());
 
         // test list and cancel an un-existed rebalance id.
         assertThatThrownBy(() -> admin.listRebalanceProgress("unexisted-rebalance-id").get())

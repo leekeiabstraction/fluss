@@ -20,8 +20,9 @@ package org.apache.fluss.shaded.arrow.org.apache.arrow.memory;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager.ChunkedFactory;
 
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,21 +30,21 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link ChunkedAllocationManager}. */
 class ChunkedAllocationManagerTest {
 
     /** Use a small chunk size (1KB) for testing to make chunk transitions easy to trigger. */
-    private static final long TEST_CHUNK_SIZE = 1024;
+    private static final int TEST_CHUNK_SIZE = 1024;
 
     private static final int TEST_MAX_FREE_CHUNKS = 2;
 
     private ChunkedFactory factory;
     private BufferAllocator allocator;
 
-    @BeforeEach
-    void setUp() {
-        factory = new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS);
+    private void setUp(boolean useDirectMemory) {
+        factory = new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
         allocator = BufferAllocatorUtil.createBufferAllocator(factory);
     }
 
@@ -53,12 +54,17 @@ class ChunkedAllocationManagerTest {
         factory.close();
     }
 
-    @Test
-    void testSmallAllocationPackedIntoSameChunk() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSmallAllocationPackedIntoSameChunk(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Multiple small allocations should land in the same chunk (contiguous addresses).
         ArrowBuf buf1 = allocator.buffer(64);
         ArrowBuf buf2 = allocator.buffer(128);
         ArrowBuf buf3 = allocator.buffer(32);
+        assertThat(factory.getActiveChunk().directByteBuf != null).isEqualTo(useDirectMemory);
+        buf1.setLong(0, 123L);
+        assertThat(buf1.getLong(0)).isEqualTo(123L);
         // The gap between buf1 and buf2 should be exactly the aligned size of buf1 (64 bytes,
         // already 8-byte aligned).
         assertThat(buf2.memoryAddress() - buf1.memoryAddress()).isEqualTo(64);
@@ -70,8 +76,53 @@ class ChunkedAllocationManagerTest {
         buf3.close();
     }
 
-    @Test
-    void testAlignmentBytes() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDirectMemoryAllocatedBytesTracksChunksAndDirectAllocations(boolean useDirectMemory) {
+        setUp(useDirectMemory);
+        assertThat(factory.getDirectMemoryAllocatedBytes()).isZero();
+
+        try (ArrowBuf small = allocator.buffer(64)) {
+            assertThat(small.capacity()).isEqualTo(64L);
+            assertThat(factory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
+
+            try (ArrowBuf direct = allocator.buffer(TEST_CHUNK_SIZE + 1)) {
+                assertThat(direct.capacity()).isEqualTo(2 * TEST_CHUNK_SIZE);
+                // allocate a new direct buffer(which not resued)
+                assertThat(factory.getDirectMemoryAllocatedBytes())
+                        .isEqualTo(TEST_CHUNK_SIZE + direct.capacity());
+            }
+
+            assertThat(factory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
+
+            try (ArrowBuf anotherSmall = allocator.buffer(64)) {
+                assertThat(anotherSmall.capacity()).isEqualTo(64L);
+                // reuse the same chunk.
+                assertThat(factory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
+            }
+        }
+
+        // The empty active chunk remains cached until the factory is closed.
+        assertThat(factory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
+        factory.close();
+        assertThat(factory.getDirectMemoryAllocatedBytes()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAllocationRejectedAfterFactoryClose(boolean useDirectMemory) {
+        setUp(useDirectMemory);
+        factory.close();
+
+        assertThatThrownBy(() -> allocator.buffer(64))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("ChunkedFactory has been closed.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAlignmentBytes(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Allocate a non-8-byte-aligned size; the next allocation should still be 8-byte aligned.
         ArrowBuf buf1 = allocator.buffer(7); // 7 bytes → aligned to 8
         ArrowBuf buf2 = allocator.buffer(1);
@@ -81,8 +132,10 @@ class ChunkedAllocationManagerTest {
         buf2.close();
     }
 
-    @Test
-    void testAllocateNewChunkWhenFull() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAllocateNewChunkWhenFull(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Fill the first chunk (1KB) and verify a new chunk is allocated.
         // Each allocation is 256 bytes → 4 allocations fill the chunk.
         List<ArrowBuf> bufs = new ArrayList<>();
@@ -108,8 +161,10 @@ class ChunkedAllocationManagerTest {
         bufs.forEach(ArrowBuf::close);
     }
 
-    @Test
-    void testChunkRecycledAfterAllBuffersReleased() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChunkRecycledAfterAllBuffersReleased(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Allocate a buffer, release it (drains the chunk), then allocate again — should reuse.
         ArrowBuf buf1 = allocator.buffer(64);
         long firstAddress = buf1.memoryAddress();
@@ -123,8 +178,10 @@ class ChunkedAllocationManagerTest {
         buf2.close();
     }
 
-    @Test
-    void testBatchAllocateAndReleaseCycle() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testBatchAllocateAndReleaseCycle(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Simulate the batch-friendly lifecycle: allocate many, release all, allocate again.
         int bufferCount = 10;
         List<ArrowBuf> batch1 = new ArrayList<>();
@@ -146,8 +203,10 @@ class ChunkedAllocationManagerTest {
         batch2.forEach(ArrowBuf::close);
     }
 
-    @Test
-    void testFreeListCapRespected() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFreeListCapRespected(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Create multiple chunks, release them all — only maxFreeChunks should be cached.
         // chunkSize=1024, allocate 512 per chunk to create distinct chunks.
         List<ArrowBuf> chunk1Bufs = new ArrayList<>();
@@ -182,15 +241,19 @@ class ChunkedAllocationManagerTest {
         assertThat(factory.getActiveChunk().used).isEqualTo(0L);
     }
 
-    @Test
-    void testEmptyBufferReturnedFromFactory() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testEmptyBufferReturnedFromFactory(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         ArrowBuf empty = factory.empty();
         assertThat(empty).isNotNull();
         assertThat(empty.capacity()).isEqualTo(0);
     }
 
-    @Test
-    void testMultipleSmallBatches() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMultipleSmallBatches(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Verify stable memory across multiple batch cycles(smaller than batch size).
         for (int batch = 0; batch < 5; batch++) {
             List<ArrowBuf> bufs = new ArrayList<>();
@@ -205,9 +268,12 @@ class ChunkedAllocationManagerTest {
         assertThat(factory.getActiveChunk().used).isEqualTo(0L);
     }
 
-    @Test
-    void testFactoryCloseReleasesResources() {
-        ChunkedFactory localFactory = new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFactoryCloseReleasesResources(boolean useDirectMemory) {
+        setUp(useDirectMemory);
+        ChunkedFactory localFactory =
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
         BufferAllocator localAllocator = BufferAllocatorUtil.createBufferAllocator(localFactory);
 
         ArrowBuf buf = localAllocator.buffer(64);
@@ -220,8 +286,10 @@ class ChunkedAllocationManagerTest {
         assertThat(localFactory.getActiveChunk()).isNull();
     }
 
-    @Test
-    void testConcurrentAllocateAndRelease() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConcurrentAllocateAndRelease(boolean useDirectMemory) throws Exception {
+        setUp(useDirectMemory);
         // Stress test for the double-recycle race: multiple threads sharing one factory,
         // each doing allocate -> close in a tight loop. Before the drainGeneration fix,
         // onChunkDrained could be called twice for the same drain event, causing double-recycle
@@ -229,7 +297,7 @@ class ChunkedAllocationManagerTest {
         int threadCount = 8;
         int iterationsPerThread = 500;
         ChunkedFactory concurrentFactory =
-                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS);
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
         BufferAllocator concurrentAllocator =
                 BufferAllocatorUtil.createBufferAllocator(concurrentFactory);
 
@@ -269,10 +337,13 @@ class ChunkedAllocationManagerTest {
         concurrentFactory.close();
     }
 
-    @Test
-    void testCloseWhileArrowBufsAliveDoesNotLeakMemory() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCloseWhileArrowBufsAliveDoesNotLeakMemory(boolean useDirectMemory) {
+        setUp(useDirectMemory);
         // Verify that closing the factory while ArrowBufs are still alive does not leak memory.
-        ChunkedFactory localFactory = new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS);
+        ChunkedFactory localFactory =
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
         BufferAllocator localAllocator = BufferAllocatorUtil.createBufferAllocator(localFactory);
 
         // Allocate some buffers so the active chunk has outstanding sub-allocations.
@@ -280,6 +351,7 @@ class ChunkedAllocationManagerTest {
         for (int i = 0; i < 4; i++) {
             bufs.add(localAllocator.buffer(64));
         }
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
 
         // Close factory while ArrowBufs are still alive.
 
@@ -287,12 +359,83 @@ class ChunkedAllocationManagerTest {
 
         // Active chunk was not destroyed (subAllocCount > 0), just nulled.
         assertThat(localFactory.getActiveChunk()).isNull();
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isEqualTo(TEST_CHUNK_SIZE);
 
         // Release all ArrowBufs — onChunkDrained should destroy the chunk, not recycle it.
         bufs.forEach(ArrowBuf::close);
 
         // The chunk must NOT have been added to freeChunks (would be a leak).
         assertThat(localFactory.getFreeChunks()).isEmpty();
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isZero();
+        localAllocator.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDirectAllocationReleaseAfterFactoryClose(boolean useDirectMemory) {
+        setUp(useDirectMemory);
+        // Verify that closing the factory while a direct (large) ArrowBuf is alive
+        // does not leak memory, and the counter correctly drops to zero after release.
+        ChunkedFactory localFactory =
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
+        BufferAllocator localAllocator = BufferAllocatorUtil.createBufferAllocator(localFactory);
+
+        // Allocate a large buffer that bypasses chunk sub-allocation.
+        ArrowBuf directBuf = localAllocator.buffer(TEST_CHUNK_SIZE + 1);
+        long directCapacity = directBuf.capacity();
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isEqualTo(directCapacity);
+
+        // Close factory while the direct ArrowBuf is still alive.
+        localFactory.close();
+
+        // Memory is still tracked (ArrowBuf not yet released).
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isEqualTo(directCapacity);
+
+        // Release the ArrowBuf — should properly free the direct ByteBuf and decrement.
+        directBuf.close();
+
+        // The direct allocation is freed.
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isZero();
+        localAllocator.close();
+    }
+
+    @Test
+    void testDirectAllocationExceedsMaxIntSize() {
+        boolean useDirectMemory = true;
+        setUp(useDirectMemory);
+        ChunkedFactory localFactory =
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
+        BufferAllocator localAllocator = BufferAllocatorUtil.createBufferAllocator(localFactory);
+
+        // Request a size larger than Integer.MAX_VALUE — should be rejected.
+        assertThatThrownBy(() -> localAllocator.buffer(Integer.MAX_VALUE + 1L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Allocation size");
+
+        localAllocator.close();
+        localFactory.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDirectAllocationMultipleCycles(boolean useDirectMemory) {
+        setUp(useDirectMemory);
+        // Verify that multiple direct allocate-release cycles keep the counter accurate.
+        ChunkedFactory localFactory =
+                new ChunkedFactory(TEST_CHUNK_SIZE, TEST_MAX_FREE_CHUNKS, useDirectMemory);
+        BufferAllocator localAllocator = BufferAllocatorUtil.createBufferAllocator(localFactory);
+
+        long directSize = TEST_CHUNK_SIZE + 1;
+        for (int cycle = 0; cycle < 5; cycle++) {
+            ArrowBuf directBuf = localAllocator.buffer(directSize);
+            long directCapacity = directBuf.capacity();
+            assertThat(localFactory.getDirectMemoryAllocatedBytes()).isEqualTo(directCapacity);
+            directBuf.close();
+            assertThat(localFactory.getDirectMemoryAllocatedBytes()).isZero();
+        }
+
+        localFactory.close();
+        assertThat(localFactory.getDirectMemoryAllocatedBytes()).isZero();
         localAllocator.close();
     }
 }

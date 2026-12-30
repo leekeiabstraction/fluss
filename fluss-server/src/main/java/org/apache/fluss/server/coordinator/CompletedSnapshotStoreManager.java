@@ -69,7 +69,7 @@ public class CompletedSnapshotStoreManager {
     private final Executor ioExecutor;
     private final Function<ZooKeeperClient, CompletedSnapshotHandleStore>
             makeZookeeperCompletedSnapshotHandleStore;
-    private final SnapshotInUseChecker snapshotInUseChecker;
+    private final SnapshotInUseChecker snapshotLeaseChecker;
     private final CoordinatorMetricGroup coordinatorMetricGroup;
 
     public CompletedSnapshotStoreManager(
@@ -77,14 +77,14 @@ public class CompletedSnapshotStoreManager {
             Executor ioExecutor,
             ZooKeeperClient zooKeeperClient,
             CoordinatorMetricGroup coordinatorMetricGroup,
-            SnapshotInUseChecker snapshotInUseChecker) {
+            SnapshotInUseChecker snapshotLeaseChecker) {
         this(
                 maxNumberOfSnapshotsToRetain,
                 ioExecutor,
                 zooKeeperClient,
                 ZooKeeperCompletedSnapshotHandleStore::new,
                 coordinatorMetricGroup,
-                snapshotInUseChecker);
+                snapshotLeaseChecker);
     }
 
     @VisibleForTesting
@@ -95,14 +95,14 @@ public class CompletedSnapshotStoreManager {
             Function<ZooKeeperClient, CompletedSnapshotHandleStore>
                     makeZookeeperCompletedSnapshotHandleStore,
             CoordinatorMetricGroup coordinatorMetricGroup,
-            SnapshotInUseChecker snapshotInUseChecker) {
+            SnapshotInUseChecker snapshotLeaseChecker) {
         checkArgument(
                 maxNumberOfSnapshotsToRetain > 0, "maxNumberOfSnapshotsToRetain must be positive");
         this.maxNumberOfSnapshotsToRetain = maxNumberOfSnapshotsToRetain;
         this.zooKeeperClient = zooKeeperClient;
         this.bucketCompletedSnapshotStores = new ConcurrentHashMap<>();
         this.ioExecutor = ioExecutor;
-        this.snapshotInUseChecker = snapshotInUseChecker;
+        this.snapshotLeaseChecker = snapshotLeaseChecker;
         this.makeZookeeperCompletedSnapshotHandleStore = makeZookeeperCompletedSnapshotHandleStore;
         this.coordinatorMetricGroup = coordinatorMetricGroup;
 
@@ -122,16 +122,13 @@ public class CompletedSnapshotStoreManager {
                 .reduce(0L, Long::sum);
     }
 
-    private long getNumSnapshots(TableBucket tableBucket) {
-        return bucketCompletedSnapshotStores.get(tableBucket).getNumSnapshots();
-    }
-
-    private long getAllSnapshotSize(TableBucket tableBucket) {
-        return bucketCompletedSnapshotStores.get(tableBucket).getPhysicalStorageRemoteKvSize();
-    }
-
     public CompletedSnapshotStore getOrCreateCompletedSnapshotStore(
             TablePath tablePath, TableBucket tableBucket) {
+        return getOrCreateCompletedSnapshotStore(tablePath, tableBucket, false);
+    }
+
+    CompletedSnapshotStore getOrCreateCompletedSnapshotStore(
+            TablePath tablePath, TableBucket tableBucket, boolean indexTable) {
         return bucketCompletedSnapshotStores.computeIfAbsent(
                 tableBucket,
                 (bucket) -> {
@@ -152,11 +149,11 @@ public class CompletedSnapshotStoreManager {
                         if (bucketMetricGroup != null) {
                             LOG.info("Add bucketMetricGroup for tableBucket {}.", bucket);
                             bucketMetricGroup.gauge(
-                                    MetricNames.KV_NUM_SNAPSHOTS, () -> getNumSnapshots(bucket));
+                                    MetricNames.KV_NUM_SNAPSHOTS, snapshotStore::getNumSnapshots);
                             bucketMetricGroup.gauge(
                                     MetricNames.KV_ALL_SNAPSHOT_SIZE,
-                                    () -> getAllSnapshotSize(bucket));
-                        } else {
+                                    snapshotStore::getPhysicalStorageRemoteKvSize);
+                        } else if (!indexTable) {
                             LOG.warn(
                                     "Failed to add bucketMetricGroup for tableBucket {} when creating completed snapshot.",
                                     bucket);
@@ -248,14 +245,14 @@ public class CompletedSnapshotStoreManager {
                 retrievedSnapshots,
                 completedSnapshotHandleStore,
                 ioExecutor,
-                snapshotInUseChecker);
+                snapshotLeaseChecker);
     }
 
     /**
-     * Returns active snapshot IDs per bucket for the given (tableId, partitionId) scope. For
-     * buckets with an in-memory {@link CompletedSnapshotStore}, the cached active set is returned
-     * (completed snapshots ∪ still-in-use snapshots, no retention truncation). For other buckets,
-     * snapshot IDs are read directly from ZK children (no per-snapshot payload fetch).
+     * Returns active snapshot IDs per bucket for the given (tableId, partitionId) scope. The result
+     * includes both cached snapshots and every persistent snapshot handle. A persistent handle may
+     * be visible before the in-memory store adopts it. Failure to read persistent handles fails the
+     * query so callers cannot mistake an uncertain result for an empty active set.
      */
     public Map<Integer, Set<Long>> getActiveSnapshotIdsByBucket(
             long tableId, @Nullable Long partitionId, int numBuckets) {
@@ -263,11 +260,9 @@ public class CompletedSnapshotStoreManager {
         for (int i = 0; i < numBuckets; i++) {
             TableBucket tb = new TableBucket(tableId, partitionId, i);
             CompletedSnapshotStore store = bucketCompletedSnapshotStores.get(tb);
-            Set<Long> ids;
+            Set<Long> ids = new HashSet<>(readActiveSnapshotIdsFromZk(tb));
             if (store != null) {
-                ids = store.getActiveSnapshotIds();
-            } else {
-                ids = readActiveSnapshotIdsFromZk(tb);
+                ids.addAll(store.getActiveSnapshotIds());
             }
             if (!ids.isEmpty()) {
                 result.put(i, ids);

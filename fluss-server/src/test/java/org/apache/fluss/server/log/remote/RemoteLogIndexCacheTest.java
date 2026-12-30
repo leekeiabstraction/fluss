@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.log.remote;
 
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.OffsetIndex;
@@ -57,10 +58,11 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testIndexFileNameAndLocationOnDisk(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
-        Entry entry = rlIndexCache.getIndexEntry(remoteLogSegment);
+        Entry entry = rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment);
         Path offsetIndexPath = entry.offsetIndex().file().toPath();
         Path timeIndexPath = entry.timeIndex().file().toPath();
         String expectedOffsetIndexFileName =
@@ -85,13 +87,16 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testFetchIndexFromRemoteLogStorage(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
-        OffsetIndex offsetIndex = rlIndexCache.getIndexEntry(remoteLogSegment).offsetIndex();
+        OffsetIndex offsetIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).offsetIndex();
         OffsetPosition offsetPosition1 = offsetIndex.entry(1);
         int resultPosition =
-                rlIndexCache.lookupPosition(remoteLogSegment, offsetPosition1.getOffset());
+                rlIndexCache.lookupPosition(
+                        remoteLogTabletDir, remoteLogSegment, offsetPosition1.getOffset());
         assertThat(offsetPosition1.getPosition()).isEqualTo(resultPosition);
     }
 
@@ -99,15 +104,19 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testFetchTimeIndexFromRemoteLogStorage(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
-        TimeIndex timeIndex = rlIndexCache.getIndexEntry(remoteLogSegment).timeIndex();
+        TimeIndex timeIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).timeIndex();
         TimestampOffset timestampOffset = timeIndex.entry(0);
 
-        OffsetIndex offsetIndex = rlIndexCache.getIndexEntry(remoteLogSegment).offsetIndex();
+        OffsetIndex offsetIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).offsetIndex();
         OffsetPosition offsetPosition = offsetIndex.lookup(timestampOffset.offset);
         long resultOffset =
-                rlIndexCache.lookupOffsetForTimestamp(remoteLogSegment, timestampOffset.timestamp);
+                rlIndexCache.lookupOffsetForTimestamp(
+                        remoteLogTabletDir, remoteLogSegment, timestampOffset.timestamp);
         assertThat(offsetPosition.getOffset()).isEqualTo(resultOffset);
     }
 
@@ -115,9 +124,10 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testCacheWeightIncludesOffsetAndTimeIndexes(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
-        Entry entry = rlIndexCache.getIndexEntry(remoteLogSegment);
+        Entry entry = rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment);
         int expectedWeight = entry.offsetIndex().sizeInBytes() + entry.timeIndex().sizeInBytes();
 
         assertThat(
@@ -134,11 +144,13 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testInitWithCorruptIndex(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
         rlIndexCache = new RemoteLogIndexCache(1024 * 1024L, remoteLogStorage, tempDir);
-        File file = rlIndexCache.getIndexEntry(remoteLogSegment).timeIndex().file();
+        File file =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).timeIndex().file();
         // mock corrupt index
         try (FileChannel fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.APPEND)) {
             for (int i = 0; i < 12; i++) {
@@ -148,13 +160,16 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
 
         // re-initialize index cache and lookup offset
         rlIndexCache = new RemoteLogIndexCache(1024 * 1024L, remoteLogStorage, tempDir);
-        TimeIndex timeIndex = rlIndexCache.getIndexEntry(remoteLogSegment).timeIndex();
+        TimeIndex timeIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).timeIndex();
         TimestampOffset timestampOffset = timeIndex.entry(0);
 
-        OffsetIndex offsetIndex = rlIndexCache.getIndexEntry(remoteLogSegment).offsetIndex();
+        OffsetIndex offsetIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).offsetIndex();
         OffsetPosition offsetPosition = offsetIndex.lookup(timestampOffset.offset);
         long resultOffset =
-                rlIndexCache.lookupOffsetForTimestamp(remoteLogSegment, timestampOffset.timestamp);
+                rlIndexCache.lookupOffsetForTimestamp(
+                        remoteLogTabletDir, remoteLogSegment, timestampOffset.timestamp);
         assertThat(offsetPosition.getOffset()).isEqualTo(resultOffset);
     }
 
@@ -162,10 +177,15 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testInitDeletesOrphanedTmpFiles(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
         rlIndexCache = new RemoteLogIndexCache(1024 * 1024L, remoteLogStorage, tempDir);
-        File offsetIndexFile = rlIndexCache.getIndexEntry(remoteLogSegment).offsetIndex().file();
+        File offsetIndexFile =
+                rlIndexCache
+                        .getIndexEntry(remoteLogTabletDir, remoteLogSegment)
+                        .offsetIndex()
+                        .file();
         File tmpFile =
                 new File(offsetIndexFile.getParentFile(), offsetIndexFile.getName() + ".tmp");
         Files.write(tmpFile.toPath(), new byte[] {0});
@@ -180,21 +200,28 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testPositionForNonExistingIndexFromRemoteStorage(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
 
-        OffsetIndex offsetIndex = rlIndexCache.getIndexEntry(remoteLogSegment).offsetIndex();
+        OffsetIndex offsetIndex =
+                rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment).offsetIndex();
         int lastOffsetIndex =
-                rlIndexCache.lookupPosition(remoteLogSegment, offsetIndex.lastOffset());
+                rlIndexCache.lookupPosition(
+                        remoteLogTabletDir, remoteLogSegment, offsetIndex.lastOffset());
         long greaterOffsetThatLastOffset = offsetIndex.lastOffset() + 1;
-        assertThat(rlIndexCache.lookupPosition(remoteLogSegment, greaterOffsetThatLastOffset))
+        assertThat(
+                        rlIndexCache.lookupPosition(
+                                remoteLogTabletDir, remoteLogSegment, greaterOffsetThatLastOffset))
                 .isEqualTo(lastOffsetIndex);
 
         // offsetIndex.lookup() returns OffsetPosition(baseOffset, 0) for offsets smaller
         // than the least entry in the offset index.
         OffsetPosition nonExistentOffsetPosition = new OffsetPosition(0, 0);
         long lowerOffsetThatBaseOffset = offsetIndex.baseOffset() - 1;
-        assertThat(rlIndexCache.lookupPosition(remoteLogSegment, lowerOffsetThatBaseOffset))
+        assertThat(
+                        rlIndexCache.lookupPosition(
+                                remoteLogTabletDir, remoteLogSegment, lowerOffsetThatBaseOffset))
                 .isEqualTo(nonExistentOffsetPosition.getPosition());
     }
 
@@ -205,14 +232,15 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
         IOUtils.closeQuietly(rlIndexCache, "RemoteLogIndexCache created for unit test");
 
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         rlIndexCache = new RemoteLogIndexCache(1024 * 1024L, remoteLogStorage, tempDir);
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
         assertThat(rlIndexCache.getInternalCache().asMap().size()).isEqualTo(0);
-        rlIndexCache.getIndexEntry(remoteLogSegment);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment);
         assertThat(rlIndexCache.getInternalCache().asMap().size()).isEqualTo(1);
 
         rlIndexCache.close();
-        assertThatThrownBy(() -> rlIndexCache.getIndexEntry(remoteLogSegment))
+        assertThatThrownBy(() -> rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(
                         "Unable to fetch index for remote-segment-id = "
@@ -224,11 +252,12 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testCacheEntryIsDeletedOnRemoval(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload two segment to remote.
         RemoteLogSegment remoteLogSegment1 = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
         RemoteLogSegment remoteLogSegment2 = copyLogSegmentToRemote(logTablet, remoteLogStorage, 1);
-        rlIndexCache.getIndexEntry(remoteLogSegment1);
-        rlIndexCache.getIndexEntry(remoteLogSegment2);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment1);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment2);
 
         File file = rlIndexCache.cacheDir();
         File[] files = file.listFiles();
@@ -245,9 +274,10 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testRemoveNonExistentItem(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
-        rlIndexCache.getIndexEntry(remoteLogSegment);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment);
 
         assertThat(rlIndexCache.getInternalCache().asMap().size()).isEqualTo(1);
         rlIndexCache.remove(UUID.randomUUID());
@@ -264,11 +294,12 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testRemoveMultiItems(boolean partitionTable) throws Exception {
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // 1. first upload two segment to remote.
         RemoteLogSegment remoteLogSegment1 = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
         RemoteLogSegment remoteLogSegment2 = copyLogSegmentToRemote(logTablet, remoteLogStorage, 1);
-        rlIndexCache.getIndexEntry(remoteLogSegment1);
-        rlIndexCache.getIndexEntry(remoteLogSegment2);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment1);
+        rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment2);
 
         assertThat(rlIndexCache.getInternalCache().asMap().size()).isEqualTo(2);
         rlIndexCache.removeAll(
@@ -288,9 +319,10 @@ class RemoteLogIndexCacheTest extends RemoteLogTestBase {
         assertThat(rlIndexCache.cleanerThread().isAlive()).isTrue();
 
         LogTablet logTablet = makeLogTabletAndAddSegments(partitionTable);
+        FsPath remoteLogTabletDir = getRemoteLogTabletDir(logTablet);
         // upload one segment to remote.
         RemoteLogSegment remoteLogSegment = copyLogSegmentToRemote(logTablet, remoteLogStorage, 0);
-        Entry entry = rlIndexCache.getIndexEntry(remoteLogSegment);
+        Entry entry = rlIndexCache.getIndexEntry(remoteLogTabletDir, remoteLogSegment);
         assertThat(entry.offsetIndex().file().exists()).isTrue();
         // trigger cleanup.
         rlIndexCache.remove(remoteLogSegment.remoteLogSegmentId());

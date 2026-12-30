@@ -20,14 +20,20 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.zk.ZkEpoch;
+import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.types.DataTypes;
 
@@ -45,6 +51,84 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link CoordinatorContext}. */
 class CoordinatorContextTest {
+
+    @Test
+    void testCoordinatorStandbysExcludeActiveCoordinator() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        CoordinatorAddress active =
+                new CoordinatorAddress("b", Endpoint.fromListenersString("CLIENT://host-b:9123"));
+        CoordinatorAddress standby1 =
+                new CoordinatorAddress("c", Endpoint.fromListenersString("CLIENT://host-c:9123"));
+        CoordinatorAddress standby2 =
+                new CoordinatorAddress("a", Endpoint.fromListenersString("CLIENT://host-a:9123"));
+        context.setCoordinatorServerId(active.getId());
+        context.setLiveCoordinators(Arrays.asList(active, standby1, standby2));
+
+        assertThat(context.getLiveCoordinatorServers()).containsExactlyInAnyOrder("a", "b", "c");
+        assertThat(context.getCoordinatorStandbys()).containsExactly(standby2, standby1);
+
+        context.removeLiveCoordinator(standby1.getId());
+        assertThat(context.getCoordinatorStandbys()).containsExactly(standby2);
+
+        context.resetContext();
+        assertThat(context.getLiveCoordinatorServers()).isEmpty();
+        assertThat(context.getCoordinatorStandbys()).isEmpty();
+    }
+
+    @Test
+    void testRemovePartitionClearsPartitionInfo() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        PartitionInfo removedPartition = createPartitionInfo(100L, "2026");
+        PartitionInfo retainedPartition = createPartitionInfo(101L, "2027");
+        PhysicalTablePath removedPath = PhysicalTablePath.of("db1", "table1", "2026");
+        PhysicalTablePath retainedPath = PhysicalTablePath.of("db1", "table1", "2027");
+        context.putPartition(100L, removedPath, removedPartition);
+        context.putPartition(101L, retainedPath, retainedPartition);
+
+        assertThat(context.getPartitionInfoById(100L)).isSameAs(removedPartition);
+        assertThat(context.getPartitionInfoById(101L)).isSameAs(retainedPartition);
+
+        context.removePartition(new TablePartition(1L, 100L));
+
+        assertThat(context.getPhysicalTablePath(100L)).isEmpty();
+        assertThat(context.getPartitionId(removedPath)).isEmpty();
+        assertThat(context.getPhysicalTablePath(101L)).contains(retainedPath);
+        assertThat(context.getPartitionInfoById(101L)).isSameAs(retainedPartition);
+        assertThat(context.getPartitionInfoById(100L)).isNull();
+    }
+
+    @Test
+    void testRemovingOldObjectsPreservesReplacementPaths() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        TablePath table = TablePath.of("db1", "table1");
+        PhysicalTablePath partition = PhysicalTablePath.of(table, "2026");
+        context.registerTable(createTableInfo(1L, table, false));
+        context.putPartition(100L, partition, createPartitionInfo(100L, "2026"));
+        context.registerTable(createTableInfo(2L, table, false));
+        context.putPartition(101L, partition, createPartitionInfo(101L, "2026"));
+
+        context.removePartition(new TablePartition(1L, 100L));
+        context.removeTable(1L);
+
+        assertThat(context.getTableIdByPath(table)).isEqualTo(2L);
+        assertThat(context.getPartitionId(partition)).contains(101L);
+    }
+
+    @Test
+    void testResetContextClearsPartitionInfo() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        PartitionInfo partitionInfo = createPartitionInfo(100L, "2026");
+        PhysicalTablePath partitionPath = PhysicalTablePath.of("db1", "table1", "2026");
+        context.putPartition(100L, partitionPath, partitionInfo);
+
+        assertThat(context.getPartitionInfoById(100L)).isSameAs(partitionInfo);
+
+        context.resetContext();
+
+        assertThat(context.getPhysicalTablePath(100L)).isEmpty();
+        assertThat(context.getPartitionId(partitionPath)).isEmpty();
+        assertThat(context.getPartitionInfoById(100L)).isNull();
+    }
 
     @Test
     void testKvBucketsAreTrackedIdempotently() {
@@ -67,6 +151,43 @@ class CoordinatorContextTest {
     }
 
     @Test
+    void testIndexRegistrationPreservesOwnerPath() {
+        CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
+        TablePath path = TablePath.of("db", "orders");
+        long mainTableId = 1L;
+        long indexId = 2L;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "value")
+                        .build();
+        TableInfo main =
+                TableInfo.of(
+                        path,
+                        mainTableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .build()
+                                .withReplicationFactor(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        context.registerTable(main);
+        TableInfo index =
+                IndexTableInfo.derive(
+                        main, schema.getIndexes().get(0), indexId, 1, Collections.emptyMap(), null);
+
+        context.registerTable(index);
+
+        assertThat(context.getTableIdByPath(path)).isEqualTo(mainTableId);
+        assertThat(context.getTablePathById(indexId)).isEqualTo(path);
+    }
+
+    @Test
     void testGetLakeTableCount() {
         CoordinatorContext context = new CoordinatorContext(ZkEpoch.INITIAL_EPOCH);
 
@@ -76,24 +197,21 @@ class CoordinatorContextTest {
 
         // Add a non-lake table
         TableInfo nonLakeTable = createTableInfo(1L, TablePath.of("db1", "table1"), false);
-        context.putTablePath(1L, nonLakeTable.getTablePath());
-        context.putTableInfo(nonLakeTable);
+        context.registerTable(nonLakeTable);
 
         assertThat(context.allTables()).hasSize(1);
         assertThat(context.getLakeTableCount()).isEqualTo(0);
 
         // Add a lake table
         TableInfo lakeTable = createTableInfo(2L, TablePath.of("db1", "table2"), true);
-        context.putTablePath(2L, lakeTable.getTablePath());
-        context.putTableInfo(lakeTable);
+        context.registerTable(lakeTable);
 
         assertThat(context.allTables()).hasSize(2);
         assertThat(context.getLakeTableCount()).isEqualTo(1);
 
         // Add another lake table
         TableInfo lakeTable2 = createTableInfo(3L, TablePath.of("db2", "table3"), true);
-        context.putTablePath(3L, lakeTable2.getTablePath());
-        context.putTableInfo(lakeTable2);
+        context.registerTable(lakeTable2);
 
         assertThat(context.allTables()).hasSize(3);
         assertThat(context.getLakeTableCount()).isEqualTo(2);
@@ -250,6 +368,14 @@ class CoordinatorContextTest {
                 new LeaderAndIsr(
                         99, 1, Collections.singletonList(99), Collections.emptyList(), 0, 1));
         assertThat(context.isLeaderActive(tb)).isFalse();
+    }
+
+    private PartitionInfo createPartitionInfo(long partitionId, String partitionName) {
+        return new PartitionInfo(
+                partitionId,
+                ResolvedPartitionSpec.fromPartitionValue("year", partitionName),
+                DEFAULT_REMOTE_DATA_DIR,
+                1);
     }
 
     private TableInfo createTableInfo(long tableId, TablePath tablePath, boolean isLake) {

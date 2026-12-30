@@ -19,13 +19,11 @@
 package org.apache.fluss.lake.paimon.source;
 
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.lake.paimon.PaimonLakeStorage;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.CloseableIterator;
 
-import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.table.api.EnvironmentSettings;
-import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.types.Row;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -52,6 +50,7 @@ import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 
 /** Base class for paimon lakehouse test. */
 class PaimonSourceTestBase {
+    protected static final TableConfig DEFAULT_TABLE_CONFIG = new TableConfig(new Configuration());
     protected static final String DEFAULT_DB = "fluss_lakehouse";
     protected static final String DEFAULT_TABLE = "test_lakehouse_table";
     protected static final int DEFAULT_BUCKET_NUM = 1;
@@ -65,33 +64,16 @@ class PaimonSourceTestBase {
         Configuration configuration = new Configuration();
         configuration.setString("type", "paimon");
         configuration.setString("warehouse", tempWarehouseDir.toString());
-        configuration.setString("user", "root");
-        configuration.setString("password", "root-password");
         lakeStorage = new PaimonLakeStorage(configuration);
         paimonCatalog =
                 CatalogFactory.createCatalog(
                         CatalogContext.create(Options.fromMap(configuration.toMap())));
-        initPaimonPrivilege();
     }
 
     @BeforeEach
     void dropDefaultTable() throws Exception {
         Identifier tableId = Identifier.create(DEFAULT_DB, DEFAULT_TABLE);
         paimonCatalog.dropTable(tableId, true);
-    }
-
-    // Test for paimon privilege table
-    public static void initPaimonPrivilege() {
-        StreamTableEnvironment streamTEnv =
-                StreamTableEnvironment.create(
-                        StreamExecutionEnvironment.getExecutionEnvironment(),
-                        EnvironmentSettings.inStreamingMode());
-        streamTEnv.executeSql(
-                String.format(
-                        "create catalog %s with ('type'='paimon', 'warehouse' = '%s')",
-                        "paimon_catalog", tempWarehouseDir));
-        streamTEnv.executeSql(
-                "CALL paimon_catalog.sys.init_file_based_privilege('root-password');");
     }
 
     public void createTable(TablePath tablePath, Schema schema) throws Exception {

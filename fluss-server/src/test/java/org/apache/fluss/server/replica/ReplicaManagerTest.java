@@ -67,12 +67,14 @@ import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
+import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
@@ -84,6 +86,7 @@ import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.testutils.ServerTestTags;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.testutils.DataTestUtils;
@@ -236,6 +239,32 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                 new ApiError(
                                         Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION,
                                         "Unknown table or bucket: TableBucket{tableId=10001, bucket=0}")));
+    }
+
+    @Test
+    void testProduceHistoricalLogBatchesToSameTableBucket() throws Exception {
+        replicaManager.getDiskUsageMonitor().update(0.10);
+        TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 1);
+        makeLogTableAsLeader(tableBucket.getBucket());
+
+        CompletableFuture<List<ProduceLogResultForBucket>> future = new CompletableFuture<>();
+        replicaManager.appendHistoricalRecordsToLog(
+                20_000,
+                1,
+                Arrays.asList(
+                        new ProduceLogDataForBucket(
+                                tableBucket, genMemoryLogRecordsByObject(DATA1), "dt=2025-01-01"),
+                        new ProduceLogDataForBucket(
+                                tableBucket, genMemoryLogRecordsByObject(DATA1), "dt=2025-01-02")),
+                null,
+                future::complete);
+
+        assertThat(future.get())
+                .containsExactlyInAnyOrder(
+                        ProduceLogResultForBucket.historicalSuccess(
+                                tableBucket, 0L, 10L, "dt=2025-01-01"),
+                        ProduceLogResultForBucket.historicalSuccess(
+                                tableBucket, 10L, 20L, "dt=2025-01-02"));
     }
 
     @Test
@@ -590,7 +619,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Collections.singletonList(TABLET_SERVER_ID),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
 
         List<NotifyLeaderAndIsrResultForBucket> results = future.get();
@@ -616,7 +647,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Collections.singletonList(TABLET_SERVER_ID),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
 
         assertThat(future.get()).containsOnly(new NotifyLeaderAndIsrResultForBucket(logTb));
@@ -1120,6 +1153,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
         assertThat(row1.getLong(2)).isEqualTo(1L);
         assertThat(row2.getLong(2)).isEqualTo(2L);
 
+        waitUntilHighWatermark(tb, 2);
+
         // Lookup existing keys - should return same values without modification
         List<byte[]> existing =
                 lookupValuesAsByteArrays(lookupWithInsert(tb, Arrays.asList(key1, key2)));
@@ -1483,6 +1518,11 @@ class ReplicaManagerTest extends ReplicaTestBase {
         PutKvResultForBucket putResult = putFuture.get().get(0);
         assertThat(putResult.failed()).isFalse();
 
+        // Lookups read RocksDB only, never the kv pre-write buffer, so wait until the
+        // asynchronous flush has published the just-written value.
+        flushAndWait(
+                replicaManager.getReplicaOrException(tableBucket).getKvTablet(), Long.MAX_VALUE);
+
         CompactedKeyEncoder keyEncoder = new CompactedKeyEncoder(DATA1_ROW_TYPE, new int[] {0});
         byte[] keyBytes = keyEncoder.encodeKey(row(DATA_1_WITH_KEY_AND_VALUE.get(0).f0));
 
@@ -1551,7 +1591,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testListOffsets(boolean isPartitioned) throws Exception {
-        TableBucket tb = new TableBucket(DATA1_TABLE_ID, isPartitioned ? 10L : null, 1);
+        TableBucket tb = makeTableBucket(DATA1_TABLE_ID, isPartitioned ? 10L : null, false);
         makeLogTableAsLeader(tb, isPartitioned);
 
         // produce one batch to this bucket.
@@ -1760,7 +1800,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Arrays.asList(1, 2, 3),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
         assertThat(future.get()).containsOnly(new NotifyLeaderAndIsrResultForBucket(tb));
         assertReplicaEpochEquals(
@@ -1781,7 +1823,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Arrays.asList(1, 2, 3),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
         assertThat(future.get())
                 .containsOnly(
@@ -1830,7 +1874,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Collections.singletonList(TABLET_SERVER_ID),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
 
         assertThat(future.get()).containsOnly(new NotifyLeaderAndIsrResultForBucket(tableBucket));
@@ -1857,7 +1903,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Arrays.asList(1, 2, 3),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
         assertThat(future.get()).containsOnly(new NotifyLeaderAndIsrResultForBucket(tb));
         assertReplicaEpochEquals(
@@ -1889,7 +1937,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         Arrays.asList(1, 2, 3),
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
-                                        INITIAL_BUCKET_EPOCH))),
+                                        INITIAL_BUCKET_EPOCH),
+                                3,
+                                0L)),
                 future::complete);
         assertThat(future.get()).containsOnly(new NotifyLeaderAndIsrResultForBucket(tb));
         assertReplicaEpochEquals(
@@ -2165,6 +2215,34 @@ class ReplicaManagerTest extends ReplicaTestBase {
     }
 
     @Test
+    void testTableDeletionDoesNotOverwriteOnlineReplicaTableInfo() {
+        makeLogTableAsLeader(0);
+        Replica replica = replicaManager.getReplicaOrException(new TableBucket(DATA1_TABLE_ID, 0));
+        TableInfo original = replica.getTableInfo();
+        TableInfo marker =
+                TableInfo.of(
+                        original.getTablePath(),
+                        original.getTableId(),
+                        0,
+                        TableDescriptor.builder()
+                                .schema(Schema.newBuilder().build())
+                                .distributedBy(0)
+                                .build(),
+                        "",
+                        -1L,
+                        -1L);
+        replicaManager.maybeUpdateMetadataCache(
+                INITIAL_COORDINATOR_EPOCH,
+                new ClusterMetadata(
+                        null,
+                        Collections.emptySet(),
+                        Collections.singletonList(
+                                new TableMetadata(marker, Collections.emptyList(), true)),
+                        Collections.emptyList()));
+        assertThat(replica.getTableInfo()).isEqualTo(original);
+    }
+
+    @Test
     void testUpdateMetadata() throws Exception {
         // check the server metadata before update.
         TablePath nonePartitionTablePath = TablePath.of("test_db_1", "test_update_metadata_table");
@@ -2268,10 +2346,18 @@ class ReplicaManagerTest extends ReplicaTestBase {
 
         PartitionMetadata partitionMetadata1 =
                 new PartitionMetadata(
-                        partitionTableId, partitionName1, partitionId1, Collections.emptyList());
+                        partitionTableId,
+                        partitionName1,
+                        partitionId1,
+                        Collections.emptyList(),
+                        null);
         PartitionMetadata partitionMetadata2 =
                 new PartitionMetadata(
-                        partitionTableId, partitionName2, partitionId2, Collections.emptyList());
+                        partitionTableId,
+                        partitionName2,
+                        partitionId2,
+                        Collections.emptyList(),
+                        null);
         replicaManager.maybeUpdateMetadataCache(
                 2,
                 buildClusterMetadata(
@@ -2294,20 +2380,33 @@ class ReplicaManagerTest extends ReplicaTestBase {
                         DATA1_PARTITIONED_TABLE_DESCRIPTOR));
         zkClient.registerFirstSchema(
                 partitionTablePath, DATA1_PARTITIONED_TABLE_DESCRIPTOR.getSchema());
+        // register partitions to zk.
+        for (PartitionMetadata partitionMetadata :
+                Arrays.asList(partitionMetadata1, partitionMetadata2)) {
+            zkClient.registerPartitionAssignmentAndMetadata(
+                    partitionMetadata.getPartitionId(),
+                    partitionMetadata.getPartitionName(),
+                    new PartitionAssignment(partitionTableId, Collections.emptyMap()),
+                    DEFAULT_REMOTE_DATA_DIR,
+                    partitionTablePath,
+                    partitionTableId,
+                    0);
+        }
 
         expectedCoordinatorServer.put(
                 "INTERNAL", new ServerNode(0, "localhost", 1235, ServerType.COORDINATOR));
         expectedTablePathById.put(nonePartitionTableId, nonePartitionTablePath);
         expectedTablePathById.put(partitionTableId, partitionTablePath);
 
-        expectedTableMetadataById.put(nonePartitionTablePath, tableMetadata1);
+        // Identity-only updates do not make the routing metadata ready.
+        expectedTableMetadataById.put(nonePartitionTablePath, null);
         expectedTableMetadataById.put(partitionTablePath, tableMetadata2);
 
         expectedPartitionNameById.put(partitionId1, partitionName1);
         expectedPartitionNameById.put(partitionId2, partitionName2);
 
-        expectedPartitionMetadataById.put(physicalTablePath1, partitionMetadata1);
-        expectedPartitionMetadataById.put(physicalTablePath2, partitionMetadata2);
+        expectedPartitionMetadataById.put(physicalTablePath1, null);
+        expectedPartitionMetadataById.put(physicalTablePath2, null);
 
         assertUpdateMetadataEquals(
                 expectedCoordinatorServer,
@@ -2359,7 +2458,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         partitionTableId,
                                         partitionName1,
                                         DELETED_PARTITION_ID, // mark as deleted.
-                                        Collections.emptyList()))));
+                                        Collections.emptyList(),
+                                        null))));
         expectedPartitionNameById.put(partitionId1, null);
         expectedPartitionMetadataById.put(physicalTablePath1, null);
         assertUpdateMetadataEquals(
@@ -2410,8 +2510,8 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                         "rack2",
                                         Endpoint.fromListenersString("CLIENT://localhost:92"),
                                         ServerType.TABLET_SERVER)));
-        TablePath tablePath = TablePath.of("test_db_1", "test_get_replica_or_exception");
-        long tableId = 150004L;
+        TablePath tablePath = DATA1_TABLE_PATH;
+        long tableId = DATA1_TABLE_ID;
         TableInfo tableInfo =
                 TableInfo.of(
                         tablePath,
@@ -2421,7 +2521,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis());
-        TableBucket tableBucket1 = new TableBucket(tableId, 1);
+        TableBucket tableBucket1 = new TableBucket(tableId, 2);
         TableMetadata tableMetadata1 =
                 new TableMetadata(
                         tableInfo,
@@ -2522,7 +2622,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
     }
 
     private FetchParams buildFetchParams(int replicaId, int fetchMaxSize) {
-        return new FetchParams(replicaId, fetchMaxSize);
+        return new FetchParamsBuilder(replicaId, fetchMaxSize).build();
     }
 
     private void verifyLookup(TableBucket tb, byte[] keyBytes, @Nullable byte[] expectValues)

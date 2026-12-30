@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::client::ClientSchemaGetter;
 use crate::client::connection::FlussConnection;
 use crate::client::credentials::SecurityTokenManager;
 use crate::client::metadata::Metadata;
@@ -25,12 +24,16 @@ use crate::client::table::log_fetch_buffer::{
     FetchResult, LogFetchBuffer, NO_FILTERED_END_OFFSET, RemotePendingFetch,
 };
 use crate::client::table::read_context_resolver::ReadContextResolver;
-use crate::client::table::remote_log::{RemoteLogDownloader, RemoteLogFetchInfo};
+use crate::client::table::remote_log::{
+    RemoteLogDirectory, RemoteLogDownloader, RemoteLogFetchInfo,
+};
+use crate::client::{BoundedLogReadRange, ClientSchemaGetter, RecordBatchLogReader};
 use crate::config::Config;
 use crate::error::Error::UnsupportedOperation;
 use crate::error::{ApiError, Error, FlussError, Result};
 use crate::metadata::{
-    LogFormat, PhysicalTablePath, RowType, SchemaInfo, TableBucket, TableInfo, TablePath,
+    LogFormat, PhysicalTablePath, RowType, SchemaInfo, TableBucket, TableInfo, TableOrPartition,
+    TablePath,
 };
 use crate::metrics::ScannerMetrics;
 use crate::predicate::{Predicate, to_pb_predicate};
@@ -38,8 +41,10 @@ use crate::proto::{
     ErrorResponse, FetchLogRequest, FetchLogResponse, PbFetchLogReqForBucket,
     PbFetchLogReqForTable, PbPredicate,
 };
+pub use crate::record::variant_projection::ScanProjection;
 use crate::record::{
-    LogRecordsBatches, ReadContext, ScanBatch, ScanRecord, ScanRecords, to_arrow_schema,
+    LogRecordsBatches, ReadContext, ScanBatch, ScanColumns, ScanRecord, ScanRecords,
+    VariantProjection, to_arrow_schema,
 };
 use crate::rpc::{RpcClient, RpcError, message};
 use crate::util::FairBucketStatusMap;
@@ -57,16 +62,24 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
+
+use crate::client::consumer_offsets::ConsumerGroup;
+use crate::client::{ConsumerGroupOptions, OffsetAndMetadata};
+
+mod consumer_group;
+mod offset_fetcher;
+
+pub(super) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct TableScan<'a> {
     conn: &'a FlussConnection,
+    consumer_group: Option<ConsumerGroupOptions>,
     table_info: TableInfo,
     metadata: Arc<Metadata>,
     /// Column indices to project. None means all columns, Some(vec) means only the specified columns (non-empty).
-    projected_fields: Option<Vec<usize>>,
+    projected_fields: Option<ScanColumns>,
     /// Whether to align evolved schemas back to the scanner creation schema.
     fixed_schema: bool,
     /// Optional row limit. When set, callers may construct a [`BatchScanner`] for a one-shot bounded scan.
@@ -76,10 +89,30 @@ pub struct TableScan<'a> {
     filter: Option<PbPredicate>,
 }
 
+/// Internal bridge for language bindings that need the output layout before polling.
+#[doc(hidden)]
+pub mod bindings {
+    use super::{ScanColumns, TableScan};
+    use crate::metadata::Column;
+
+    pub fn projected_columns(scan: &TableScan<'_>) -> Vec<Column> {
+        let columns = scan.table_info.get_schema().columns();
+        match &scan.projected_fields {
+            None => columns.to_vec(),
+            Some(ScanColumns {
+                variant: Some(plan),
+                ..
+            }) => plan.output.clone(),
+            Some(plan) => plan.indices.iter().map(|&i| columns[i].clone()).collect(),
+        }
+    }
+}
+
 impl<'a> TableScan<'a> {
     pub fn new(conn: &'a FlussConnection, table_info: TableInfo, metadata: Arc<Metadata>) -> Self {
         Self {
             conn,
+            consumer_group: None,
             table_info,
             metadata,
             projected_fields: None,
@@ -87,6 +120,15 @@ impl<'a> TableScan<'a> {
             limit: None,
             filter: None,
         }
+    }
+
+    /// Enables persisted offsets for a manually assigned consumer group.
+    /// Existing subscriptions still use their explicit starting offsets; use
+    /// `subscribe_from_committed` to restore them. By default, poll triggers an asynchronous commit when the five-second interval is due.
+    pub fn with_consumer_group(mut self, options: ConsumerGroupOptions) -> Result<Self> {
+        options.validate()?;
+        self.consumer_group = Some(options);
+        Ok(self)
     }
 
     /// Controls how log scanners handle schema evolution.
@@ -171,7 +213,13 @@ impl<'a> TableScan<'a> {
         self,
         table_bucket: TableBucket,
     ) -> Result<LimitBatchScanner> {
+        if self.consumer_group.is_some() {
+            return Err(Error::UnsupportedOperation {
+                message: "Consumer offsets require a log scanner".into(),
+            });
+        }
         self.reject_filter("BatchScanner")?;
+        self.reject_variant_fields()?;
         let limit = self.limit.ok_or_else(|| Error::IllegalArgument {
             message: "create_bucket_batch_scanner requires a limit configured via .limit(n)"
                 .to_string(),
@@ -186,12 +234,21 @@ impl<'a> TableScan<'a> {
                 ),
             });
         }
-        let num_buckets = self.table_info.get_num_buckets();
-        if table_bucket.bucket_id() < 0 || table_bucket.bucket_id() >= num_buckets {
+        // An uncached count is checked by the scan once it fetches the partition's metadata.
+        let bucket_count = self
+            .metadata
+            .get_cluster()
+            .bucket_count(table_bucket.table_or_partition());
+        if table_bucket.bucket_id() < 0
+            || bucket_count.is_some_and(|bucket_count| table_bucket.bucket_id() >= bucket_count)
+        {
             return Err(Error::IllegalArgument {
                 message: format!(
-                    "Bucket id {} out of range for table with {num_buckets} buckets",
-                    table_bucket.bucket_id()
+                    "Bucket id {} out of range{}",
+                    table_bucket.bucket_id(),
+                    bucket_count
+                        .map(|count| format!(" for {count} buckets"))
+                        .unwrap_or_default()
                 ),
             });
         }
@@ -216,7 +273,7 @@ impl<'a> TableScan<'a> {
             self.metadata.clone(),
             self.table_info,
             schema_getter,
-            self.projected_fields,
+            self.projected_fields.map(|p| p.indices),
             table_bucket,
             limit,
         ))
@@ -228,7 +285,7 @@ impl<'a> TableScan<'a> {
     /// * `column_indices` - Zero-based indices of columns to include in the scan
     ///
     /// # Errors
-    /// Returns an error if `column_indices` is empty or if any column index is out of range.
+    /// Returns an error if `column_indices` is empty, contains duplicates, or has an out-of-range index.
     ///
     /// # Example
     /// ```
@@ -283,6 +340,7 @@ impl<'a> TableScan<'a> {
             });
         }
         let field_count = self.table_info.row_type().fields().len();
+        let mut seen = HashSet::with_capacity(column_indices.len());
         for &idx in column_indices {
             if idx >= field_count {
                 return Err(Error::IllegalArgument {
@@ -293,18 +351,62 @@ impl<'a> TableScan<'a> {
                     ),
                 });
             }
+            if !seen.insert(idx) {
+                return Err(Error::IllegalArgument {
+                    message: format!("Duplicate column index: {idx}"),
+                });
+            }
         }
-        self.projected_fields = Some(column_indices.to_vec());
+        self.projected_fields = Some(ScanColumns {
+            indices: column_indices.to_vec(),
+            variant: None,
+        });
         Ok(self)
     }
 
-    /// Projects the scan to only include specified columns by their names.
+    /// Select literal columns and VARIANT fields separately, in output order.
+    /// Field selections require a record-mode log scan. Use positional access
+    /// when multiple selections produce the same name.
+    pub fn project_fields(self, fields: &[ScanProjection<'_>]) -> Result<Self> {
+        let plan = VariantProjection::plan(
+            self.table_info.get_schema().columns(),
+            fields.iter().cloned(),
+            false,
+        )?;
+        self.apply_projection(plan)
+    }
+
+    fn apply_projection(mut self, plan: ScanColumns) -> Result<Self> {
+        if plan.variant.is_none() {
+            return self.project(&plan.indices);
+        }
+        self.projected_fields = Some(plan);
+        Ok(self)
+    }
+
+    fn reject_variant_fields(&self) -> Result<()> {
+        if self
+            .projected_fields
+            .as_ref()
+            .is_some_and(|p| p.variant.is_some())
+        {
+            return Err(UnsupportedOperation {
+                message: "VARIANT field projection requires a record-mode log scanner".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Projects columns by name. Record-mode log scans also accept a top-level
+    /// VARIANT field (`v:key`) or a nullable cast (`v:key::INT`). Exact column names
+    /// take precedence. Missing fields and failed casts yield SQL NULL.
     ///
     /// # Arguments
     /// * `column_names` - Names of columns to include in the scan
     ///
     /// # Errors
-    /// Returns an error if `column_names` is empty or if any column name is not found in the table schema.
+    /// Returns an error for an empty selection, unknown names or invalid fields.
+    /// Whole-column-only scans reject duplicates. Mixed projections preserve repeats.
     ///
     /// # Example
     /// ```
@@ -349,28 +451,24 @@ impl<'a> TableScan<'a> {
     ///     # Ok(())
     /// # }
     /// ```
-    pub fn project_by_name(mut self, column_names: &[&str]) -> Result<Self> {
+    pub fn project_by_name(self, column_names: &[&str]) -> Result<Self> {
         if column_names.is_empty() {
             return Err(Error::IllegalArgument {
                 message: "Column names cannot be empty".to_string(),
             });
         }
-        let row_type = self.table_info.row_type();
-        let mut indices = Vec::new();
-
-        for name in column_names {
-            let idx = row_type
-                .fields()
-                .iter()
-                .position(|f| f.name() == *name)
-                .ok_or_else(|| Error::IllegalArgument {
-                    message: format!("Column '{name}' not found"),
-                })?;
-            indices.push(idx);
+        let plan = VariantProjection::parse(self.table_info.get_schema().columns(), column_names)?;
+        if plan.variant.is_none() {
+            let mut seen = HashSet::with_capacity(column_names.len());
+            for &name in column_names {
+                if !seen.insert(name) {
+                    return Err(Error::IllegalArgument {
+                        message: format!("Duplicate column name: '{name}'"),
+                    });
+                }
+            }
         }
-
-        self.projected_fields = Some(indices);
-        Ok(self)
+        self.apply_projection(plan)
     }
 
     /// Creates a record-mode log scanner, polled for individual [`ScanRecord`]s.
@@ -384,7 +482,7 @@ impl<'a> TableScan<'a> {
         self.reject_limit("LogScanner")?;
         validate_scan_support_inner(&self.table_info.table_path, &self.table_info, true)?;
         let admin = self.conn.get_admin()?;
-        let inner = LogScannerInner::new(
+        let mut inner = LogScannerInner::new(
             &self.table_info,
             self.metadata.clone(),
             self.conn.get_connections(),
@@ -393,7 +491,19 @@ impl<'a> TableScan<'a> {
             self.fixed_schema,
             self.filter,
             admin,
+            self.conn.security_token_manager(),
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
+        inner.consumer_group = self.consumer_group.map(|options| {
+            Arc::new(ConsumerGroup::new(
+                options,
+                self.conn.get_connections(),
+                self.metadata.clone(),
+            ))
+        });
         Ok(LogScanner {
             inner: Arc::new(inner),
         })
@@ -401,15 +511,41 @@ impl<'a> TableScan<'a> {
 
     /// Creates a batch-mode log scanner that yields Arrow `RecordBatch`es.
     ///
-    /// Log tables only. Primary-key tables are rejected because the Arrow batch
-    /// path carries no per-record change types; read a primary-key table's
-    /// changelog with [`create_log_scanner`](Self::create_log_scanner) instead.
-    /// Requires the ARROW log format.
+    /// Log tables only. To preserve primary-key change types when consuming a bounded
+    /// range, use [`Self::create_bounded_log_reader`]. Requires the ARROW log format.
     pub fn create_record_batch_log_scanner(self) -> Result<RecordBatchLogScanner> {
-        self.reject_limit("RecordBatchLogScanner")?;
-        validate_scan_support(&self.table_info.table_path, &self.table_info)?;
+        self.batch_log_scanner(false)
+    }
+
+    /// Reads frozen log ranges up to their exclusive stops. On primary-key tables,
+    /// each returned [`ScanBatch`] carries the row-aligned CDC change types.
+    pub async fn create_bounded_log_reader(
+        self,
+        ranges: Vec<BoundedLogReadRange>,
+    ) -> Result<RecordBatchLogReader> {
+        RecordBatchLogReader::new_from_ranges(self.batch_log_scanner(true)?, ranges).await
+    }
+
+    /// Follow a fixed set of buckets from exclusive checkpoint positions, retaining
+    /// batch change types and progress even when the source has no visible rows.
+    pub fn create_follow_log_reader(
+        self,
+        offsets: HashMap<TableBucket, i64>,
+    ) -> Result<super::FollowLogReader> {
         let admin = self.conn.get_admin()?;
-        let inner = LogScannerInner::new(
+        super::FollowLogReader::new(self.batch_log_scanner(true)?, admin, offsets)
+    }
+
+    fn batch_log_scanner(self, allow_primary_key: bool) -> Result<RecordBatchLogScanner> {
+        self.reject_limit("RecordBatchLogScanner")?;
+        self.reject_variant_fields()?;
+        validate_scan_support_inner(
+            &self.table_info.table_path,
+            &self.table_info,
+            allow_primary_key,
+        )?;
+        let admin = self.conn.get_admin()?;
+        let mut inner = LogScannerInner::new(
             &self.table_info,
             self.metadata.clone(),
             self.conn.get_connections(),
@@ -418,7 +554,19 @@ impl<'a> TableScan<'a> {
             self.fixed_schema,
             self.filter,
             admin,
+            self.conn.security_token_manager(),
         )?;
+        inner.auto_commit = self
+            .consumer_group
+            .as_ref()
+            .and_then(consumer_group::AutoCommit::from_options);
+        inner.consumer_group = self.consumer_group.map(|options| {
+            Arc::new(ConsumerGroup::new(
+                options,
+                self.conn.get_connections(),
+                self.metadata.clone(),
+            ))
+        });
         Ok(RecordBatchLogScanner {
             inner: Arc::new(inner),
         })
@@ -445,11 +593,27 @@ pub struct RecordBatchLogScanner {
     inner: Arc<LogScannerInner>,
 }
 
+#[derive(Default)]
+pub(super) struct PolledBatches {
+    pub(super) batches: Vec<ScanBatch>,
+    pub(super) consumed_up_to_offsets: HashMap<TableBucket, i64>,
+}
+
+impl PolledBatches {
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty() && self.consumed_up_to_offsets.is_empty()
+    }
+}
+
 /// Private shared implementation for both scanner types
 struct LogScannerInner {
+    consumer_group: Option<Arc<ConsumerGroup>>,
+    auto_commit: Option<consumer_group::AutoCommit>,
+    pending_offset_restore: Mutex<consumer_group::PendingOffsetRestore>,
+    offset_fetcher: Mutex<offset_fetcher::OffsetFetcher>,
     table_path: TablePath,
     table_id: TableId,
-    num_buckets: i32,
+    table_info: TableInfo,
     metadata: Arc<Metadata>,
     log_scanner_status: Arc<LogScannerStatus>,
     log_fetcher: LogFetcher,
@@ -609,15 +773,16 @@ impl LogScannerInner {
         metadata: Arc<Metadata>,
         connections: Arc<RpcClient>,
         config: &Config,
-        projected_fields: Option<Vec<usize>>,
+        projection: Option<ScanColumns>,
         fixed_schema: bool,
         filter: Option<PbPredicate>,
         admin: Arc<crate::client::admin::FlussAdmin>,
+        security_token_manager: Arc<SecurityTokenManager>,
     ) -> Result<Self> {
         let log_scanner_status = Arc::new(LogScannerStatus::new());
 
         let full_row_type = table_info.get_row_type();
-        let arrow_schema = match &projected_fields {
+        let arrow_schema = match projection.as_ref().map(|p| &p.indices) {
             Some(indices) => {
                 let projected_fields_vec: Vec<_> = indices
                     .iter()
@@ -645,9 +810,13 @@ impl LogScannerInner {
             Arc::clone(&metrics),
         );
         Ok(Self {
+            consumer_group: None,
+            auto_commit: None,
+            pending_offset_restore: Default::default(),
+            offset_fetcher: Default::default(),
             table_path: table_info.table_path.clone(),
             table_id: table_info.table_id,
-            num_buckets: table_info.get_num_buckets(),
+            table_info: table_info.clone(),
             is_partitioned_table: table_info.is_partitioned(),
             metadata: metadata.clone(),
             log_scanner_status: log_scanner_status.clone(),
@@ -657,11 +826,12 @@ impl LogScannerInner {
                 metadata,
                 log_scanner_status.clone(),
                 config,
-                projected_fields,
+                projection,
                 fixed_schema,
                 filter,
                 Arc::clone(&metrics),
                 schema_getter,
+                security_token_manager,
             )?,
             arrow_schema,
             reader_active: std::sync::atomic::AtomicBool::new(false),
@@ -687,43 +857,48 @@ impl LogScannerInner {
         Ok(())
     }
 
-    async fn poll_records(&self, timeout: Duration) -> Result<ScanRecords> {
+    async fn poll_records(self: &Arc<Self>, timeout: Duration) -> Result<ScanRecords> {
         // Pairs record_poll_start (now) with record_poll_end
         // (drop). Runs on every exit, including the cancellation path
         // where the caller drops this future.
         let _poll_guard = PollGuard::new(self);
-        let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Some(group) = &self.consumer_group {
+            group.invoke_callbacks();
+        }
+        if !self.restore_committed_offsets(deadline).await? {
+            return Ok(ScanRecords::empty());
+        }
+        self.maybe_auto_commit();
 
         loop {
             // Try to collect fetches
+            self.reset_positions_if_needed()?;
             let fetch_result = self.poll_for_fetches().await?;
 
             if !fetch_result.is_empty() {
                 // We have data, send next round of fetches and return
                 // This enables pipelining while user processes the data
-                self.log_fetcher.send_fetches().await?;
-                return Ok(ScanRecords::new(fetch_result));
+                self.log_fetcher.refresh_metadata_in_background();
+                self.log_fetcher.send_fetches_without_metadata_refresh();
+                self.record_poll_progress(fetch_result.consumed_up_to_offsets());
+                return Ok(fetch_result);
             }
 
             // No data available, check if we should wait
-            let now = Instant::now();
+            let now = tokio::time::Instant::now();
             if now >= deadline {
                 // Timeout reached, return empty result
-                return Ok(ScanRecords::new(HashMap::new()));
+                return Ok(ScanRecords::empty());
             }
 
             // Wait for buffer to become non-empty with remaining time
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
                 // Timeout while waiting
-                return Ok(ScanRecords::new(HashMap::new()));
+                return Ok(ScanRecords::empty());
             }
 
             // Buffer became non-empty, try again
@@ -844,8 +1019,7 @@ impl LogScannerInner {
             .await?;
         let _subscription_guard = self.subscription_lock.lock();
         self.check_no_active_reader()?;
-        self.log_scanner_status
-            .assign_scan_bucket(table_bucket, offset);
+        self.assign_buckets_at_offsets(HashMap::from([(table_bucket, offset)]));
         Ok(())
     }
 
@@ -906,8 +1080,7 @@ impl LogScannerInner {
             .await?;
         let _subscription_guard = self.subscription_lock.lock();
         self.check_no_active_reader()?;
-        self.log_scanner_status
-            .assign_scan_bucket(table_bucket, offset);
+        self.assign_buckets_at_offsets(HashMap::from([(table_bucket, offset)]));
         Ok(())
     }
 
@@ -956,18 +1129,10 @@ impl LogScannerInner {
             .await
     }
 
-    async fn do_subscribe_buckets(
+    async fn prepare_bucket_metadata(
         &self,
-        bucket_offsets: HashMap<TableBucket, i64>,
-        reader_is_active: bool,
+        bucket_offsets: &HashMap<TableBucket, i64>,
     ) -> Result<()> {
-        if bucket_offsets.is_empty() {
-            return Err(Error::UnexpectedError {
-                message: "Bucket offsets are empty.".to_string(),
-                source: None,
-            });
-        }
-
         if self.is_partitioned_table {
             let partition_ids: Vec<PartitionId> = bucket_offsets
                 .keys()
@@ -982,6 +1147,23 @@ impl LogScannerInner {
                 .await?;
         }
 
+        Ok(())
+    }
+
+    async fn do_subscribe_buckets(
+        &self,
+        bucket_offsets: HashMap<TableBucket, i64>,
+        reader_is_active: bool,
+    ) -> Result<()> {
+        if bucket_offsets.is_empty() {
+            return Err(Error::UnexpectedError {
+                message: "Bucket offsets are empty.".to_string(),
+                source: None,
+            });
+        }
+
+        self.prepare_bucket_metadata(&bucket_offsets).await?;
+
         let _subscription_guard = self.subscription_lock.lock();
         if reader_is_active {
             debug_assert!(
@@ -992,8 +1174,63 @@ impl LogScannerInner {
         } else {
             self.check_no_active_reader()?;
         }
-        self.log_scanner_status.assign_scan_buckets(bucket_offsets);
+        self.assign_buckets_at_offsets(bucket_offsets);
         Ok(())
+    }
+
+    fn assign_buckets_at_offsets(&self, bucket_offsets: HashMap<TableBucket, i64>) {
+        let mut assignment_version = self.log_scanner_status.assignment_version.write();
+        *assignment_version += 1;
+        self.log_fetcher
+            .log_fetch_buffer
+            .discard_buckets(|b| bucket_offsets.contains_key(b));
+        {
+            let mut resets = self.offset_fetcher.lock();
+            for (bucket, offset) in &bucket_offsets {
+                resets.forget(bucket);
+                if *offset == crate::client::LATEST_OFFSET {
+                    resets.queue(bucket.clone());
+                }
+            }
+        }
+        if let Some(group) = &self.consumer_group {
+            let mut delivered = group.delivered.lock();
+            let mut pending = self.pending_offset_restore.lock();
+            for (bucket, &offset) in &bucket_offsets {
+                pending.remove_bucket(bucket);
+                if offset >= 0 {
+                    delivered.insert(bucket.clone(), OffsetAndMetadata::new(offset));
+                } else {
+                    delivered.remove(bucket);
+                }
+            }
+        }
+        self.log_scanner_status
+            .assign_at(bucket_offsets, *assignment_version);
+    }
+
+    fn unassign_bucket(&self, bucket: &TableBucket) {
+        let _assignment = self.log_scanner_status.assignment_version.write();
+        self.log_fetcher
+            .log_fetch_buffer
+            .discard_buckets(|b| b == bucket);
+        self.offset_fetcher.lock().forget(bucket);
+        self.log_scanner_status
+            .unassign_scan_buckets(from_ref(bucket));
+        if let Some(group) = &self.consumer_group {
+            group.delivered.lock().remove(bucket);
+            self.pending_offset_restore.lock().remove_bucket(bucket);
+        }
+    }
+
+    fn record_poll_progress(&self, offsets: &HashMap<TableBucket, i64>) {
+        if let Some(group) = &self.consumer_group {
+            group.delivered.lock().extend(
+                offsets
+                    .iter()
+                    .map(|(bucket, &end)| (bucket.clone(), OffsetAndMetadata::new(end))),
+            );
+        }
     }
 
     async fn unsubscribe(&self, bucket: i32) -> Result<()> {
@@ -1008,8 +1245,7 @@ impl LogScannerInner {
             });
         }
         let table_bucket = TableBucket::new(self.table_id, bucket);
-        self.log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.unassign_bucket(&table_bucket);
         Ok(())
     }
 
@@ -1023,68 +1259,81 @@ impl LogScannerInner {
         }
         let table_bucket =
             TableBucket::new_with_partition(self.table_id, Some(partition_id), bucket);
-        self.log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.unassign_bucket(&table_bucket);
         Ok(())
     }
 
-    async fn poll_for_fetches(&self) -> Result<HashMap<TableBucket, Vec<ScanRecord>>> {
+    async fn poll_for_fetches(&self) -> Result<ScanRecords> {
         let result = self.log_fetcher.collect_fetches().await?;
         if !result.is_empty() {
             return Ok(result);
         }
 
         // send any new fetches (won't resend pending fetches).
-        self.log_fetcher.send_fetches().await?;
+        self.log_fetcher.send_fetches(None).await?;
 
         // Collect completed fetches from buffer
         self.log_fetcher.collect_fetches().await
     }
 
-    async fn poll_batches(&self, timeout: Duration) -> Result<Vec<ScanBatch>> {
+    async fn poll_batches(self: &Arc<Self>, timeout: Duration) -> Result<PolledBatches> {
         let _poll_guard = PollGuard::new(self);
-        let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Some(group) = &self.consumer_group {
+            group.invoke_callbacks();
+        }
+        if !self.restore_committed_offsets(deadline).await? {
+            return Ok(PolledBatches::default());
+        }
+        self.maybe_auto_commit();
 
         loop {
+            self.reset_positions_if_needed()?;
             let batches = self.poll_for_batches().await?;
 
             if !batches.is_empty() {
-                self.log_fetcher.send_fetches().await?;
+                // Pipeline known leaders without awaiting metadata after advancing offsets.
+                self.log_fetcher.refresh_metadata_in_background();
+                self.log_fetcher.send_fetches_without_metadata_refresh();
+                self.record_poll_progress(&batches.consumed_up_to_offsets);
                 return Ok(batches);
             }
 
-            let now = Instant::now();
+            let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Ok(Vec::new());
+                return Ok(PolledBatches::default());
             }
 
             let remaining = deadline - now;
-            let has_data = self
-                .log_fetcher
-                .log_fetch_buffer
-                .await_not_empty(remaining)
-                .await?;
+            let has_data = self.wait_for_data_or_reset(remaining).await?;
 
             if !has_data {
-                return Ok(Vec::new());
+                return Ok(PolledBatches::default());
             }
         }
     }
 
-    async fn poll_for_batches(&self) -> Result<Vec<ScanBatch>> {
+    async fn poll_for_batches(&self) -> Result<PolledBatches> {
         let result = self.log_fetcher.collect_batches().await?;
         if !result.is_empty() {
             return Ok(result);
         }
 
-        self.log_fetcher.send_fetches().await?;
+        let bounded_table = self
+            .reader_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(self.table_id);
+        self.log_fetcher.send_fetches(bounded_table).await?;
         self.log_fetcher.collect_batches().await
     }
 }
 
 // Implementation for LogScanner (records mode)
 impl LogScanner {
+    /// Poll for records, returning collected records before a later fetch error.
+    /// Changing the bucket's subscription discards its pending error.
+    ///
+    /// [`Error::LogDecodeError`] provides a verified resume offset when available.
     pub async fn poll(&self, timeout: Duration) -> Result<ScanRecords> {
         self.inner.poll_records(timeout).await
     }
@@ -1132,8 +1381,24 @@ impl LogScanner {
 
 // Implementation for RecordBatchLogScanner (batches mode)
 impl RecordBatchLogScanner {
-    /// Poll for batches with metadata (bucket and offset information).
+    /// Poll for batches with bucket and offset metadata, returning decoded batches before a later
+    /// fetch error. Changing the bucket's subscription discards its pending error.
+    ///
+    /// [`Error::LogDecodeError`] provides a verified resume offset when available.
     pub async fn poll(&self, timeout: Duration) -> Result<Vec<ScanBatch>> {
+        Ok(self.poll_with_progress(timeout).await?.batches)
+    }
+
+    pub(super) async fn poll_follow(&self) -> Result<PolledBatches> {
+        // Surface missing leaders even when another bucket keeps the fetch buffer full.
+        let fetcher = &self.inner.log_fetcher;
+        fetcher
+            .check_and_update_metadata(&fetcher.fetchable_buckets(), Some(self.table_id()))
+            .await?;
+        self.poll_with_progress(DEFAULT_POLL_TIMEOUT).await
+    }
+
+    pub(super) async fn poll_with_progress(&self, timeout: Duration) -> Result<PolledBatches> {
         self.inner.poll_batches(timeout).await
     }
 
@@ -1200,8 +1465,43 @@ impl RecordBatchLogScanner {
         self.inner.table_id
     }
 
-    pub(crate) fn num_buckets(&self) -> i32 {
-        self.inner.num_buckets
+    pub(crate) fn bucket_count(&self, partition_id: Option<PartitionId>) -> Option<i32> {
+        self.inner
+            .metadata
+            .get_cluster()
+            .bucket_count(TableOrPartition::of(
+                self.inner.table_info.table_id,
+                partition_id,
+            ))
+    }
+
+    /// Fetches the metadata of the partitions of `buckets` whose bucket count is not cached.
+    pub(crate) async fn cache_bucket_counts<'a>(
+        &self,
+        buckets: impl IntoIterator<Item = &'a TableBucket>,
+    ) -> Result<()> {
+        let cluster = self.inner.metadata.get_cluster();
+        let partition_ids: Vec<PartitionId> = buckets
+            .into_iter()
+            .filter(|bucket| {
+                bucket.table_id() == self.inner.table_info.table_id
+                    && cluster.bucket_count(bucket.table_or_partition()).is_none()
+            })
+            .filter_map(|bucket| bucket.partition_id())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if partition_ids.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .metadata
+            .update_tables_metadata(
+                &HashSet::from([&self.inner.table_path]),
+                &HashSet::new(),
+                partition_ids,
+            )
+            .await
     }
 
     /// Subscribes non-partitioned ranges while the caller holds the active
@@ -1248,6 +1548,12 @@ impl RecordBatchLogScanner {
     /// iterate per scanner at a time. This mirrors Java's
     /// `LogScannerImpl.acquire()` single-consumer guard.
     pub(crate) fn try_set_reader_active(&self) -> Result<()> {
+        // A bounded reader can trim a polled batch; its scanner position is not a delivery receipt.
+        if self.inner.consumer_group.is_some() {
+            return Err(crate::client::consumer_offsets::invalid(
+                "Use a separate scanner without a consumer group for bounded reads",
+            ));
+        }
         use std::sync::atomic::Ordering;
         let _subscription_guard = self.inner.subscription_lock.lock();
         self.inner
@@ -1286,9 +1592,7 @@ impl RecordBatchLogScanner {
             return;
         }
         let table_bucket = TableBucket::new(self.inner.table_id, bucket);
-        self.inner
-            .log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.inner.unassign_bucket(&table_bucket);
     }
 
     /// Synchronous, infallible counterpart to
@@ -1301,9 +1605,7 @@ impl RecordBatchLogScanner {
         }
         let table_bucket =
             TableBucket::new_with_partition(self.inner.table_id, Some(partition_id), bucket);
-        self.inner
-            .log_scanner_status
-            .unassign_scan_buckets(from_ref(&table_bucket));
+        self.inner.unassign_bucket(&table_bucket);
     }
 }
 
@@ -1315,12 +1617,13 @@ struct LogFetcher {
     log_scanner_status: Arc<LogScannerStatus>,
     resolver: Arc<ReadContextResolver>,
     remote_log_downloader: Arc<RemoteLogDownloader>,
-    /// Background security token manager for remote filesystem access.
-    /// Kept alive to run the background refresh task; stopped on drop.
-    #[allow(dead_code)]
-    security_token_manager: Arc<SecurityTokenManager>,
     log_fetch_buffer: Arc<LogFetchBuffer>,
     nodes_with_pending_fetch_requests: Arc<Mutex<HashSet<i32>>>,
+    /// Fetches in flight, aborted once the fetcher is dropped. A request has no deadline, so a
+    /// server that keeps the connection open without answering would otherwise keep each task,
+    /// and the connections, buffer and remote log directory it holds, alive.
+    fetch_tasks: Mutex<JoinSet<()>>,
+    metadata_refresh_task: Mutex<Option<JoinHandle<()>>>,
     /// Per-table scanner metric handles shared with the owning
     /// `LogScannerInner` and `RemoteLogDownloader`.
     metrics: Arc<ScannerMetrics>,
@@ -1335,6 +1638,7 @@ struct LogFetcher {
 }
 
 struct FetchResponseContext {
+    assignment_version: u64,
     metadata: Arc<Metadata>,
     log_fetch_buffer: Arc<LogFetchBuffer>,
     log_scanner_status: Arc<LogScannerStatus>,
@@ -1347,6 +1651,14 @@ struct FetchResponseContext {
     request_start_time: Instant,
 }
 
+impl Drop for LogFetcher {
+    fn drop(&mut self) {
+        if let Some(task) = self.metadata_refresh_task.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 impl LogFetcher {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1355,14 +1667,19 @@ impl LogFetcher {
         metadata: Arc<Metadata>,
         log_scanner_status: Arc<LogScannerStatus>,
         config: &Config,
-        projected_fields: Option<Vec<usize>>,
+        projection: Option<ScanColumns>,
         fixed_schema: bool,
         filter: Option<PbPredicate>,
         metrics: Arc<ScannerMetrics>,
         schema_getter: Arc<ClientSchemaGetter>,
+        security_token_manager: Arc<SecurityTokenManager>,
     ) -> Result<Self> {
         let full_row_type = table_info.get_row_type();
         let full_arrow_schema = to_arrow_schema(full_row_type)?;
+        let (projected_fields, variant_projection) = match projection {
+            None => (None, None),
+            Some(plan) => (Some(plan.indices), plan.variant),
+        };
         let projected_row_type = match &projected_fields {
             None => Arc::new(full_row_type.clone()),
             Some(fields) => Arc::new(RowType::new(
@@ -1398,33 +1715,25 @@ impl LogFetcher {
             remote_read_context,
             projected_fields,
         )
-        .with_schema_getter(Arc::clone(&schema_getter));
-        if fixed_schema {
+        .with_schema_getter(Arc::clone(&schema_getter))
+        .with_check_crc(config.scanner_log_check_crc);
+        resolver.variant_projection = variant_projection;
+        if fixed_schema || resolver.projected_fields().is_some() {
             resolver = resolver.with_fixed_schema(table_info.get_schema());
         }
         let resolver = Arc::new(resolver);
 
-        let tmp_dir = TempDir::with_prefix("fluss-remote-logs")?;
+        let tmp_dir = RemoteLogDirectory::new(config);
         let log_fetch_buffer = Arc::new(LogFetchBuffer::new(Arc::clone(&resolver)));
-
-        // Create security token manager for background token refresh
-        let security_token_manager =
-            Arc::new(SecurityTokenManager::new(conns.clone(), metadata.clone()));
-
-        // Subscribe to credentials updates and pass to remote log downloader
-        let credentials_rx = security_token_manager.subscribe();
 
         let remote_log_downloader = Arc::new(RemoteLogDownloader::new(
             tmp_dir,
             config.scanner_remote_log_prefetch_num,
             config.remote_file_download_thread_num,
             config.scanner_remote_log_read_concurrency,
-            credentials_rx,
+            security_token_manager,
             Arc::clone(&metrics),
         )?);
-
-        // Start the background token refresh task
-        security_token_manager.start();
 
         Ok(LogFetcher {
             conns: conns.clone(),
@@ -1434,9 +1743,10 @@ impl LogFetcher {
             log_scanner_status,
             resolver,
             remote_log_downloader,
-            security_token_manager,
             log_fetch_buffer,
             nodes_with_pending_fetch_requests: Arc::new(Mutex::new(HashSet::new())),
+            fetch_tasks: Mutex::new(JoinSet::new()),
+            metadata_refresh_task: Mutex::new(None),
             metrics,
             filter: filter.map(|predicate| (predicate, table_info.get_schema_id())),
             max_poll_records: config.scanner_log_max_poll_records,
@@ -1494,6 +1804,13 @@ impl LogFetcher {
                     "Received unknown table or bucket error in fetch for bucket {table_bucket}"
                 ),
             },
+            FlussError::InvalidBucketRouting => FetchErrorContext {
+                action: FetchErrorAction::Ignore,
+                log_level: FetchErrorLogLevel::Warn,
+                log_message: format!(
+                    "Invalid bucket routing in fetch for bucket {table_bucket}, refreshing metadata: {error_message}"
+                ),
+            },
             FlussError::LogOffsetOutOfRangeException => FetchErrorContext {
                 action: FetchErrorAction::LogOffsetOutOfRange,
                 log_level: FetchErrorLogLevel::Debug,
@@ -1532,18 +1849,11 @@ impl LogFetcher {
         }
     }
 
-    fn should_invalidate_table_meta(error: FlussError) -> bool {
-        matches!(
-            error,
-            FlussError::NotLeaderOrFollower
-                | FlussError::LeaderNotAvailableException
-                | FlussError::FencedLeaderEpochException
-                | FlussError::UnknownTableOrBucketException
-                | FlussError::InvalidCoordinatorException
-        )
-    }
-
-    async fn check_and_update_metadata(&self, table_buckets: &[TableBucket]) -> Result<()> {
+    async fn check_and_update_metadata(
+        &self,
+        table_buckets: &[TableBucket],
+        bounded_table: Option<TableId>,
+    ) -> Result<()> {
         let mut partition_ids = Vec::new();
         let mut need_update = false;
 
@@ -1560,7 +1870,10 @@ impl LogFetcher {
             }
         }
 
-        let update_result = if self.is_partitioned && !partition_ids.is_empty() {
+        if !need_update && partition_ids.is_empty() {
+            return Ok(());
+        }
+        let update_result = if self.is_partitioned {
             self.metadata
                 .update_tables_metadata(
                     &HashSet::from([&self.table_path]),
@@ -1568,14 +1881,25 @@ impl LogFetcher {
                     partition_ids,
                 )
                 .await
-        } else if need_update {
-            self.metadata.update_table_metadata(&self.table_path).await
         } else {
-            Ok(())
+            self.metadata.update_table_metadata(&self.table_path).await
         };
+        if update_result.is_ok()
+            && let Some(expected) = bounded_table
+            && self
+                .metadata
+                .get_cluster()
+                .get_table_id(&self.table_path)
+                .is_some_and(|live| live != expected)
+        {
+            return Err(Error::table_not_exist(format!(
+                "frozen table {} (id {expected}) no longer exists",
+                self.table_path
+            )));
+        }
 
         update_result.or_else(|error| {
-            if matches!(error.api_error(), Some(FlussError::PartitionNotExists)) {
+            if bounded_table.is_none() && matches!(error.api_error(), Some(FlussError::PartitionNotExists)) {
                 warn!(
                     "Received PartitionNotExists while updating scanner metadata; ignoring it: {error}"
                 );
@@ -1594,12 +1918,59 @@ impl LogFetcher {
         Ok(())
     }
 
-    /// Send fetch requests asynchronously without waiting for responses
-    async fn send_fetches(&self) -> Result<()> {
-        self.check_and_update_metadata(self.fetchable_buckets().as_slice())
-            .await?;
-        let fetch_request = self.prepare_fetch_log_requests().await;
+    fn refresh_metadata_in_background(&self) {
+        let mut task = self.metadata_refresh_task.lock();
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let missing: Vec<_> = self
+            .fetchable_buckets()
+            .into_iter()
+            .filter(|bucket| self.get_table_bucket_leader(bucket).is_none())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let partition_ids = missing
+            .iter()
+            .filter_map(TableBucket::partition_id)
+            .collect();
+        let metadata = self.metadata.clone();
+        let table_path = self.table_path.clone();
+        // Data delivery must not wait for a missing leader, but busy partitions must
+        // not prevent other partitions from discovering their new leaders.
+        *task = Some(tokio::spawn(async move {
+            if let Err(error) = metadata
+                .update_tables_metadata(
+                    &HashSet::from([&table_path]),
+                    &HashSet::new(),
+                    partition_ids,
+                )
+                .await
+            {
+                warn!("Failed to refresh scanner metadata in background: {error}");
+            }
+        }));
+    }
 
+    /// Send fetch requests asynchronously without waiting for responses
+    async fn send_fetches(&self, bounded_table: Option<TableId>) -> Result<()> {
+        self.check_and_update_metadata(self.fetchable_buckets().as_slice(), bounded_table)
+            .await?;
+        self.send_fetches_without_metadata_refresh();
+        Ok(())
+    }
+
+    // Scheduling with cached metadata cannot suspend or fail after data has been collected.
+    fn send_fetches_without_metadata_refresh(&self) {
+        let (assignment_version, fetch_request) = {
+            let assignment_version = self.log_scanner_status.assignment_version.read();
+            (*assignment_version, self.prepare_fetch_log_requests())
+        };
+
+        let mut fetch_tasks = self.fetch_tasks.lock();
+        // Reap the finished tasks so the set does not grow with every fetch.
+        while fetch_tasks.try_join_next().is_some() {}
         for (leader, fetch_request) in fetch_request {
             debug!("Adding pending request for node id {leader}");
             // Check if we already have a pending request for this node
@@ -1617,14 +1988,7 @@ impl LogFetcher {
             let nodes_with_pending = self.nodes_with_pending_fetch_requests.clone();
             let metadata = self.metadata.clone();
             let metrics = Arc::clone(&self.metrics);
-            // Spawn async task to handle the fetch request
-            // Note: These tasks are not explicitly tracked or cancelled when LogFetcher is dropped.
-            // This is acceptable because:
-            // 1. Tasks will naturally complete (network requests will return or timeout)
-            // 2. Tasks use Arc references, so resources are properly shared
-            // 3. When the program exits, tokio runtime will clean up all tasks
-            // 4. Tasks are short-lived (network I/O operations)
-            tokio::spawn(async move {
+            fetch_tasks.spawn(async move {
                 // make sure it will always remove leader from pending nodes
                 let _guard = scopeguard::guard((), |_| {
                     nodes_with_pending.lock().remove(&leader);
@@ -1671,6 +2035,7 @@ impl LogFetcher {
                 // — not tablet-server lookup or connection acquisition, which is matching Java's bebaviour
                 // Building it here also skips the allocation on the early-return error paths above.
                 let response_context = FetchResponseContext {
+                    assignment_version,
                     metadata: metadata.clone(),
                     log_fetch_buffer,
                     log_scanner_status,
@@ -1682,8 +2047,6 @@ impl LogFetcher {
                 Self::handle_fetch_response(fetch_response, response_context).await;
             });
         }
-
-        Ok(())
     }
 
     async fn handle_fetch_failure(
@@ -1701,6 +2064,7 @@ impl LogFetcher {
         context: FetchResponseContext,
     ) {
         let FetchResponseContext {
+            assignment_version,
             metadata,
             log_fetch_buffer,
             log_scanner_status,
@@ -1729,14 +2093,19 @@ impl LogFetcher {
                     bucket,
                 );
 
-                // todo: check fetch result code for per-bucket
-                let Some(fetch_offset) = log_scanner_status.get_bucket_offset(&table_bucket) else {
+                // Keep validation and enqueue atomic with a seek that clears the old buffer.
+                let _assignment = log_scanner_status.assignment_version.read();
+                let Some(status) = log_scanner_status
+                    .get_status(&table_bucket)
+                    .filter(|s| s.assignment_version <= assignment_version)
+                else {
                     debug!(
                         "Ignoring fetch log response for bucket {table_bucket} because the bucket has been unsubscribed."
                     );
                     continue;
                 };
 
+                let fetch_offset = status.offset();
                 if let Some(error_code) = fetch_log_for_bucket.error_code
                     && error_code != FlussError::None.code()
                 {
@@ -1747,7 +2116,7 @@ impl LogFetcher {
                     .into();
 
                     let error = FlussError::for_code(error_code);
-                    if Self::should_invalidate_table_meta(error) {
+                    if error.invalidates_metadata() {
                         let table_id = table_bucket.table_id();
                         let cluster = metadata.get_cluster();
                         if let Some(table_path) = cluster.get_table_path_by_id(table_id) {
@@ -1808,7 +2177,6 @@ impl LogFetcher {
                 // Check if this is a remote log fetch
                 if let Some(ref remote_log_fetch_info) = fetch_log_for_bucket.remote_log_fetch_info
                 {
-                    // Remote fs props are already set by the background SecurityTokenManager
                     let remote_fetch_info =
                         RemoteLogFetchInfo::from_proto(remote_log_fetch_info, table_bucket.clone());
 
@@ -1922,8 +2290,8 @@ impl LogFetcher {
 
     /// Collect completed fetches from buffer
     /// Reference: LogFetchCollector.collectFetch in Java
-    async fn collect_fetches(&self) -> Result<HashMap<TableBucket, Vec<ScanRecord>>> {
-        let mut result: HashMap<TableBucket, Vec<ScanRecord>> = HashMap::new();
+    async fn collect_fetches(&self) -> Result<ScanRecords> {
+        let mut result = ScanRecords::empty();
         let mut records_remaining = self.max_poll_records;
 
         let collect_result: Result<()> = {
@@ -1933,26 +2301,24 @@ impl LogFetcher {
 
                 if next_in_line.is_none() || next_in_line.as_ref().unwrap().is_consumed() {
                     // Get a new fetch from buffer
-                    if let Some(completed_fetch) = self.log_fetch_buffer.poll() {
+                    if let Some(mut completed_fetch) = self.log_fetch_buffer.poll() {
                         // Initialize the fetch if not already initialized
                         if !completed_fetch.is_initialized() {
-                            let size_in_bytes = completed_fetch.size_in_bytes();
-                            match self.initialize_fetch(completed_fetch) {
+                            match self.initialize_fetch(completed_fetch.as_mut()) {
                                 Ok(initialized) => {
-                                    self.log_fetch_buffer.set_next_in_line_fetch(initialized);
+                                    self.log_fetch_buffer.set_next_in_line_fetch(
+                                        initialized.then_some(completed_fetch),
+                                    );
                                     continue;
                                 }
-                                Err(e) => {
-                                    // Remove a completedFetch upon a parse with exception if
-                                    // (1) it contains no records, and
-                                    // (2) there are no fetched records with actual content preceding this
-                                    // exception.
-                                    if result.is_empty() && size_in_bytes == 0 {
-                                        // todo: do we need to consider it like java ?
-                                        // self.log_fetch_buffer.poll();
-                                    }
-                                    return Err(e);
+                                Err(error) if !result.is_empty() => {
+                                    completed_fetch.defer_error(error);
+                                    completed_fetch.set_initialized(None);
+                                    self.log_fetch_buffer
+                                        .set_next_in_line_fetch(Some(completed_fetch));
+                                    return Ok(result);
                                 }
+                                Err(error) => return Err(error),
                             }
                         } else {
                             self.log_fetch_buffer
@@ -1966,10 +2332,22 @@ impl LogFetcher {
                 } else {
                     // Fetch records from next_in_line
                     if let Some(mut next_fetch) = next_in_line {
+                        if !result.is_empty() && next_fetch.has_pending_error() {
+                            self.log_fetch_buffer
+                                .set_next_in_line_fetch(Some(next_fetch));
+                            return Ok(result);
+                        }
+                        let previous = next_fetch.next_fetch_offset();
                         let fetch_result = match self
                             .fetch_records_from_fetch(&mut next_fetch, records_remaining)
                         {
                             Ok(fetch_result) => fetch_result,
+                            Err(error) if !result.is_empty() => {
+                                next_fetch.defer_error(error);
+                                self.log_fetch_buffer
+                                    .set_next_in_line_fetch(Some(next_fetch));
+                                return Ok(result);
+                            }
                             Err(e) => {
                                 if !next_fetch.is_consumed() {
                                     self.log_fetch_buffer
@@ -1981,16 +2359,14 @@ impl LogFetcher {
 
                         match fetch_result {
                             FetchResult::Data(records) => {
-                                if !records.is_empty() {
-                                    let table_bucket = next_fetch.table_bucket().clone();
-                                    // Merge with existing records for this bucket
-                                    let existing = result.entry(table_bucket).or_default();
-                                    let records_count = records.len();
-                                    existing.extend(records);
-
-                                    records_remaining =
-                                        records_remaining.saturating_sub(records_count);
-                                }
+                                let end = next_fetch.next_fetch_offset();
+                                let bucket = next_fetch.table_bucket();
+                                records_remaining = records_remaining.saturating_sub(records.len());
+                                result.add_fetched(
+                                    bucket,
+                                    records,
+                                    (end > previous).then_some(end),
+                                );
                             }
                             FetchResult::SchemaRequired(schema_id) => {
                                 // Put the fetch back before awaiting. If this poll future is
@@ -2033,12 +2409,15 @@ impl LogFetcher {
         }
     }
 
-    /// Initialize a completed fetch, checking offset match and updating high watermark
-    fn initialize_fetch(
-        &self,
-        mut completed_fetch: Box<dyn CompletedFetch>,
-    ) -> Result<Option<Box<dyn CompletedFetch>>> {
+    /// Initialize a completed fetch, checking offset match and updating high watermark.
+    /// Returns false when the fetch should be discarded.
+    fn initialize_fetch(&self, completed_fetch: &mut dyn CompletedFetch) -> Result<bool> {
         if let Some(error) = completed_fetch.take_error() {
+            debug!(
+                "Failed fetch for bucket {} ({} bytes): {error}",
+                completed_fetch.table_bucket(),
+                completed_fetch.size_in_bytes()
+            );
             return Err(error);
         }
 
@@ -2056,14 +2435,14 @@ impl LogFetcher {
                 .unwrap_or(FetchErrorAction::Unexpected);
             match action {
                 FetchErrorAction::Ignore => {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 FetchErrorAction::LogOffsetOutOfRange => {
                     return Err(Error::UnexpectedError {
                         message: format!(
                             "The fetching offset {fetch_offset} is out of range: {error_message}"
                         ),
-                        source: None,
+                        source: Some(Box::new(Error::from(api_error.clone()))),
                     });
                 }
                 FetchErrorAction::Authorization => {
@@ -2094,30 +2473,29 @@ impl LogFetcher {
         }
 
         // Check if bucket is still subscribed
-        let Some(current_offset) = self.log_scanner_status.get_bucket_offset(&table_bucket) else {
+        let Some(subscription) = self.log_scanner_status.get_status(&table_bucket) else {
             warn!(
                 "Discarding stale fetch response for bucket {table_bucket:?} since the bucket has been unsubscribed"
             );
-            return Ok(None);
+            return Ok(false);
         };
 
-        // Check if offset matches
+        let current_offset = subscription.offset();
         if fetch_offset != current_offset {
             warn!(
                 "Discarding stale fetch response for bucket {table_bucket:?} since its offset {fetch_offset} does not match the expected offset {current_offset}"
             );
-            return Ok(None);
+            return Ok(false);
         }
 
         // Update high watermark
         let high_watermark = completed_fetch.high_watermark();
         if high_watermark >= 0 {
-            self.log_scanner_status
-                .update_high_watermark(&table_bucket, high_watermark);
+            subscription.set_high_watermark(high_watermark);
         }
 
-        completed_fetch.set_initialized();
-        Ok(Some(completed_fetch))
+        completed_fetch.set_initialized(Some(subscription));
+        Ok(true)
     }
 
     /// Fetch records from a completed fetch, checking offset match
@@ -2127,17 +2505,19 @@ impl LogFetcher {
         max_records: usize,
     ) -> Result<FetchResult<Vec<ScanRecord>>> {
         let table_bucket = next_in_line_fetch.table_bucket().clone();
-        let current_offset = self.log_scanner_status.get_bucket_offset(&table_bucket);
-
-        if current_offset.is_none() {
+        let Some(subscription) = self
+            .log_scanner_status
+            .get_status(&table_bucket)
+            .filter(|subscription| !next_in_line_fetch.has_stale_batch_failure(subscription))
+        else {
             warn!(
-                "Ignoring fetched records for {table_bucket:?} since the bucket has been unsubscribed"
+                "Ignoring fetched records for {table_bucket:?} since the bucket assignment changed"
             );
             next_in_line_fetch.drain();
             return Ok(FetchResult::Data(Vec::new()));
-        }
+        };
 
-        let current_offset = current_offset.unwrap();
+        let current_offset = subscription.offset();
         let fetch_offset = next_in_line_fetch.next_fetch_offset();
 
         // Check if this fetch is next in line
@@ -2147,8 +2527,7 @@ impl LogFetcher {
                 let next_fetch_offset = next_in_line_fetch.next_fetch_offset();
 
                 if next_fetch_offset > current_offset {
-                    self.log_scanner_status
-                        .update_offset(&table_bucket, next_fetch_offset);
+                    subscription.set_offset(next_fetch_offset);
                 }
 
                 if next_in_line_fetch.is_consumed() && next_in_line_fetch.records_read() > 0 {
@@ -2169,12 +2548,12 @@ impl LogFetcher {
     }
 
     /// Collect completed fetches as ScanBatches (with bucket and offset metadata)
-    async fn collect_batches(&self) -> Result<Vec<ScanBatch>> {
+    async fn collect_batches(&self) -> Result<PolledBatches> {
         // Limit memory usage with both batch count and byte size constraints.
         // Max 100 batches per poll, but also check total bytes (soft cap ~64MB).
         const MAX_BATCHES: usize = 100;
         const MAX_BYTES: usize = 64 * 1024 * 1024; // 64MB soft cap
-        let mut result: Vec<ScanBatch> = Vec::new();
+        let mut result = PolledBatches::default();
         let mut batches_remaining = MAX_BATCHES;
         let mut bytes_consumed: usize = 0;
 
@@ -2184,10 +2563,38 @@ impl LogFetcher {
 
                 match next_in_line {
                     Some(mut next_fetch) if !next_fetch.is_consumed() => {
-                        let fetch_result =
-                            self.fetch_batches_from_fetch(&mut next_fetch, batches_remaining)?;
+                        if !result.is_empty() && next_fetch.has_pending_error() {
+                            self.log_fetch_buffer
+                                .set_next_in_line_fetch(Some(next_fetch));
+                            return Ok(result);
+                        }
+                        let previous = next_fetch.next_fetch_offset();
+                        let fetch_result = match self
+                            .fetch_batches_from_fetch(&mut next_fetch, batches_remaining)
+                        {
+                            Ok(fetch_result) => fetch_result,
+                            Err(error) if !result.is_empty() => {
+                                next_fetch.defer_error(error);
+                                self.log_fetch_buffer
+                                    .set_next_in_line_fetch(Some(next_fetch));
+                                return Ok(result);
+                            }
+                            Err(error) => {
+                                if !next_fetch.is_consumed() {
+                                    self.log_fetch_buffer
+                                        .set_next_in_line_fetch(Some(next_fetch));
+                                }
+                                return Err(error);
+                            }
+                        };
                         match fetch_result {
                             FetchResult::Data(scan_batches) => {
+                                if next_fetch.next_fetch_offset() > previous {
+                                    result.consumed_up_to_offsets.insert(
+                                        next_fetch.table_bucket().clone(),
+                                        next_fetch.next_fetch_offset(),
+                                    );
+                                }
                                 let batch_count = scan_batches.len();
 
                                 if !scan_batches.is_empty() {
@@ -2198,7 +2605,7 @@ impl LogFetcher {
                                         .sum();
                                     bytes_consumed += batch_bytes;
 
-                                    result.extend(scan_batches);
+                                    result.batches.extend(scan_batches);
                                     batches_remaining =
                                         batches_remaining.saturating_sub(batch_count);
                                 }
@@ -2225,20 +2632,23 @@ impl LogFetcher {
                         }
                     }
                     _ => {
-                        if let Some(completed_fetch) = self.log_fetch_buffer.poll() {
+                        if let Some(mut completed_fetch) = self.log_fetch_buffer.poll() {
                             if !completed_fetch.is_initialized() {
-                                let size_in_bytes = completed_fetch.size_in_bytes();
-                                match self.initialize_fetch(completed_fetch) {
+                                match self.initialize_fetch(completed_fetch.as_mut()) {
                                     Ok(initialized) => {
-                                        self.log_fetch_buffer.set_next_in_line_fetch(initialized);
+                                        self.log_fetch_buffer.set_next_in_line_fetch(
+                                            initialized.then_some(completed_fetch),
+                                        );
                                         continue;
                                     }
-                                    Err(e) => {
-                                        if result.is_empty() && size_in_bytes == 0 {
-                                            continue;
-                                        }
-                                        return Err(e);
+                                    Err(error) if !result.is_empty() => {
+                                        completed_fetch.defer_error(error);
+                                        completed_fetch.set_initialized(None);
+                                        self.log_fetch_buffer
+                                            .set_next_in_line_fetch(Some(completed_fetch));
+                                        return Ok(result);
                                     }
+                                    Err(error) => return Err(error),
                                 }
                             } else {
                                 self.log_fetch_buffer
@@ -2271,35 +2681,45 @@ impl LogFetcher {
         max_batches: usize,
     ) -> Result<FetchResult<Vec<ScanBatch>>> {
         let table_bucket = next_in_line_fetch.table_bucket().clone();
-        let current_offset = self.log_scanner_status.get_bucket_offset(&table_bucket);
-
-        if current_offset.is_none() {
+        let Some(subscription) = self
+            .log_scanner_status
+            .get_status(&table_bucket)
+            .filter(|subscription| !next_in_line_fetch.has_stale_batch_failure(subscription))
+        else {
             warn!(
-                "Ignoring fetched batches for {table_bucket:?} since the bucket has been unsubscribed"
+                "Ignoring fetched batches for {table_bucket:?} since the bucket assignment changed"
             );
             next_in_line_fetch.drain();
             return Ok(FetchResult::Data(Vec::new()));
-        }
+        };
 
-        let current_offset = current_offset.unwrap();
+        let current_offset = subscription.offset();
         let fetch_offset = next_in_line_fetch.next_fetch_offset();
 
         if fetch_offset == current_offset {
             match next_in_line_fetch.fetch_batches(max_batches)? {
-                FetchResult::Data(batches_with_offsets) => {
+                FetchResult::Data(fetched_batches) => {
                     let next_fetch_offset = next_in_line_fetch.next_fetch_offset();
 
                     if next_fetch_offset > current_offset {
-                        self.log_scanner_status
-                            .update_offset(&table_bucket, next_fetch_offset);
+                        subscription.set_offset(next_fetch_offset);
                     }
 
-                    // Convert to ScanBatch with bucket info
+                    // Convert to ScanBatch with bucket and log-batch metadata.
                     Ok(FetchResult::Data(
-                        batches_with_offsets
+                        fetched_batches
                             .into_iter()
-                            .map(|(batch, base_offset)| {
-                                ScanBatch::new(table_bucket.clone(), batch, base_offset)
+                            .filter(|fetched| fetched.batch.num_rows() > 0)
+                            .map(|fetched| {
+                                let mut batch = ScanBatch::new(
+                                    table_bucket.clone(),
+                                    fetched.batch,
+                                    fetched.base_offset,
+                                )
+                                .with_commit_timestamp(fetched.commit_timestamp)
+                                .with_schema_id(fetched.schema_id);
+                                batch.change_types = fetched.change_types;
+                                batch
                             })
                             .collect(),
                     ))
@@ -2317,7 +2737,7 @@ impl LogFetcher {
         }
     }
 
-    async fn prepare_fetch_log_requests(&self) -> HashMap<i32, FetchLogRequest> {
+    fn prepare_fetch_log_requests(&self) -> HashMap<i32, FetchLogRequest> {
         let mut fetch_log_req_for_buckets = HashMap::new();
         let mut table_id = None;
         let mut ready_for_fetch_count = 0;
@@ -2357,6 +2777,10 @@ impl LogFetcher {
                             bucket_id: bucket.bucket_id(),
                             fetch_offset: offset,
                             max_fetch_bytes: self.fetch_max_bytes_for_bucket,
+                            routing_bucket_count: self
+                                .metadata
+                                .get_cluster()
+                                .bucket_count(bucket.table_or_partition()),
                         };
 
                         fetch_log_req_for_buckets
@@ -2393,6 +2817,13 @@ impl LogFetcher {
                         // The proto requires both filter fields to be set together.
                         filter_predicate: self.filter.as_ref().map(|(p, _)| p.clone()),
                         filter_schema_id: self.filter.as_ref().map(|&(_, id)| id),
+                        variant_field_projections: self
+                            .resolver
+                            .variant_projection
+                            .as_ref()
+                            .filter(|_| projection_enabled)
+                            .map(|plan| plan.hints.clone())
+                            .unwrap_or_default(),
                     };
 
                     let fetch_log_request = FetchLogRequest {
@@ -2402,6 +2833,7 @@ impl LogFetcher {
                         max_wait_ms: Some(self.fetch_wait_max_time_ms),
                         min_bytes: Some(self.fetch_min_bytes),
                         read_preference: None,
+                        read_mode: None,
                     };
                     (leader_id, fetch_log_request)
                 })
@@ -2424,6 +2856,7 @@ impl LogFetcher {
 }
 
 pub struct LogScannerStatus {
+    assignment_version: RwLock<u64>,
     bucket_status_map: Arc<RwLock<FairBucketStatusMap<BucketScanStatus>>>,
 }
 
@@ -2432,6 +2865,7 @@ impl LogScannerStatus {
     pub fn new() -> Self {
         Self {
             bucket_status_map: Arc::new(RwLock::new(FairBucketStatusMap::new())),
+            assignment_version: Default::default(),
         }
     }
 
@@ -2464,20 +2898,23 @@ impl LogScannerStatus {
     }
 
     pub fn assign_scan_buckets(&self, scan_bucket_offsets: HashMap<TableBucket, i64>) {
+        let mut assignment_version = self.assignment_version.write();
+        *assignment_version += 1;
+        self.assign_at(scan_bucket_offsets, *assignment_version);
+    }
+
+    fn assign_at(&self, offsets: HashMap<TableBucket, i64>, assignment_version: u64) {
         let mut map = self.bucket_status_map.write();
-        for (bucket, offset) in scan_bucket_offsets {
-            let status = map
-                .status_value(&bucket)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(BucketScanStatus::new(offset)));
-            status.set_offset(offset);
-            map.update(bucket, status);
+        for (bucket, offset) in offsets {
+            map.update(
+                bucket,
+                Arc::new(BucketScanStatus::new(offset, assignment_version)),
+            );
         }
     }
 
     pub fn assign_scan_bucket(&self, table_bucket: TableBucket, offset: i64) {
-        let status = Arc::new(BucketScanStatus::new(offset));
-        self.bucket_status_map.write().update(table_bucket, status);
+        self.assign_scan_buckets(HashMap::from([(table_bucket, offset)]));
     }
 
     /// Unassigns scan buckets
@@ -2495,8 +2932,8 @@ impl LogScannerStatus {
     {
         let map = self.bucket_status_map.read();
         let mut result = Vec::new();
-        map.for_each(|bucket, _| {
-            if is_available(bucket) {
+        map.for_each(|bucket, status| {
+            if status.offset() != crate::client::LATEST_OFFSET && is_available(bucket) {
                 result.push(bucket.clone());
             }
         });
@@ -2529,14 +2966,16 @@ impl Default for LogScannerStatus {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct BucketScanStatus {
+    assignment_version: u64,
     offset: RwLock<i64>,
     high_watermark: RwLock<i64>,
 }
 
 #[allow(dead_code)]
 impl BucketScanStatus {
-    pub fn new(offset: i64) -> Self {
+    fn new(offset: i64, assignment_version: u64) -> Self {
         Self {
+            assignment_version,
             offset: RwLock::new(offset),
             high_watermark: RwLock::new(0),
         }
@@ -2580,8 +3019,7 @@ fn validate_limit_scan_fixed_schema(table_info: &TableInfo, fixed_schema: bool) 
 ///
 /// When `allow_primary_key` is set, a primary-key table is accepted and its
 /// changelog is read as a CDC stream (each record carries a `ChangeType`). It is
-/// cleared for the Arrow batch path, which has no slot for per-record change
-/// types, so reading a changelog there would silently drop them.
+/// cleared for entry points whose consumers expect plain data batches.
 fn validate_scan_support_inner(
     table_path: &TablePath,
     table_info: &TableInfo,
@@ -2614,15 +3052,35 @@ mod tests {
     use crate::client::admin::FlussAdmin;
     use crate::client::metadata::Metadata;
     use crate::client::table::read_context_resolver::ReadContextResolver;
+    use crate::client::table::remote_log::{RemoteLogDownloadFuture, RemoteLogSegment};
+    use crate::cluster::{Cluster, ServerType};
     use crate::metadata::{DataTypes, PhysicalTablePath, Schema, TableInfo, TablePath};
+    use crate::metadata::{JsonSerde, TableDescriptor};
+    use crate::proto::{
+        ApiVersionsResponse, MetadataRequest, MetadataResponse, PbApiVersion, PbBucketMetadata,
+        PbPartitionMetadata, PbServerNode, PbTableMetadata, PbTablePath,
+    };
     use crate::proto::{PbFetchLogRespForBucket, PbFetchLogRespForTable};
     use crate::record::MemoryLogRecordsArrowBuilder;
+    use crate::record::{RECORDS_OFFSET, SCHEMA_ID_OFFSET};
     use crate::row::{Datum, GenericRow};
+    use crate::rpc::ApiKey;
     use crate::rpc::FlussError;
     use crate::test_utils::{
-        assert_scanner_entries_labeled, build_cluster_arc, build_table_info, test_scanner_metrics,
-        uncompressed_arrow_batch_config,
+        assert_scanner_entries_labeled, build_cluster_arc, build_cluster_arc_with_port,
+        build_table_info, test_scanner_metrics, uncompressed_arrow_batch_config, update_crc,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use futures::FutureExt;
+
+    fn test_token_manager(metadata: &Arc<Metadata>) -> Arc<SecurityTokenManager> {
+        Arc::new(SecurityTokenManager::new(
+            Arc::new(RpcClient::new()),
+            Arc::clone(metadata),
+        ))
+    }
 
     fn test_admin(metadata: &Arc<Metadata>) -> Arc<FlussAdmin> {
         Arc::new(FlussAdmin::new(
@@ -2664,18 +3122,417 @@ mod tests {
     }
 
     fn build_records(table_info: &TableInfo, table_path: Arc<TablePath>) -> Result<Vec<u8>> {
+        build_records_with_rows(table_info, table_path, 1)
+    }
+
+    fn build_records_with_rows(
+        table_info: &TableInfo,
+        table_path: Arc<TablePath>,
+        rows: i32,
+    ) -> Result<Vec<u8>> {
         let mut builder = MemoryLogRecordsArrowBuilder::new(
             uncompressed_arrow_batch_config(1, table_info.get_row_type(), usize::MAX),
             false,
         )?;
         let physical_table_path = Arc::new(PhysicalTablePath::of(table_path));
-        let row = GenericRow {
-            values: vec![Datum::Int32(1)],
-        };
-        let record =
-            WriteRecord::for_append(Arc::new(table_info.clone()), physical_table_path, 1, &row);
-        builder.append(&record)?;
+        let table_info = Arc::new(table_info.clone());
+        for value in 1..=rows {
+            let row = GenericRow {
+                values: vec![Datum::Int32(value)],
+            };
+            let record =
+                WriteRecord::for_append(table_info.clone(), physical_table_path.clone(), 1, &row);
+            builder.append(&record)?;
+        }
         builder.build()
+    }
+
+    #[test]
+    fn binding_projection_preserves_literal_column_metadata() -> Result<()> {
+        let path = TablePath::new("db", "mixed");
+        let schema = Schema::builder()
+            .column("v", DataTypes::variant())
+            .column("v:x", DataTypes::int())
+            .with_comment("literal")
+            .build()?;
+        let descriptor = TableDescriptor::builder()
+            .schema(schema.clone())
+            .distributed_by(Some(1), vec![])
+            .build()?;
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&path, 1, 1)));
+        let conn = FlussConnection::new_for_test(metadata.clone());
+        let info = TableInfo::of(path, 1, 1, descriptor, 0, 0);
+        let scan = TableScan::new(&conn, info, metadata).project_fields(&[
+            ScanProjection::variant_field("v", "x"),
+            ScanProjection::column("v:x"),
+        ])?;
+        let columns = bindings::projected_columns(&scan);
+        assert_eq!(columns[0].id(), crate::metadata::UNKNOWN_COLUMN_ID);
+        assert_eq!(columns[1], schema.columns()[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn table_scan_validates_projection_indices_and_names() -> Result<()> {
+        use crate::metadata::DataField;
+        use crate::test_utils::build_table_info_with_columns;
+
+        let path = TablePath::new("db", "projection");
+        let info = build_table_info_with_columns(
+            path.clone(),
+            1,
+            1,
+            vec![
+                DataField::new("id", DataTypes::int(), None),
+                DataField::new("name", DataTypes::string(), None),
+            ],
+        );
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&path, 1, 1)));
+        let conn = FlussConnection::new_for_test(metadata.clone());
+        let scan = || TableScan::new(&conn, info.clone(), metadata.clone());
+        for (indices, message) in [
+            (vec![], "Column indices cannot be empty"),
+            (vec![2], "Column index 2 out of range"),
+            (vec![0, 0], "Duplicate column index: 0"),
+            (vec![1, 0, 1], "Duplicate column index: 1"),
+        ] {
+            assert!(
+                matches!(scan().project(&indices), Err(Error::IllegalArgument { message: actual }) if actual.contains(message))
+            );
+        }
+        for (names, message) in [
+            (vec![], "Column names cannot be empty"),
+            (vec!["missing"], "Column 'missing' not found"),
+            (vec!["id", "id"], "Duplicate column name: 'id'"),
+            (vec!["name", "name"], "Duplicate column name: 'name'"),
+            (vec!["name", "id", "name"], "Duplicate column name: 'name'"),
+            (vec!["id", "id", "missing"], "Column 'missing' not found"),
+        ] {
+            assert!(
+                matches!(scan().project_by_name(&names), Err(Error::IllegalArgument { message: actual }) if actual == message)
+            );
+        }
+        for projected in [
+            scan().project(&[1, 0])?,
+            scan().project_by_name(&["name", "id"])?,
+        ] {
+            assert_eq!(
+                projected
+                    .projected_fields
+                    .as_ref()
+                    .map(|p| p.indices.clone()),
+                Some(vec![1, 0])
+            );
+            let projected = projected.project(&[0])?;
+            assert_eq!(
+                projected
+                    .projected_fields
+                    .as_ref()
+                    .map(|p| p.indices.clone()),
+                Some(vec![0])
+            );
+            assert_eq!(
+                projected
+                    .project_by_name(&["name", "id"])?
+                    .projected_fields
+                    .map(|p| p.indices),
+                Some(vec![1, 0])
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_polls_deliver_invalid_projection_errors() -> Result<()> {
+        for batch_mode in [false, true] {
+            for preceding_data in [false, true] {
+                let (inner, _, data) = scanner_fixture(true)?;
+                let bucket = TableBucket::new(1, 0);
+                let error_bucket = TableBucket::new(1, 1);
+                let status = &inner.log_scanner_status;
+                status.assign_scan_bucket(bucket.clone(), 0);
+                status.assign_scan_bucket(error_bucket.clone(), 0);
+                if preceding_data {
+                    inner.log_fetcher.log_fetch_buffer.add(memory_fetch(
+                        &inner.log_fetcher,
+                        bucket,
+                        data,
+                        0,
+                    ));
+                }
+                let mut response = filtered_response(None, None);
+                let error = &mut response.tables_resp[0].buckets_resp[0];
+                error.bucket_id = 1;
+                error.error_code = Some(FlussError::InvalidColumnProjection.code());
+                error.error_message = Some(
+                    "The projection indexes should not contain duplicated fields, but is [0, 0]"
+                        .into(),
+                );
+                LogFetcher::handle_fetch_response(
+                    response,
+                    test_response_context(&inner.log_fetcher, &inner.metadata),
+                )
+                .await;
+                if preceding_data {
+                    assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+                }
+                let error = poll_test_offsets(&inner, batch_mode).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("InvalidColumnProjection"),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("duplicated fields"), "{error}");
+                assert_eq!(status.get_bucket_offset(&error_bucket), Some(0));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_remote_projection_records_in_both_schema_modes() -> Result<()> {
+        check_poll_remote_projection(false).await
+    }
+
+    #[tokio::test]
+    async fn poll_remote_projection_batches_in_both_schema_modes() -> Result<()> {
+        check_poll_remote_projection(true).await
+    }
+
+    async fn check_poll_remote_projection(batch_mode: bool) -> Result<()> {
+        for compression in ["NONE", "LZ4_FRAME", "ZSTD"] {
+            for fields in [
+                vec![1, 0],
+                vec![0, 1],
+                vec![2, 1, 0],
+                vec![0],
+                vec![1],
+                vec![2],
+                vec![0, 1, 2],
+            ] {
+                for check_crc in [false, true] {
+                    check_poll_remote_projection_case(batch_mode, &fields, compression, check_crc)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_poll_remote_projection_case(
+        batch_mode: bool,
+        fields: &[usize],
+        compression: &str,
+        check_crc: bool,
+    ) -> Result<()> {
+        use crate::metadata::DataField;
+        use crate::row::DataGetters;
+        use crate::test_utils::build_table_info_with_columns;
+        use arrow::array::{Array, Int32Array, StringArray};
+
+        let table_path = TablePath::new("db", "projected_history");
+        let source = build_table_info_with_columns(
+            table_path.clone(),
+            1,
+            1,
+            vec![
+                DataField::new("id", DataTypes::int(), None),
+                DataField::new("name", DataTypes::string(), None),
+            ],
+        );
+        let mut target = build_table_info_with_columns(
+            table_path.clone(),
+            1,
+            2,
+            vec![
+                DataField::new("id", DataTypes::int(), None),
+                DataField::new("name", DataTypes::string(), None),
+                DataField::new("added", DataTypes::string(), None),
+            ],
+        );
+        target.schema_id = 2;
+        let mut config = uncompressed_arrow_batch_config(1, source.get_row_type(), usize::MAX);
+        config.compression = crate::compression::ArrowCompressionInfo::from_conf(
+            &std::collections::HashMap::from([(
+                "table.log.arrow.compression.type".to_string(),
+                compression.to_string(),
+            )]),
+        )?;
+        let mut builder = MemoryLogRecordsArrowBuilder::new(config, false)?;
+        // The uncompressed batch exceeds 64 KiB, while both compressed batches fit below it.
+        let name_value = "alice".repeat(16 * 1024);
+        for name in [Some(name_value.as_str()), None] {
+            let mut row = GenericRow::new(2);
+            row.set_field(0, 7_i32);
+            if let Some(name) = name {
+                row.set_field(1, name);
+            }
+            builder.append(&WriteRecord::for_append(
+                Arc::new(source.clone()),
+                Arc::new(PhysicalTablePath::of(Arc::new(table_path.clone()))),
+                1,
+                &row,
+            ))?;
+        }
+        let data = builder.build()?;
+        for fixed_schema in [false, true] {
+            let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 1)));
+            let conn = FlussConnection::new_for_test(metadata.clone());
+            let scan = TableScan::new(&conn, target.clone(), metadata.clone())
+                .with_fixed_schema(fixed_schema);
+            let scan = if fixed_schema {
+                scan.project(fields)?
+            } else {
+                let names: Vec<_> = fields
+                    .iter()
+                    .map(|&index| target.get_row_type().fields()[index].name())
+                    .collect();
+                scan.project_by_name(&names)?
+            };
+            let mut inner = if batch_mode {
+                scan.create_record_batch_log_scanner()?.inner
+            } else {
+                scan.create_log_scanner()?.inner
+            };
+            assert_eq!(inner.log_fetcher.resolver.projected_fields(), Some(fields));
+            // Seed the historical schema cache so the real asynchronous schema-resolution path
+            // runs without a coordinator RPC. The resolver starts with only the target context.
+            Arc::get_mut(&mut inner).unwrap().log_fetcher = LogFetcher::new(
+                target.clone(),
+                Arc::new(RpcClient::new()),
+                Arc::clone(&metadata),
+                Arc::clone(&inner.log_scanner_status),
+                &Config {
+                    scanner_log_check_crc: check_crc,
+                    ..Config::default()
+                },
+                Some(super::ScanColumns {
+                    indices: fields.to_vec(),
+                    variant: None,
+                }),
+                fixed_schema,
+                None,
+                test_scanner_metrics(&table_path),
+                test_schema_getter(&source, &metadata),
+                conn.security_token_manager(),
+            )?;
+            let fetcher = &inner.log_fetcher;
+            assert!(fetcher.resolver.resolve(1, true).is_none());
+            let bucket = TableBucket::new(1, 0);
+            inner
+                .log_scanner_status
+                .assign_scan_bucket(bucket.clone(), 0);
+            // Prevent speculative network fetches after returning the supplied file-backed data.
+            fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("remote.log");
+            // Damage only an unselected string buffer. Checked reads must reject even
+            // this corruption before resolving the historical schema.
+            let corrupt_unselected = fixed_schema && compression == "NONE" && fields == [0];
+            if corrupt_unselected {
+                let mut damaged = data.clone();
+                let offset = damaged
+                    .windows(5)
+                    .position(|bytes| bytes == b"alice")
+                    .unwrap();
+                damaged[offset] ^= 1;
+                std::fs::write(&path, damaged)?;
+            } else {
+                std::fs::write(&path, &data)?;
+            }
+            let logs = LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path)?;
+            let read_count = logs.file_bytes_read();
+            let completed = DefaultCompletedFetch::new(
+                bucket.clone(),
+                logs,
+                data.len(),
+                Arc::clone(&fetcher.resolver),
+                true,
+                0,
+                2,
+            );
+            fetcher.log_fetch_buffer.add(Box::new(completed));
+            if corrupt_unselected && check_crc {
+                let error = poll_test_offsets(&inner, batch_mode).await.unwrap_err();
+                assert!(error.to_string().contains("stored crc"), "{error}");
+                assert!(fetcher.resolver.resolve(1, true).is_none());
+                assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(0));
+                continue;
+            }
+            if batch_mode {
+                let scanner = RecordBatchLogScanner {
+                    inner: Arc::clone(&inner),
+                };
+                let batches = scanner.poll(Duration::ZERO).await?;
+                assert_eq!(batches.len(), 1);
+                let batch = batches[0].batch();
+                assert_eq!(
+                    batch.schema(),
+                    to_arrow_schema(&target.get_row_type().project(fields)?)?
+                );
+                assert_eq!(batch.num_rows(), 2);
+                for (column, field) in fields.iter().enumerate() {
+                    match field {
+                        0 => {
+                            let ids = batch
+                                .column(column)
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap();
+                            assert_eq!(ids.values().as_ref(), &[7, 7]);
+                        }
+                        1 => {
+                            let names = batch
+                                .column(column)
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .unwrap();
+                            assert_eq!(names.value(0), name_value);
+                            assert!(names.is_null(1));
+                        }
+                        2 => assert_eq!(batch.column(column).null_count(), 2),
+                        _ => unreachable!(),
+                    }
+                }
+                assert!(scanner.poll(Duration::ZERO).await?.is_empty());
+            } else {
+                let scanner = LogScanner {
+                    inner: Arc::clone(&inner),
+                };
+                let records = scanner.poll(Duration::ZERO).await?;
+                let records = records.records(&bucket);
+                assert_eq!(records.len(), 2);
+                for (index, record) in records.iter().enumerate() {
+                    assert_eq!(record.offset(), index as i64);
+                    for (column, field) in fields.iter().enumerate() {
+                        match field {
+                            0 => assert_eq!(record.row.get_int(column)?, 7),
+                            1 => {
+                                assert_eq!(record.row.is_null_at(column)?, index == 1);
+                                if index == 0 {
+                                    assert_eq!(record.row.get_string(column)?, name_value);
+                                }
+                            }
+                            2 => assert!(record.row.is_null_at(column)?),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                assert!(scanner.poll(Duration::ZERO).await?.is_empty());
+            }
+            let bytes_read = read_count.load(std::sync::atomic::Ordering::Relaxed);
+            if check_crc || compression != "NONE" {
+                assert!(bytes_read >= data.len());
+            } else if !fields.contains(&1) {
+                assert!(
+                    bytes_read < data.len() / 2,
+                    "read {bytes_read} of {} bytes",
+                    data.len()
+                );
+            }
+            assert!(fetcher.resolver.resolve(1, true).is_some());
+            assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2711,6 +3568,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -2731,8 +3589,1470 @@ mod tests {
         fetcher.log_fetch_buffer.add(Box::new(completed));
 
         let fetched = fetcher.collect_fetches().await?;
-        assert_eq!(fetched.get(&bucket).unwrap().len(), 1);
+        assert_eq!(fetched.records_by_buckets().get(&bucket).unwrap().len(), 1);
         assert_eq!(status.get_bucket_offset(&bucket), Some(1));
+        Ok(())
+    }
+
+    pub(super) fn scanner_fixture(
+        known_leader: bool,
+    ) -> Result<(Arc<LogScannerInner>, TableInfo, Vec<u8>)> {
+        let path = TablePath::new("db", "tbl");
+        let info = build_table_info(path.clone(), 1, 1);
+        let cluster = if known_leader {
+            build_cluster_arc(&path, 1, 1)
+        } else {
+            Default::default()
+        };
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let inner = Arc::new(LogScannerInner::new(
+            &info,
+            metadata.clone(),
+            Arc::new(RpcClient::new()),
+            &Config::default(),
+            None,
+            false,
+            None,
+            test_admin(&metadata),
+            test_token_manager(&metadata),
+        )?);
+        let data = build_records(&info, Arc::new(path))?;
+        Ok((inner, info, data))
+    }
+
+    fn memory_fetch(
+        fetcher: &LogFetcher,
+        bucket: TableBucket,
+        bytes: Vec<u8>,
+        offset: i64,
+    ) -> Box<dyn CompletedFetch> {
+        let size = bytes.len();
+        Box::new(DefaultCompletedFetch::new(
+            bucket,
+            LogRecordsBatches::new(bytes),
+            size,
+            fetcher.resolver.clone(),
+            false,
+            offset,
+            0,
+        ))
+    }
+
+    #[derive(Clone, Copy)]
+    enum SubscriptionReset {
+        NextOffset,
+        SubscribeSameOffset,
+        Unsubscribe,
+        SubscribeBucketsSameOffset,
+    }
+
+    async fn change_subscription(
+        inner: &Arc<LogScannerInner>,
+        batch_mode: bool,
+        offset: Option<i64>,
+        use_subscribe_buckets: bool,
+    ) -> Result<()> {
+        if batch_mode {
+            let scanner = RecordBatchLogScanner {
+                inner: inner.clone(),
+            };
+            match (offset, use_subscribe_buckets) {
+                (Some(offset), true) => {
+                    scanner
+                        .subscribe_buckets(&HashMap::from([(0, offset)]))
+                        .await
+                }
+                (Some(offset), false) => scanner.subscribe(0, offset).await,
+                (None, _) => scanner.unsubscribe(0).await,
+            }
+        } else {
+            let scanner = LogScanner {
+                inner: inner.clone(),
+            };
+            match (offset, use_subscribe_buckets) {
+                (Some(offset), true) => {
+                    scanner
+                        .subscribe_buckets(&HashMap::from([(0, offset)]))
+                        .await
+                }
+                (Some(offset), false) => scanner.subscribe(0, offset).await,
+                (None, _) => scanner.unsubscribe(0).await,
+            }
+        }
+    }
+
+    async fn poll_test_offsets(inner: &Arc<LogScannerInner>, batch_mode: bool) -> Result<Vec<i64>> {
+        if batch_mode {
+            let scanner = RecordBatchLogScanner {
+                inner: inner.clone(),
+            };
+            let batches = scanner.poll(Duration::ZERO).await?;
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.bucket() == &TableBucket::new(1, 0))
+            );
+            Ok(batches
+                .iter()
+                .flat_map(|b| b.base_offset()..b.base_offset() + b.batch().num_rows() as i64)
+                .collect())
+        } else {
+            let scanner = LogScanner {
+                inner: inner.clone(),
+            };
+            Ok(scanner
+                .poll(Duration::ZERO)
+                .await?
+                .records(&TableBucket::new(1, 0))
+                .iter()
+                .map(|r| r.offset())
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn seek_discards_buffered_offset_error() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(true)?;
+        let bucket = TableBucket::new(1, 0);
+        change_subscription(&inner, false, Some(8), false).await?;
+        let error = FlussError::LogOffsetOutOfRangeException;
+        inner.log_fetcher.log_fetch_buffer.add_api_error(
+            bucket.clone(),
+            error.to_api_error(None),
+            LogFetcher::describe_fetch_error(error, &bucket, 8, "expired"),
+            8,
+        );
+        change_subscription(&inner, false, Some(20), false).await?;
+        assert!(inner.log_fetcher.collect_fetches().await?.is_empty());
+        assert_eq!(
+            inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(20)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_decode_errors_are_cached_until_seek() -> Result<()> {
+        let table_path = TablePath::new("db", "tbl");
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 1)));
+        for (fields, payload_len) in [
+            (None, 8),
+            (Some(vec![0, 1]), 8),
+            (Some(vec![0]), 8),
+            (Some(vec![0]), 64 * 1024),
+        ] {
+            let (row_type, data) =
+                crate::test_utils::build_append_only_batch(&[(7, &"x".repeat(payload_len))]);
+            let table_info = crate::test_utils::build_table_info_with_columns(
+                table_path.clone(),
+                1,
+                1,
+                row_type.fields().clone(),
+            );
+            let mut bad = data.clone();
+            bad[..8].copy_from_slice(&1_i64.to_le_bytes());
+            // Keep the file complete, but declare a body one byte shorter than its last buffer.
+            let metadata_start = RECORDS_OFFSET + 8;
+            let message = arrow::ipc::root_as_message(&bad[metadata_start..]).unwrap();
+            let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
+            let last = buffers.get(buffers.len() - 1);
+            let body_length = last.offset() + last.length() - 1;
+            let slot = message
+                ._tab
+                .vtable()
+                .get(arrow::ipc::Message::VT_BODYLENGTH);
+            let offset = metadata_start + message._tab.loc() + usize::from(slot);
+            bad[offset..offset + 8].copy_from_slice(&body_length.to_le_bytes());
+            let file_data = [data.as_slice(), bad.as_slice()].concat();
+            for batch_mode in [false, true] {
+                let inner = Arc::new(LogScannerInner::new(
+                    &table_info,
+                    metadata.clone(),
+                    Arc::new(RpcClient::new()),
+                    &Config {
+                        scanner_log_check_crc: false,
+                        ..Config::default()
+                    },
+                    fields.clone().map(|indices| super::ScanColumns {
+                        indices,
+                        variant: None,
+                    }),
+                    false,
+                    None,
+                    test_admin(&metadata),
+                    test_token_manager(&metadata),
+                )?);
+                let fetcher = &inner.log_fetcher;
+                let bucket = TableBucket::new(1, 0);
+                inner
+                    .log_scanner_status
+                    .assign_scan_bucket(bucket.clone(), 0);
+                fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
+                let directory = tempfile::tempdir()?;
+                let add = |bytes: &[u8], offset| -> Result<_> {
+                    let path = directory.path().join(format!("{offset}.log"));
+                    std::fs::write(&path, bytes)?;
+                    let logs =
+                        LogRecordsBatches::from_file(std::fs::File::open(&path)?, 0, path.clone())?;
+                    let bytes_read = logs.file_bytes_read();
+                    fetcher
+                        .log_fetch_buffer
+                        .add(Box::new(DefaultCompletedFetch::new(
+                            bucket.clone(),
+                            logs,
+                            bytes.len(),
+                            fetcher.resolver.clone(),
+                            true,
+                            offset,
+                            0,
+                        )));
+                    Ok((path, bytes_read))
+                };
+                let (path, bytes_read) = add(&file_data, 0)?;
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+                let error = poll_test_offsets(&inner, batch_mode).await.unwrap_err();
+                assert!(
+                    matches!(error, Error::LogDecodeError { offset: 1, .. }),
+                    "{error}"
+                );
+                let error = error.to_string();
+                assert!(error.contains("Invalid Arrow IPC buffer range"), "{error}");
+                let bytes_at_error = bytes_read.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(bytes_at_error > 0);
+                for _ in 0..3 {
+                    assert_eq!(
+                        poll_test_offsets(&inner, batch_mode)
+                            .now_or_never()
+                            .unwrap()
+                            .unwrap_err()
+                            .to_string(),
+                        error
+                    );
+                    assert_eq!(
+                        bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+                        bytes_at_error
+                    );
+                    assert!(path.exists());
+                    assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
+                }
+                change_subscription(&inner, batch_mode, Some(2), false).await?;
+                let mut recovery = data.clone();
+                recovery[..8].copy_from_slice(&2_i64.to_le_bytes());
+                add(&recovery, 2)?;
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![2]);
+                assert!(!path.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_polls_retain_decode_errors_until_the_subscription_changes() -> Result<()> {
+        for batch_mode in [false, true] {
+            for reset in [
+                SubscriptionReset::NextOffset,
+                SubscriptionReset::SubscribeSameOffset,
+                SubscriptionReset::Unsubscribe,
+                SubscriptionReset::SubscribeBucketsSameOffset,
+            ] {
+                let (inner, table_info, first) = scanner_fixture(true)?;
+                let fetcher = &inner.log_fetcher;
+                let status = &inner.log_scanner_status;
+                let bucket = TableBucket::new(1, 0);
+                status.assign_scan_bucket(bucket.clone(), 0);
+
+                const FAILED_OFFSET: i64 = 1;
+                const FAILED_ROWS: i32 = 3;
+                const RECOVERY_OFFSET: i64 = FAILED_OFFSET + FAILED_ROWS as i64;
+                let mut bad = build_records_with_rows(
+                    &table_info,
+                    Arc::new(table_info.get_table_path().clone()),
+                    FAILED_ROWS,
+                )?;
+                bad[..8].copy_from_slice(&FAILED_OFFSET.to_le_bytes());
+                bad[RECORDS_OFFSET..].fill(0);
+                update_crc(&mut bad);
+                let mut recovery = first.clone();
+                recovery[..8].copy_from_slice(&RECOVERY_OFFSET.to_le_bytes());
+                let data = [first, bad, recovery.clone()].concat();
+                let size = data.len();
+
+                let directory = tempfile::tempdir()?;
+                let failed_file = directory.path().join("failed.log");
+                let records = if batch_mode {
+                    std::fs::write(&failed_file, &data)?;
+                    LogRecordsBatches::from_file(
+                        std::fs::File::open(&failed_file)?,
+                        0,
+                        failed_file.clone(),
+                    )?
+                } else {
+                    LogRecordsBatches::new(data)
+                };
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::new(
+                        bucket.clone(),
+                        records,
+                        size,
+                        test_resolver(&table_info),
+                        batch_mode,
+                        0,
+                        0,
+                    )));
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+
+                let mut recovery_offset = None;
+                for _ in 0..2 {
+                    let error = poll_test_offsets(&inner, batch_mode)
+                        .now_or_never()
+                        .expect("cached error must not await I/O")
+                        .unwrap_err();
+                    let Error::LogDecodeError {
+                        table_bucket,
+                        offset,
+                        next_offset,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected LogDecodeError, got {error:?}");
+                    };
+                    assert_eq!(table_bucket, bucket);
+                    assert_eq!(offset, FAILED_OFFSET);
+                    assert_eq!(next_offset, Some(RECOVERY_OFFSET));
+                    assert_eq!(status.get_bucket_offset(&bucket), Some(FAILED_OFFSET));
+                    assert!(fetcher.fetchable_buckets().is_empty());
+                    recovery_offset = next_offset;
+                }
+                let (resume_offset, use_subscribe_buckets) = match reset {
+                    SubscriptionReset::NextOffset => {
+                        (recovery_offset.expect("next offset of failed batch"), false)
+                    }
+                    SubscriptionReset::SubscribeSameOffset => (FAILED_OFFSET, false),
+                    SubscriptionReset::Unsubscribe => {
+                        change_subscription(&inner, batch_mode, None, false).await?;
+                        (FAILED_OFFSET, false)
+                    }
+                    SubscriptionReset::SubscribeBucketsSameOffset => (FAILED_OFFSET, true),
+                };
+
+                change_subscription(
+                    &inner,
+                    batch_mode,
+                    Some(resume_offset),
+                    use_subscribe_buckets,
+                )
+                .await?;
+                recovery[..8].copy_from_slice(&resume_offset.to_le_bytes());
+                let size = recovery.len();
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::new(
+                        bucket.clone(),
+                        LogRecordsBatches::new(recovery),
+                        size,
+                        test_resolver(&table_info),
+                        false,
+                        resume_offset,
+                        0,
+                    )));
+                assert_eq!(
+                    poll_test_offsets(&inner, batch_mode).await?,
+                    vec![resume_offset]
+                );
+                assert_eq!(status.get_bucket_offset(&bucket), Some(resume_offset + 1));
+                if batch_mode {
+                    assert!(!failed_file.exists());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_polls_retry_temporary_fetch_errors_at_the_same_offset() -> Result<()> {
+        for batch_mode in [false, true] {
+            for preceding_data in [false, true] {
+                let (inner, table_info, data) = scanner_fixture(true)?;
+                let fetcher = &inner.log_fetcher;
+                let status = &inner.log_scanner_status;
+                let bucket = TableBucket::new(1, 0);
+                status.assign_scan_bucket(bucket.clone(), 0);
+
+                let add = |bytes, offset| {
+                    fetcher.log_fetch_buffer.add(memory_fetch(
+                        fetcher,
+                        bucket.clone(),
+                        bytes,
+                        offset,
+                    ));
+                };
+                if preceding_data {
+                    add(data.clone(), 0);
+                }
+                let offset = i64::from(preceding_data);
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::from_error(
+                        bucket.clone(),
+                        Error::UnexpectedError {
+                            message: "temporary download failure".to_string(),
+                            source: None,
+                        },
+                        offset,
+                        test_resolver(&table_info),
+                    )));
+                if preceding_data {
+                    assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+                }
+                assert!(
+                    poll_test_offsets(&inner, batch_mode)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("temporary download failure")
+                );
+                assert_eq!(status.get_bucket_offset(&bucket), Some(offset));
+                assert_eq!(fetcher.fetchable_buckets(), vec![bucket.clone()]);
+                // No await: observe scheduling before the background RPC can run.
+                assert!(
+                    poll_test_offsets(&inner, batch_mode)
+                        .now_or_never()
+                        .unwrap()?
+                        .is_empty()
+                );
+                assert!(
+                    fetcher
+                        .nodes_with_pending_fetch_requests
+                        .lock()
+                        .contains(&1)
+                );
+                let mut recovery = data;
+                recovery[..8].copy_from_slice(&offset.to_le_bytes());
+                add(recovery, offset);
+                assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![offset]);
+                assert_eq!(status.get_bucket_offset(&bucket), Some(offset + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the next request frame and returns its API key, or `None` once the client closes the
+    /// connection.
+    async fn read_any_rpc(stream: &mut tokio::net::TcpStream) -> Option<(ApiKey, Vec<u8>)> {
+        let len = stream.read_u32().await.ok()? as usize;
+        assert!((8..=1024 * 1024).contains(&len));
+        let mut request = vec![0; len];
+        stream.read_exact(&mut request).await.ok()?;
+        let api = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+        Some((api, request))
+    }
+
+    async fn read_scanner_rpc(stream: &mut tokio::net::TcpStream, api: ApiKey) -> Vec<u8> {
+        let (received, request) = read_any_rpc(stream).await.unwrap();
+        assert_eq!(received, api);
+        request
+    }
+
+    async fn reply_scanner_rpc(
+        stream: &mut tokio::net::TcpStream,
+        request: &[u8],
+        response: impl Message,
+        error: bool,
+    ) {
+        let mut reply = vec![u8::from(error)];
+        reply.extend_from_slice(&request[4..8]);
+        response.encode(&mut reply).unwrap();
+        stream.write_u32(reply.len() as u32).await.unwrap();
+        stream.write_all(&reply).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scanners_share_credentials_and_start_the_manager_on_remote_download() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let response = MetadataResponse {
+            tablet_servers: vec![PbServerNode {
+                node_id: 1,
+                host: "127.0.0.1".into(),
+                port: i32::from(listener.local_addr()?.port()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cluster = Arc::new(Cluster::from_metadata_response(response, None)?);
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let table_info = build_table_info(TablePath::new("db", "tbl"), 1, 1);
+        let conn = FlussConnection::new_for_test(metadata.clone());
+        let manager = conn.security_token_manager();
+        let scan = || TableScan::new(&conn, table_info.clone(), metadata.clone());
+        let record_scanner = scan().create_log_scanner()?;
+        let batch_scanner = scan().create_record_batch_log_scanner()?;
+        assert!(!manager.is_started());
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let segment = RemoteLogSegment {
+            segment_id: "segment".into(),
+            table_bucket: TableBucket::new(1, 0),
+            start_offset: 0,
+            end_offset: 1,
+            size_in_bytes: 1,
+            max_timestamp: 0,
+        };
+        let request_download = |scanner: &LogScannerInner| {
+            let download = scanner
+                .log_fetcher
+                .remote_log_downloader
+                .request_remote_log("", &segment);
+            let (done, completed) = tokio::sync::oneshot::channel();
+            let done = Mutex::new(Some(done));
+            download.on_complete(move || {
+                if let Some(done) = done.lock().take() {
+                    let _ = done.send(());
+                }
+            });
+            (download, completed)
+        };
+        let (record_download, record_done) = request_download(&record_scanner.inner);
+        let (batch_download, batch_done) = request_download(&batch_scanner.inner);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake = read_scanner_rpc(&mut stream, ApiKey::ApiVersion).await;
+            let versions = ApiVersionsResponse {
+                api_versions: vec![PbApiVersion {
+                    api_key: i32::from(i16::from(token_api)),
+                    min_version: 0,
+                    max_version: 0,
+                }],
+                server_type: Some(ServerType::TabletServer.to_type_id()),
+            };
+            reply_scanner_rpc(&mut stream, &handshake, versions, false).await;
+            let request = read_scanner_rpc(&mut stream, token_api).await;
+            reply_scanner_rpc(
+                &mut stream,
+                &request,
+                crate::proto::ErrorResponse {
+                    error_code: FlussError::SecurityTokenException.code(),
+                    error_message: Some("test token failure".into()),
+                },
+                true,
+            )
+            .await;
+
+            // A single token response must unblock downloads from both scanners.
+            record_done.await.unwrap();
+            batch_done.await.unwrap();
+        })
+        .await
+        .expect("both scanners should observe the same token response");
+        for download in [record_download, batch_download] {
+            let Err(error) = download.take_remote_log_file() else {
+                panic!("expected the token failure");
+            };
+            assert!(error.to_string().contains("test token failure"));
+        }
+        assert!(manager.is_started());
+        conn.close(Duration::from_secs(5)).await?;
+        assert!(!manager.is_started());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_polls_refresh_missing_leaders_while_other_partitions_stay_busy() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for batch_mode in [false, true] {
+                for (fail_first, drop_while_refreshing) in
+                    [(false, false), (true, false), (false, true)]
+                {
+                    let listener = TcpListener::bind("127.0.0.1:0").await?;
+                    let path = TablePath::new("db", "tbl");
+                    let descriptor = TableDescriptor::builder()
+                        .schema(build_table_info(path.clone(), 1, 1).schema.clone())
+                        .partitioned_by(vec!["id"])
+                        .distributed_by(Some(1), vec![])
+                        .build()?;
+                    let table_info = TableInfo::of(path.clone(), 1, 1, descriptor.clone(), 0, 0);
+                    let response = MetadataResponse {
+                        tablet_servers: vec![PbServerNode {
+                            node_id: 1,
+                            host: "127.0.0.1".to_string(),
+                            port: i32::from(listener.local_addr()?.port()),
+                            ..Default::default()
+                        }],
+                        table_metadata: vec![PbTableMetadata {
+                            table_path: PbTablePath {
+                                database_name: "db".into(),
+                                table_name: "tbl".into(),
+                            },
+                            table_id: 1,
+                            schema_id: 1,
+                            table_json: serde_json::to_vec(&descriptor.serialize_json()?).unwrap(),
+                            ..Default::default()
+                        }],
+                        partition_metadata: [10, 20]
+                            .into_iter()
+                            .map(|id| PbPartitionMetadata {
+                                table_id: 1,
+                                partition_name: id.to_string(),
+                                partition_id: id,
+                                bucket_count: Some(1),
+                                bucket_metadata: vec![PbBucketMetadata {
+                                    bucket_id: 0,
+                                    leader_id: Some(1),
+                                    ..Default::default()
+                                }],
+                            })
+                            .collect(),
+                        ..Default::default()
+                    };
+                    let metadata = Arc::new(Metadata::new_for_test(Arc::new(
+                        Cluster::from_metadata_response(response.clone(), None)?,
+                    )));
+                    metadata.invalidate_physical_table_meta(&HashSet::from([
+                        PhysicalTablePath::of_partitioned(
+                            Arc::new(path.clone()),
+                            Some("20".into()),
+                        ),
+                    ]));
+                    let inner = Arc::new(LogScannerInner::new(
+                        &table_info,
+                        metadata.clone(),
+                        Arc::new(RpcClient::new()),
+                        &Config::default(),
+                        None,
+                        false,
+                        None,
+                        test_admin(&metadata),
+                        test_token_manager(&metadata),
+                    )?);
+                    let fetcher = &inner.log_fetcher;
+                    let busy = TableBucket::new_with_partition(1, Some(10), 0);
+                    let missing = TableBucket::new_with_partition(1, Some(20), 0);
+                    for bucket in [&busy, &missing] {
+                        inner
+                            .log_scanner_status
+                            .assign_scan_bucket(bucket.clone(), 0);
+                    }
+                    assert!(fetcher.get_table_bucket_leader(&missing).is_none());
+                    // Keep the busy leader's fetch in flight while metadata is delayed.
+                    fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
+                    let data = build_records(&table_info, Arc::new(path))?;
+                    let recovered_data = data.clone();
+                    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let request = read_scanner_rpc(&mut stream, ApiKey::ApiVersion).await;
+                        let versions = ApiVersionsResponse {
+                            api_versions: [ApiKey::MetaData, ApiKey::FetchLog]
+                                .into_iter()
+                                .map(|api| PbApiVersion {
+                                    api_key: i32::from(i16::from(api)),
+                                    min_version: 0,
+                                    max_version: 0,
+                                })
+                                .collect(),
+                            server_type: Some(ServerType::TabletServer.to_type_id()),
+                        };
+                        reply_scanner_rpc(&mut stream, &request, versions.clone(), false).await;
+                        let request = read_scanner_rpc(&mut stream, ApiKey::MetaData).await;
+                        let decoded = MetadataRequest::decode(&request[8..]).unwrap();
+                        assert_eq!(decoded.partitions_id, vec![20]);
+                        started_tx.send(()).unwrap();
+                        if release_rx.await.is_err() {
+                            return;
+                        }
+                        if fail_first {
+                            reply_scanner_rpc(
+                                &mut stream,
+                                &request,
+                                ErrorResponse {
+                                    error_code: FlussError::AuthorizationException.code(),
+                                    error_message: Some("temporary metadata failure".into()),
+                                },
+                                true,
+                            )
+                            .await;
+                            let retry = read_scanner_rpc(&mut stream, ApiKey::MetaData).await;
+                            reply_scanner_rpc(&mut stream, &retry, response, false).await;
+                        } else {
+                            reply_scanner_rpc(&mut stream, &request, response, false).await;
+                        }
+                        let (mut scanner_stream, _) = listener.accept().await.unwrap();
+                        let handshake =
+                            read_scanner_rpc(&mut scanner_stream, ApiKey::ApiVersion).await;
+                        reply_scanner_rpc(&mut scanner_stream, &handshake, versions, false).await;
+                        let request = read_scanner_rpc(&mut scanner_stream, ApiKey::FetchLog).await;
+                        let decoded = FetchLogRequest::decode(&request[8..]).unwrap();
+                        assert!(
+                            decoded
+                                .tables_req
+                                .iter()
+                                .flat_map(|t| &t.buckets_req)
+                                .any(|b| b.partition_id == Some(20) && b.fetch_offset == 0)
+                        );
+                        reply_scanner_rpc(
+                            &mut scanner_stream,
+                            &request,
+                            FetchLogResponse {
+                                tables_resp: vec![PbFetchLogRespForTable {
+                                    table_id: 1,
+                                    buckets_resp: vec![PbFetchLogRespForBucket {
+                                        partition_id: Some(20),
+                                        bucket_id: 0,
+                                        high_watermark: Some(1),
+                                        records: Some(recovered_data),
+                                        ..Default::default()
+                                    }],
+                                }],
+                            },
+                            false,
+                        )
+                        .await;
+                    });
+                    let poll_busy = |offset: i64| {
+                        let mut bytes = data.clone();
+                        bytes[..8].copy_from_slice(&offset.to_le_bytes());
+                        fetcher.log_fetch_buffer.add(memory_fetch(
+                            fetcher,
+                            busy.clone(),
+                            bytes,
+                            offset,
+                        ));
+                        async {
+                            if batch_mode {
+                                let batches = RecordBatchLogScanner {
+                                    inner: inner.clone(),
+                                }
+                                .poll(Duration::ZERO)
+                                .now_or_never()
+                                .expect("data poll must not await metadata")?;
+                                assert!(batches.iter().any(|b| b.bucket() == &busy));
+                            } else {
+                                let records = LogScanner {
+                                    inner: inner.clone(),
+                                }
+                                .poll(Duration::ZERO)
+                                .now_or_never()
+                                .expect("data poll must not await metadata")?;
+                                assert!(!records.records(&busy).is_empty());
+                            }
+                            Ok::<_, Error>(())
+                        }
+                    };
+                    poll_busy(0).await?;
+                    assert!(
+                        fetcher.metadata_refresh_task.lock().is_some(),
+                        "missing leader must trigger background refresh"
+                    );
+                    started_rx.await.unwrap();
+                    let task_id = fetcher.metadata_refresh_task.lock().as_ref().unwrap().id();
+                    for offset in 1..5 {
+                        poll_busy(offset).await?;
+                        assert_eq!(
+                            fetcher.metadata_refresh_task.lock().as_ref().unwrap().id(),
+                            task_id
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    if drop_while_refreshing {
+                        let refresh = fetcher
+                            .metadata_refresh_task
+                            .lock()
+                            .as_ref()
+                            .unwrap()
+                            .abort_handle();
+                        drop(inner);
+                        // The server still withholds its response: completion must come from cancellation.
+                        while !refresh.is_finished() {
+                            tokio::task::yield_now().await;
+                        }
+                        drop(release_tx);
+                        server.await.unwrap();
+                        continue;
+                    }
+                    release_tx.send(()).unwrap();
+                    let mut offset = 5;
+                    // Every poll has busy-partition data; recovery cannot rely on an empty poll.
+                    while fetcher.get_table_bucket_leader(&missing).is_none() {
+                        poll_busy(offset).await?;
+                        offset += 1;
+                        tokio::task::yield_now().await;
+                    }
+                    fetcher.nodes_with_pending_fetch_requests.lock().remove(&1);
+                    poll_busy(offset).await?;
+                    server.await.unwrap();
+                    fetcher
+                        .log_fetch_buffer
+                        .await_not_empty(Duration::from_secs(2))
+                        .await?;
+                    poll_busy(offset + 1).await?;
+                    assert_eq!(
+                        inner.log_scanner_status.get_bucket_offset(&missing),
+                        Some(1)
+                    );
+                }
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .expect("background metadata recovery timed out")
+    }
+
+    #[tokio::test]
+    async fn public_polls_pipeline_known_leaders_without_waiting_for_missing_metadata() -> Result<()>
+    {
+        for batch_mode in [false, true] {
+            for missing_leader in [false, true] {
+                let (inner, _, data) = scanner_fixture(true)?;
+                let fetcher = &inner.log_fetcher;
+                let status = &inner.log_scanner_status;
+                let bucket = TableBucket::new(1, 0);
+                status.assign_scan_bucket(bucket.clone(), 0);
+                if missing_leader {
+                    status.assign_scan_bucket(TableBucket::new(1, 99), 0);
+                }
+
+                fetcher
+                    .log_fetch_buffer
+                    .add(memory_fetch(fetcher, bucket.clone(), data, 0));
+                // A ready result must not yield to metadata I/O before delivery.
+                let offsets = poll_test_offsets(&inner, batch_mode)
+                    .now_or_never()
+                    .expect("poll must be ready")?;
+                assert_eq!(offsets, vec![0]);
+                assert_eq!(
+                    fetcher.metadata_refresh_task.lock().is_some(),
+                    missing_leader
+                );
+                assert_eq!(status.get_bucket_offset(&bucket), Some(1));
+                assert!(
+                    fetcher
+                        .nodes_with_pending_fetch_requests
+                        .lock()
+                        .contains(&1),
+                    "next request must be scheduled before returning data"
+                );
+                assert!(
+                    fetcher.prepare_fetch_log_requests().is_empty(),
+                    "do not duplicate an in-flight request"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn record_poll_returns_buffered_data_before_metadata_refresh_error() -> Result<()> {
+        check_poll_metadata_error(false).await
+    }
+
+    async fn collect_test_offsets(
+        fetcher: &LogFetcher,
+        batch_mode: bool,
+    ) -> Result<Vec<(TableBucket, i64)>> {
+        if batch_mode {
+            Ok(fetcher
+                .collect_batches()
+                .await?
+                .batches
+                .iter()
+                .flat_map(|b| {
+                    (b.base_offset()..b.base_offset() + b.batch().num_rows() as i64)
+                        .map(|offset| (b.bucket().clone(), offset))
+                })
+                .collect())
+        } else {
+            Ok(fetcher
+                .collect_fetches()
+                .await?
+                .into_records_by_buckets()
+                .into_iter()
+                .flat_map(|(bucket, records)| {
+                    records
+                        .into_iter()
+                        .map(move |r| (bucket.clone(), r.offset()))
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_poll_returns_buffered_data_before_metadata_refresh_error() -> Result<()> {
+        let table_path = TablePath::new("db", "tbl");
+        let table_info = build_table_info(table_path.clone(), 1, 1);
+        // No servers or bootstrap address: refreshing metadata fails without network I/O.
+        let metadata = Arc::new(Metadata::new_for_test(Default::default()));
+        let rpc_client = Arc::new(RpcClient::new());
+        let admin = Arc::new(crate::client::admin::FlussAdmin::new(
+            rpc_client.clone(),
+            metadata.clone(),
+        ));
+        let inner = Arc::new(LogScannerInner::new(
+            &table_info,
+            metadata.clone(),
+            rpc_client,
+            &Config::default(),
+            None,
+            false,
+            None,
+            admin,
+            test_token_manager(&metadata),
+        )?);
+        let scanner = RecordBatchLogScanner { inner };
+        let bucket = TableBucket::new(1, 0);
+        scanner
+            .inner
+            .log_scanner_status
+            .assign_scan_bucket(bucket.clone(), 0);
+        let data = build_records(&table_info, Arc::new(table_path))?;
+        let size = data.len();
+        scanner
+            .inner
+            .log_fetcher
+            .log_fetch_buffer
+            .add(Box::new(DefaultCompletedFetch::new(
+                bucket.clone(),
+                LogRecordsBatches::new(data),
+                size,
+                test_resolver(&table_info),
+                false,
+                0,
+                0,
+            )));
+
+        let batches = scanner.poll(Duration::ZERO).await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].bucket(), &bucket);
+        assert_eq!(batches[0].base_offset(), 0);
+        assert_eq!(batches[0].batch().num_rows(), 1);
+        assert_eq!(
+            scanner.inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(1)
+        );
+
+        // The next poll has no buffered data, so it attempts metadata refresh.
+        let error = scanner.poll(Duration::ZERO).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("No bootstrap servers configured")
+        );
+        assert_eq!(
+            scanner.inner.log_scanner_status.get_bucket_offset(&bucket),
+            Some(1)
+        );
+        scanner.unsubscribe(0).await?;
+        assert!(scanner.poll(Duration::ZERO).await?.is_empty());
+        Ok(())
+    }
+
+    async fn check_poll_metadata_error(batch_mode: bool) -> Result<()> {
+        // Missing servers and bootstrap address make metadata refresh fail without I/O.
+        let (inner, _, data) = scanner_fixture(false)?;
+        let bucket = TableBucket::new(1, 0);
+        inner
+            .log_scanner_status
+            .assign_scan_bucket(bucket.clone(), 0);
+        inner.log_fetcher.log_fetch_buffer.add(memory_fetch(
+            &inner.log_fetcher,
+            bucket.clone(),
+            data,
+            0,
+        ));
+        assert_eq!(poll_test_offsets(&inner, batch_mode).await?, vec![0]);
+        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
+        let error = poll_test_offsets(&inner, batch_mode).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("No bootstrap servers configured")
+        );
+        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(1));
+        change_subscription(&inner, batch_mode, None, false).await?;
+        assert!(poll_test_offsets(&inner, batch_mode).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_batches_preserves_pending_fetch_errors() -> Result<()> {
+        for (preceding_data, subscription_change) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+            for same_bucket in [false, true] {
+                for cancelled in [false, true] {
+                    for batch_mode in [false, true] {
+                        check_pending_fetch_error(
+                            preceding_data,
+                            same_bucket,
+                            cancelled,
+                            subscription_change,
+                            batch_mode,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_pending_fetch_error(
+        preceding_data: bool,
+        same_bucket: bool,
+        cancelled: bool,
+        subscription_change: u8,
+        batch_mode: bool,
+    ) -> Result<()> {
+        let table_path = TablePath::new("db", "tbl");
+        let table_info = build_table_info(table_path.clone(), 1, 2);
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 2)));
+        let status = Arc::new(LogScannerStatus::new());
+        let fetcher = LogFetcher::new(
+            table_info.clone(),
+            Arc::new(RpcClient::new()),
+            metadata.clone(),
+            status.clone(),
+            &Config::default(),
+            None,
+            false,
+            None,
+            test_scanner_metrics(&table_path),
+            test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
+        )?;
+        let data_bucket = TableBucket::new(1, 0);
+        let error_bucket = TableBucket::new(1, i32::from(!same_bucket));
+        let error_offset = if same_bucket {
+            i64::from(preceding_data)
+        } else {
+            5
+        };
+        status.assign_scan_bucket(error_bucket.clone(), error_offset);
+        if preceding_data {
+            status.assign_scan_bucket(data_bucket.clone(), 0);
+            let data = build_records(&table_info, Arc::new(table_path))?;
+            let size = data.len();
+            fetcher
+                .log_fetch_buffer
+                .add(Box::new(DefaultCompletedFetch::new(
+                    data_bucket.clone(),
+                    LogRecordsBatches::new(data),
+                    size,
+                    test_resolver(&table_info),
+                    false,
+                    0,
+                    0,
+                )));
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let download = RemoteLogDownloadFuture::new(receiver);
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let notification = completed.clone();
+        download.on_complete(move || notification.notify_one());
+        fetcher
+            .log_fetch_buffer
+            .pend(Box::new(RemotePendingFetch::new(
+                RemoteLogSegment {
+                    segment_id: "failed-download".to_string(),
+                    start_offset: 0,
+                    end_offset: 10,
+                    size_in_bytes: 0,
+                    table_bucket: error_bucket.clone(),
+                    max_timestamp: 0,
+                },
+                download,
+                0,
+                error_offset,
+                10,
+                test_resolver(&table_info),
+            )));
+        if cancelled {
+            drop(sender);
+        } else {
+            assert!(
+                sender
+                    .send(Err(Error::UnexpectedError {
+                        message: "download failed".to_string(),
+                        source: None,
+                    }))
+                    .is_ok()
+            );
+        }
+        completed.notified().await;
+        fetcher.log_fetch_buffer.try_complete(&error_bucket);
+
+        if preceding_data {
+            assert_eq!(
+                collect_test_offsets(&fetcher, batch_mode).await?,
+                vec![(data_bucket.clone(), 0)]
+            );
+            assert_eq!(status.get_bucket_offset(&data_bucket), Some(1));
+        }
+        assert_eq!(status.get_bucket_offset(&error_bucket), Some(error_offset));
+        // Subscription changes apply after an error has been deferred.
+        if preceding_data && subscription_change == 1 {
+            status.unassign_scan_buckets(std::slice::from_ref(&error_bucket));
+        } else if preceding_data && subscription_change == 2 {
+            status.update_offset(&error_bucket, error_offset + 1);
+        } else {
+            let error = collect_test_offsets(&fetcher, batch_mode)
+                .await
+                .unwrap_err();
+            let expected = if cancelled {
+                "future cancelled"
+            } else {
+                "download failed"
+            };
+            assert!(matches!(error, Error::IoUnexpectedError { message, .. }
+            if message.contains(expected)));
+            assert_eq!(status.get_bucket_offset(&error_bucket), Some(error_offset));
+        }
+        assert!(collect_test_offsets(&fetcher, batch_mode).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_batches_preserves_data_across_schema_errors() -> Result<()> {
+        for batch_mode in [false, true] {
+            check_schema_errors(batch_mode).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_schema_errors(batch_mode: bool) -> Result<()> {
+        for same_fetch in [false, true] {
+            let table_path = TablePath::new("db", "tbl");
+            let table_info = build_table_info(table_path.clone(), 1, 1);
+            let metadata = Arc::new(Metadata::new_for_test(Default::default()));
+            let status = Arc::new(LogScannerStatus::new());
+            let fetcher = filtering_fetcher(&table_info, &metadata, status.clone(), None)?;
+            let bucket = TableBucket::new(1, 0);
+            status.assign_scan_bucket(bucket.clone(), 0);
+            let data = build_records(&table_info, Arc::new(table_path))?;
+            let mut unknown_schema = data.clone();
+            unknown_schema[..8].copy_from_slice(&1i64.to_le_bytes());
+            let schema_id = table_info.get_schema_id() as i16 + 1;
+            unknown_schema[SCHEMA_ID_OFFSET..SCHEMA_ID_OFFSET + 2]
+                .copy_from_slice(&schema_id.to_le_bytes());
+            update_crc(&mut unknown_schema);
+            let add = |bytes: Vec<u8>, offset| {
+                fetcher
+                    .log_fetch_buffer
+                    .add(Box::new(DefaultCompletedFetch::new(
+                        bucket.clone(),
+                        LogRecordsBatches::new(bytes.clone()),
+                        bytes.len(),
+                        fetcher.resolver.clone(),
+                        false,
+                        offset,
+                        0,
+                    )));
+            };
+            if same_fetch {
+                add([data, unknown_schema].concat(), 0);
+            } else {
+                add(data, 0);
+                add(unknown_schema, 1);
+            }
+            assert_eq!(
+                collect_test_offsets(&fetcher, batch_mode).await?,
+                vec![(bucket.clone(), 0)]
+            );
+            assert_eq!(status.get_bucket_offset(&bucket), Some(1));
+            // Failed schema lookup must retain the unread batch and its offset.
+            for _ in 0..2 {
+                let error = collect_test_offsets(&fetcher, batch_mode)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    Error::RpcError {
+                        source: crate::rpc::RpcError::ConnectionError(_),
+                        ..
+                    }
+                ));
+                assert_eq!(status.get_bucket_offset(&bucket), Some(1));
+            }
+            fetcher
+                .resolver
+                .register_schema(schema_id, table_info.get_schema())?;
+            assert_eq!(
+                collect_test_offsets(&fetcher, batch_mode).await?,
+                vec![(bucket.clone(), 1)]
+            );
+            assert_eq!(status.get_bucket_offset(&bucket), Some(2));
+            assert!(collect_test_offsets(&fetcher, batch_mode).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_batches_returns_data_before_initialization_error() -> Result<()> {
+        for subscription_change in 0..3 {
+            for batch_mode in [false, true] {
+                check_batch_initialization_error(true, subscription_change, batch_mode).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_batches_propagates_empty_initialization_error() -> Result<()> {
+        for batch_mode in [false, true] {
+            check_batch_initialization_error(false, 0, batch_mode).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_batch_initialization_error(
+        preceding_data: bool,
+        subscription_change: u8,
+        batch_mode: bool,
+    ) -> Result<()> {
+        let table_path = TablePath::new("db", "tbl");
+        let table_info = build_table_info(table_path.clone(), 1, 2);
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 2)));
+        let status = Arc::new(LogScannerStatus::new());
+        let fetcher = LogFetcher::new(
+            table_info.clone(),
+            Arc::new(RpcClient::new()),
+            metadata.clone(),
+            status.clone(),
+            &Config::default(),
+            None,
+            false,
+            None,
+            test_scanner_metrics(&table_path),
+            test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
+        )?;
+        let data_bucket = TableBucket::new(1, 0);
+        let error_bucket = TableBucket::new(1, 1);
+        status.assign_scan_bucket(data_bucket.clone(), 0);
+        status.assign_scan_bucket(error_bucket.clone(), 5);
+        if preceding_data {
+            let data = build_records(&table_info, Arc::new(table_path))?;
+            let size = data.len();
+            fetcher
+                .log_fetch_buffer
+                .add(Box::new(DefaultCompletedFetch::new(
+                    data_bucket.clone(),
+                    LogRecordsBatches::new(data),
+                    size,
+                    test_resolver(&table_info),
+                    false,
+                    0,
+                    0,
+                )));
+        }
+        let error_fetch = DefaultCompletedFetch::from_api_error(
+            error_bucket.clone(),
+            ApiError {
+                code: FlussError::AuthorizationException.code(),
+                message: "denied".to_string(),
+            },
+            LogFetcher::describe_fetch_error(
+                FlussError::AuthorizationException,
+                &error_bucket,
+                5,
+                "denied",
+            ),
+            5,
+            test_resolver(&table_info),
+        );
+        assert!(!error_fetch.is_initialized());
+        assert_eq!(error_fetch.size_in_bytes(), 0);
+        fetcher.log_fetch_buffer.add(Box::new(error_fetch));
+
+        if preceding_data {
+            assert_eq!(
+                collect_test_offsets(&fetcher, batch_mode).await?,
+                vec![(data_bucket.clone(), 0)]
+            );
+            assert_eq!(status.get_bucket_offset(&data_bucket), Some(1));
+        }
+        assert_eq!(status.get_bucket_offset(&error_bucket), Some(5));
+        match subscription_change {
+            0 => {
+                let error = collect_test_offsets(&fetcher, batch_mode)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, Error::FlussAPIError { api_error }
+                if api_error.code == FlussError::AuthorizationException.code()
+                    && api_error.message == "denied"));
+                assert_eq!(status.get_bucket_offset(&error_bucket), Some(5));
+            }
+            1 => status.unassign_scan_buckets(std::slice::from_ref(&error_bucket)),
+            2 => status.update_offset(&error_bucket, 6),
+            _ => unreachable!(),
+        }
+        // Report the error once, or discard it if the subscription changed.
+        assert!(collect_test_offsets(&fetcher, batch_mode).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collectors_return_data_before_another_buckets_decode_error() -> Result<()> {
+        // Same-bucket errors and subscription changes are covered by the public poll tests.
+        for batch_mode in [false, true] {
+            let table_path = TablePath::new("db", "tbl");
+            let table_info = build_table_info(table_path.clone(), 1, 2);
+            let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 2)));
+            let status = Arc::new(LogScannerStatus::new());
+            let fetcher = filtering_fetcher(&table_info, &metadata, status.clone(), None)?;
+            let good_bucket = TableBucket::new(1, 0);
+            let bad_bucket = TableBucket::new(1, 1);
+            status.assign_scan_bucket(good_bucket.clone(), 0);
+            status.assign_scan_bucket(bad_bucket.clone(), 5);
+            let good = build_records(&table_info, Arc::new(table_path))?;
+            let mut bad = good.clone();
+            bad[..8].copy_from_slice(&5_i64.to_le_bytes());
+            bad[RECORDS_OFFSET..].fill(0);
+            update_crc(&mut bad);
+            for (bucket, bytes, offset) in
+                [(good_bucket.clone(), good, 0), (bad_bucket.clone(), bad, 5)]
+            {
+                fetcher
+                    .log_fetch_buffer
+                    .add(memory_fetch(&fetcher, bucket, bytes, offset));
+            }
+            assert_eq!(
+                collect_test_offsets(&fetcher, batch_mode).await?,
+                vec![(good_bucket.clone(), 0)]
+            );
+            let error = collect_test_offsets(&fetcher, batch_mode)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&bad_bucket.to_string()), "{error}");
+            assert!(error.contains("offset 5"), "{error}");
+            assert!(error.contains("Invalid continuation marker"), "{error}");
+            assert_eq!(status.get_bucket_offset(&good_bucket), Some(1));
+            assert_eq!(status.get_bucket_offset(&bad_bucket), Some(5));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_batches_preserves_partial_results_and_error_order() -> Result<()> {
+        // Cover failures within one fetch and in the next fetch, including no preceding data.
+        let cases = [false, true].into_iter().flat_map(|same_fetch| {
+            [0, 1, 2, 99, 100, 101]
+                .into_iter()
+                .flat_map(move |count| (0..3).map(move |change| (same_fetch, count, change)))
+        });
+        for (same_fetch, good_batches, subscription_change) in cases {
+            let table_path = TablePath::new("db", "tbl");
+            let table_info = build_table_info(table_path.clone(), 1, 1);
+            let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&table_path, 1, 1)));
+            let status = Arc::new(LogScannerStatus::new());
+            let fetcher = LogFetcher::new(
+                table_info.clone(),
+                Arc::new(RpcClient::new()),
+                metadata.clone(),
+                status.clone(),
+                &Config::default(),
+                None,
+                false,
+                None,
+                test_scanner_metrics(&table_path),
+                test_schema_getter(&table_info, &metadata),
+                test_token_manager(&metadata),
+            )?;
+            let bucket = TableBucket::new(1, 0);
+            status.assign_scan_bucket(bucket.clone(), 0);
+            let data = build_records(&table_info, Arc::new(table_path))?;
+            let make_fetch = |data: Vec<u8>, offset| {
+                let mut fetch = DefaultCompletedFetch::new(
+                    bucket.clone(),
+                    LogRecordsBatches::new(data.clone()),
+                    data.len(),
+                    test_resolver(&table_info),
+                    false,
+                    offset,
+                    0,
+                );
+                fetch.set_initialized(None);
+                Box::new(fetch) as Box<dyn CompletedFetch>
+            };
+            let mut combined = Vec::new();
+            for offset in 0..good_batches {
+                let mut good = data.clone();
+                good[..8].copy_from_slice(&(offset as i64).to_le_bytes());
+                if same_fetch {
+                    combined.extend(good);
+                } else {
+                    fetcher
+                        .log_fetch_buffer
+                        .add(make_fetch(good, offset as i64));
+                    // Empty fetches must not change the partial results.
+                    fetcher
+                        .log_fetch_buffer
+                        .add(make_fetch(Vec::new(), offset as i64 + 1));
+                }
+            }
+            let mut corrupted = data.clone();
+            corrupted[..8].copy_from_slice(&(good_batches as i64).to_le_bytes());
+            corrupted[RECORDS_OFFSET..].fill(0);
+            update_crc(&mut corrupted);
+            if same_fetch {
+                combined.extend(corrupted);
+                fetcher.log_fetch_buffer.add(make_fetch(combined, 0));
+            } else {
+                fetcher
+                    .log_fetch_buffer
+                    .add(make_fetch(corrupted, good_batches as i64));
+            }
+            let first = fetcher.collect_batches().await;
+            if good_batches == 0 {
+                assert!(first.is_err());
+            } else {
+                let mut batches = first?.batches;
+                assert_eq!(batches.len(), good_batches.min(100));
+                assert_eq!(
+                    status.get_bucket_offset(&bucket),
+                    Some(batches.len() as i64)
+                );
+                if good_batches > 100 {
+                    batches.extend(fetcher.collect_batches().await?.batches);
+                }
+                assert_eq!(batches.len(), good_batches);
+                for (offset, batch) in batches.iter().enumerate() {
+                    assert_eq!(batch.base_offset(), offset as i64);
+                    assert_eq!(batch.batch().num_rows(), 1);
+                }
+            }
+            assert_eq!(status.get_bucket_offset(&bucket), Some(good_batches as i64));
+            match subscription_change {
+                0 => {
+                    for _ in 0..3 {
+                        assert!(fetcher.collect_batches().await.is_err());
+                        assert!(fetcher.fetchable_buckets().is_empty());
+                        assert_eq!(status.get_bucket_offset(&bucket), Some(good_batches as i64));
+                    }
+                    status.update_offset(&bucket, good_batches as i64 + 1);
+                }
+                1 => status.unassign_scan_buckets(std::slice::from_ref(&bucket)),
+                2 => status.update_offset(&bucket, good_batches as i64 + 1),
+                _ => unreachable!(),
+            }
+            // Seeking/unsubscribing discards the deferred error from the old position.
+            // A later fetch must succeed after explicitly moving past the failed position.
+            let recovery_offset = good_batches as i64 + i64::from(subscription_change != 1);
+            let mut recovery = data.clone();
+            recovery[..8].copy_from_slice(&recovery_offset.to_le_bytes());
+            fetcher
+                .log_fetch_buffer
+                .add(make_fetch(recovery, recovery_offset));
+            let recovered = fetcher.collect_batches().await?.batches;
+            if subscription_change == 1 {
+                assert!(recovered.is_empty());
+                assert_eq!(status.get_bucket_offset(&bucket), None);
+            } else {
+                assert_eq!(recovered.len(), 1);
+                assert_eq!(recovered[0].base_offset(), recovery_offset);
+                assert_eq!(status.get_bucket_offset(&bucket), Some(recovery_offset + 1));
+            }
+        }
         Ok(())
     }
 
@@ -2754,6 +5074,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -2795,12 +5116,151 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         fetcher.nodes_with_pending_fetch_requests.lock().insert(1);
 
-        let requests = fetcher.prepare_fetch_log_requests().await;
+        let requests = fetcher.prepare_fetch_log_requests();
         assert!(requests.is_empty());
+        Ok(())
+    }
+
+    fn fetcher_for_port(port: u16, rpc_client: Arc<RpcClient>) -> Result<LogFetcher> {
+        let table_path = TablePath::new("db", "tbl");
+        let table_info = build_table_info(table_path.clone(), 1, 1);
+        let cluster = build_cluster_arc_with_port(&table_path, 1, 1, port.into());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let status = Arc::new(LogScannerStatus::new());
+        status.assign_scan_bucket(TableBucket::new(1, 0), 0);
+        // Only the fetcher owns this manager, so dropping the fetcher also stops the token refresh.
+        let token_manager = Arc::new(SecurityTokenManager::new(
+            rpc_client.clone(),
+            metadata.clone(),
+        ));
+        token_manager.start();
+        LogFetcher::new(
+            table_info.clone(),
+            rpc_client,
+            metadata.clone(),
+            status,
+            &Config::default(),
+            None,
+            false,
+            None,
+            test_scanner_metrics(&table_path),
+            test_schema_getter(&table_info, &metadata),
+            token_manager,
+        )
+    }
+
+    enum ServerEvent {
+        Request(ApiKey),
+        Closed,
+    }
+
+    #[tokio::test]
+    async fn dropping_the_fetcher_releases_the_client_of_unanswered_requests() -> Result<()> {
+        // A tablet server that keeps its connections open and answers only the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let event_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    while let Some((api, request)) = read_any_rpc(&mut stream).await {
+                        let _ = event_tx.send(ServerEvent::Request(api));
+                        if api == ApiKey::ApiVersion {
+                            let versions = ApiVersionsResponse {
+                                api_versions: [
+                                    ApiKey::FetchLog,
+                                    ApiKey::GetFileSystemSecurityToken,
+                                ]
+                                .into_iter()
+                                .map(|api| PbApiVersion {
+                                    api_key: i32::from(i16::from(api)),
+                                    min_version: 0,
+                                    max_version: 0,
+                                })
+                                .collect(),
+                                server_type: Some(ServerType::TabletServer.to_type_id()),
+                            };
+                            reply_scanner_rpc(&mut stream, &request, versions, false).await;
+                        }
+                    }
+                    let _ = event_tx.send(ServerEvent::Closed);
+                });
+            }
+        });
+        let mut next_event = async || {
+            tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .ok()
+                .flatten()
+        };
+
+        let rpc_client = Arc::new(RpcClient::new());
+        let client_ref = Arc::downgrade(&rpc_client);
+        let fetcher = fetcher_for_port(port, rpc_client)?;
+        let buffer_ref = Arc::downgrade(&fetcher.log_fetch_buffer);
+        let downloader_ref = Arc::downgrade(&fetcher.remote_log_downloader);
+        fetcher.send_fetches_without_metadata_refresh();
+        // Both the fetch and the token refresh wait for an answer before the fetcher is dropped.
+        let (mut connections, mut unanswered) = (0, Vec::new());
+        while !(unanswered.contains(&ApiKey::FetchLog)
+            && unanswered.contains(&ApiKey::GetFileSystemSecurityToken))
+        {
+            match next_event()
+                .await
+                .expect("the requests must reach the server")
+            {
+                ServerEvent::Request(ApiKey::ApiVersion) => connections += 1,
+                ServerEvent::Request(api) => unanswered.push(api),
+                // The fetch and the token refresh may both connect, and the one that loses the
+                // race to cache its connection closes it.
+                ServerEvent::Closed => connections -= 1,
+            }
+        }
+
+        drop(fetcher);
+        // The connections close only once nothing holds the client any more.
+        while connections > 0 {
+            match next_event()
+                .await
+                .expect("the dropped fetcher must close its connections")
+            {
+                ServerEvent::Closed => connections -= 1,
+                ServerEvent::Request(api) => panic!("unexpected {api:?} after the drop"),
+            }
+        }
+        assert!(client_ref.upgrade().is_none());
+        assert!(buffer_ref.upgrade().is_none());
+        assert!(downloader_ref.upgrade().is_none());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sending_fetches_reaps_finished_fetch_tasks() -> Result<()> {
+        // Nothing listens on the port, so the fetch fails and its task ends.
+        let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+        let fetcher = fetcher_for_port(port, Arc::new(RpcClient::new()))?;
+        fetcher.send_fetches_without_metadata_refresh();
+        assert_eq!(fetcher.fetch_tasks.lock().len(), 1);
+
+        // The failure drops the cached leader, so later rounds send nothing and only reap.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                fetcher.send_fetches_without_metadata_refresh();
+                if fetcher.fetch_tasks.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finished fetch task must be reaped");
         Ok(())
     }
 
@@ -2826,6 +5286,7 @@ mod tests {
             filter,
             test_scanner_metrics(&table_info.table_path),
             test_schema_getter(table_info, metadata),
+            test_token_manager(metadata),
         )
     }
 
@@ -2844,7 +5305,7 @@ mod tests {
             Some(crate::predicate::col("id").gt(5i32)),
         )?;
 
-        let requests = fetcher.prepare_fetch_log_requests().await;
+        let requests = fetcher.prepare_fetch_log_requests();
         let table_req = &requests.get(&1).expect("request for leader").tables_req[0];
         let predicate = table_req
             .filter_predicate
@@ -2867,7 +5328,7 @@ mod tests {
         status.assign_scan_bucket(TableBucket::new(1, 0), 0);
         let fetcher = filtering_fetcher(&table_info, &metadata, status, None)?;
 
-        let requests = fetcher.prepare_fetch_log_requests().await;
+        let requests = fetcher.prepare_fetch_log_requests();
         let table_req = &requests.get(&1).expect("request for leader").tables_req[0];
         assert!(table_req.filter_predicate.is_none());
         assert!(table_req.filter_schema_id.is_none());
@@ -2889,33 +5350,147 @@ mod tests {
         assert!(matches!(result.err(), Some(Error::IllegalArgument { .. })));
     }
 
+    #[tokio::test]
+    async fn late_filtered_response_does_not_advance_a_new_assignment() -> Result<()> {
+        let (inner, _, _) = scanner_fixture(false)?;
+        let bucket = TableBucket::new(1, 0);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 8)]));
+        let old = test_response_context(&inner.log_fetcher, &inner.metadata);
+        inner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 2)]));
+        LogFetcher::handle_fetch_response(filtered_response(Some(11), Some(11)), old).await;
+        assert!(inner.log_fetcher.log_fetch_buffer.is_empty());
+        assert_eq!(inner.log_scanner_status.get_bucket_offset(&bucket), Some(2));
+        Ok(())
+    }
+
     /// Without this the bucket offset never advances and the scanner re-requests
     /// the same range forever whenever a filter prunes a whole fetch.
     #[tokio::test]
     async fn handle_fetch_response_advances_past_a_fully_filtered_range() -> Result<()> {
-        let table_path = TablePath::new("db".to_string(), "tbl".to_string());
-        let table_info = build_table_info(table_path.clone(), 1, 1);
-        let cluster = build_cluster_arc(&table_path, 1, 1);
-        let metadata = Arc::new(Metadata::new_for_test(cluster));
-        let status = Arc::new(LogScannerStatus::new());
         let bucket = TableBucket::new(1, 0);
-        status.assign_scan_bucket(bucket.clone(), 2);
-        let fetcher = filtering_fetcher(
-            &table_info,
-            &metadata,
-            status.clone(),
-            Some(crate::predicate::col("id").gt(5i32)),
-        )?;
+        for batch_mode in [false, true] {
+            // Without bootstrap servers an unnecessary metadata fetch fails deterministically.
+            let (mut inner, _, _) = scanner_fixture(false)?;
+            let group = Arc::new(ConsumerGroup::new(
+                ConsumerGroupOptions::new("filtered"),
+                inner.log_fetcher.conns.clone(),
+                inner.metadata.clone(),
+            ));
+            Arc::get_mut(&mut inner).unwrap().consumer_group = Some(group.clone());
+            inner
+                .log_scanner_status
+                .assign_scan_bucket(bucket.clone(), 2);
+            LogFetcher::handle_fetch_response(
+                filtered_response(Some(11), Some(11)),
+                test_response_context(&inner.log_fetcher, &inner.metadata),
+            )
+            .await;
+            if batch_mode {
+                let polled = inner.poll_batches(Duration::ZERO).await?;
+                assert!(polled.batches.is_empty());
+                assert_eq!(polled.consumed_up_to_offsets.get(&bucket), Some(&11));
+            } else {
+                let polled = inner.poll_records(Duration::ZERO).await?;
+                assert_eq!(polled.count(), 0);
+                assert_eq!(polled.consumed_up_to_offset(&bucket), Some(11));
+            }
+            assert_eq!(
+                inner.log_scanner_status.get_bucket_offset(&bucket),
+                Some(11)
+            );
+            assert_eq!(group.delivered.lock()[&bucket].offset, 11);
+            inner.unsubscribe(0).await?;
+            assert!(!group.delivered.lock().contains_key(&bucket));
+        }
+        Ok(())
+    }
 
-        LogFetcher::handle_fetch_response(
-            filtered_response(Some(11), Some(9)),
-            test_response_context(&fetcher, &metadata),
-        )
+    #[tokio::test]
+    async fn periodic_poll_enqueues_only_when_due_without_waiting_for_ack() -> Result<()> {
+        use crate::client::consumer_offsets::tests::{CommitPeer, Reply};
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        let (received, arrived) = tokio::sync::oneshot::channel();
+        let peer = CommitPeer::start([Reply::AckAfter {
+            received,
+            release: wait,
+        }])
         .await;
+        let (mut inner, _, data) = scanner_fixture(true)?;
+        let scanner = Arc::get_mut(&mut inner).unwrap();
+        let bucket = TableBucket::new(1, 0);
+        let group = peer.group.clone();
+        scanner.consumer_group = Some(group.clone());
+        tokio::time::pause();
+        scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+            auto_commit_interval: Duration::from_millis(50),
+            ..ConsumerGroupOptions::new("test")
+        });
+        scanner.assign_buckets_at_offsets(HashMap::from([(bucket.clone(), 0)]));
+        tokio::time::advance(Duration::from_millis(49)).await;
+        inner.poll_records(Duration::ZERO).await?;
+        assert!(group.await_pending_commits().now_or_never().is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            group.await_pending_commits().now_or_never().is_some(),
+            "elapsed time alone committed"
+        );
+        inner
+            .log_fetcher
+            .log_fetch_buffer
+            .add(memory_fetch(&inner.log_fetcher, bucket, data, 0));
+        let rows = inner
+            .poll_records(Duration::ZERO)
+            .now_or_never()
+            .expect("poll waited for ACK")?;
+        assert!(rows.count() > 0);
+        assert!(
+            group.await_pending_commits().now_or_never().is_none(),
+            "no admitted commit"
+        );
+        // Resume real time for the TCP round trip; the clock boundary above is deterministic.
+        tokio::time::resume();
+        arrived.await.unwrap();
+        ack.send(()).unwrap();
+        group.await_pending_commits().await?;
+        assert_eq!(*peer.received.lock(), [0]);
+        Ok(())
+    }
 
-        let fetched = fetcher.collect_fetches().await?;
-        assert!(fetched.is_empty());
-        assert_eq!(status.get_bucket_offset(&bucket), Some(11));
+    #[tokio::test]
+    async fn close_commits_only_when_enabled_and_due() -> Result<()> {
+        use crate::client::consumer_offsets::tests::CommitPeer;
+        for (enabled, elapsed, expected) in
+            [(false, 50, false), (true, 49, false), (true, 50, true)]
+        {
+            let peer = CommitPeer::start([]).await;
+            let (mut inner, _, _) = scanner_fixture(true)?;
+            let scanner = Arc::get_mut(&mut inner).unwrap();
+            scanner.consumer_group = Some(peer.group.clone());
+            tokio::time::pause();
+            scanner.auto_commit = consumer_group::AutoCommit::from_options(&ConsumerGroupOptions {
+                auto_commit_enabled: enabled,
+                auto_commit_interval: Duration::from_millis(50),
+                ..ConsumerGroupOptions::new("test")
+            });
+            scanner.assign_buckets_at_offsets(HashMap::from([(TableBucket::new(1, 0), 7)]));
+            tokio::time::advance(Duration::from_millis(elapsed)).await;
+            if !enabled {
+                inner.poll_records(Duration::ZERO).await?;
+            }
+            let mut closing = Box::pin(LogScanner { inner }.close());
+            let immediate = closing.as_mut().now_or_never();
+            assert_eq!(immediate.is_none(), expected);
+            tokio::time::resume();
+            if let Some(result) = immediate {
+                result?;
+            } else {
+                closing.await?;
+            }
+            assert_eq!(
+                *peer.received.lock(),
+                if expected { vec![7] } else { vec![] }
+            );
+        }
         Ok(())
     }
 
@@ -2973,7 +5548,14 @@ mod tests {
             .await;
 
         let fetched = fetcher.collect_fetches().await?;
-        assert_eq!(fetched.get(&bucket).expect("records").len(), 1);
+        assert_eq!(
+            fetched
+                .records_by_buckets()
+                .get(&bucket)
+                .expect("records")
+                .len(),
+            1
+        );
         // The single record ends at offset 1, but the server scanned through 8.
         assert_eq!(status.get_bucket_offset(&bucket), Some(8));
         Ok(())
@@ -2998,6 +5580,9 @@ mod tests {
                     remote_log_fetch_info: None,
                     records: None,
                     filtered_end_offset,
+                    min_retain_offset: None,
+                    all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         }
@@ -3008,6 +5593,7 @@ mod tests {
         metadata: &Arc<Metadata>,
     ) -> FetchResponseContext {
         FetchResponseContext {
+            assignment_version: *fetcher.log_scanner_status.assignment_version.read(),
             metadata: metadata.clone(),
             log_fetch_buffer: fetcher.log_fetch_buffer.clone(),
             log_scanner_status: fetcher.log_scanner_status.clone(),
@@ -3037,6 +5623,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let response = FetchLogResponse {
@@ -3052,11 +5639,15 @@ mod tests {
                     remote_log_fetch_info: None,
                     records: None,
                     filtered_end_offset: None,
+                    min_retain_offset: None,
+                    all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         };
 
         let response_context = FetchResponseContext {
+            assignment_version: *fetcher.log_scanner_status.assignment_version.read(),
             metadata: metadata.clone(),
             log_fetch_buffer: fetcher.log_fetch_buffer.clone(),
             log_scanner_status: fetcher.log_scanner_status.clone(),
@@ -3093,6 +5684,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
         let bucket = TableBucket::new(1, 0);
@@ -3111,11 +5703,15 @@ mod tests {
                     remote_log_fetch_info: None,
                     records: None,
                     filtered_end_offset: None,
+                    min_retain_offset: None,
+                    all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         };
 
         let response_context = FetchResponseContext {
+            assignment_version: *fetcher.log_scanner_status.assignment_version.read(),
             metadata: metadata.clone(),
             log_fetch_buffer: fetcher.log_fetch_buffer.clone(),
             log_scanner_status: fetcher.log_scanner_status.clone(),
@@ -3228,9 +5824,10 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            test_token_manager(&metadata),
         )?;
 
-        let requests = fetcher.prepare_fetch_log_requests().await;
+        let requests = fetcher.prepare_fetch_log_requests();
         // In this test cluster, leader id should exist; but even if it changes,
         // assert over all built requests.
         assert!(!requests.is_empty());
@@ -3268,13 +5865,14 @@ mod tests {
             ));
             let inner = LogScannerInner::new(
                 &table_info,
-                metadata,
+                metadata.clone(),
                 rpc_client,
                 &Config::default(),
                 None,
                 false,
                 None,
                 admin,
+                test_token_manager(&metadata),
             )
             .expect("build LogScannerInner");
             body(&inner);
@@ -3444,6 +6042,7 @@ mod tests {
                     None,
                     test_scanner_metrics(&table_path),
                     test_schema_getter(&table_info, &metadata),
+                    test_token_manager(&metadata),
                 )
                 .expect("build LogFetcher");
 
@@ -3460,11 +6059,15 @@ mod tests {
                             remote_log_fetch_info: None,
                             records: None,
                             filtered_end_offset: None,
+                            min_retain_offset: None,
+                            all_index_acked_offset: None,
+                            sync_index_watermark: None,
                         }],
                     }],
                 };
                 let expected_bytes = response.encoded_len() as f64;
                 let response_context = FetchResponseContext {
+                    assignment_version: *fetcher.log_scanner_status.assignment_version.read(),
                     metadata: metadata.clone(),
                     log_fetch_buffer: fetcher.log_fetch_buffer.clone(),
                     log_scanner_status: fetcher.log_scanner_status.clone(),
@@ -3786,13 +6389,14 @@ mod tests {
             ));
             let inner = LogScannerInner::new(
                 &table_info,
-                metadata,
+                metadata.clone(),
                 rpc_client,
                 &Config::default(),
                 None,
                 false,
                 None,
                 admin,
+                test_token_manager(&metadata),
             )
             .expect("build LogScannerInner");
 

@@ -263,6 +263,9 @@ fn validate_data_type(data_type: &DataType, depth: usize) -> Result<(), GatewayE
             validate_data_type(data_type.value_type(), depth + 1)
         }
         DataType::Row(row_type) => validate_row_type(row_type, depth + 1),
+        DataType::Variant(_) => Err(GatewayError::unsupported(
+            "JSON rows do not support VARIANT",
+        )),
         _ => Ok(()),
     }
 }
@@ -790,6 +793,7 @@ fn decode_scalar(
             decode_decimal(path, value, data_type.precision(), data_type.scale())
         }
         DataType::Bytes(_) => decode_binary(path, value, None),
+        DataType::Variant(_) => Err(path.invalid("VARIANT writes are not supported")),
         DataType::Binary(data_type) => decode_binary(path, value, Some(data_type.length())),
         DataType::Date(_) => decode_date(path, value),
         DataType::Time(data_type) => decode_time(path, value, data_type.precision()),
@@ -828,28 +832,14 @@ fn decode_integer(
 ///
 /// Zero fractional parts and exponent notation are accepted only when the exact result is integral.
 fn integer_lexeme(lexeme: &str) -> Option<i64> {
-    let (negative, unsigned) = match lexeme.strip_prefix('-') {
-        Some(unsigned) => (true, unsigned),
-        None => (false, lexeme.strip_prefix('+').unwrap_or(lexeme)),
-    };
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) if !exponent.contains(['e', 'E']) => {
-            (mantissa, exponent.parse::<i64>().ok()?)
-        }
-        Some(_) => return None,
-        None => (unsigned, 0),
-    };
-    let (integer, fraction) = match mantissa.split_once('.') {
-        Some((integer, fraction)) if !fraction.contains('.') => (integer, Some(fraction)),
-        Some(_) => return None,
-        None => (mantissa, None),
-    };
-    if integer.is_empty()
-        || !integer.bytes().all(|byte| byte.is_ascii_digit())
-        || fraction.is_some_and(|fraction| {
-            fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    {
+    let NumberLexeme {
+        negative,
+        integer,
+        fraction,
+        exponent,
+    } = number_lexeme(lexeme).ok()?;
+    // Preserve the integer spelling contract; DECIMAL also accepts `.5` and `5.`.
+    if integer.is_empty() || fraction.is_some_and(str::is_empty) {
         return None;
     }
 
@@ -891,6 +881,44 @@ fn integer_lexeme(lexeme: &str) -> Option<i64> {
         parsed = parsed.checked_neg()?;
     }
     i64::try_from(parsed).ok()
+}
+
+struct NumberLexeme<'a> {
+    negative: bool,
+    integer: &'a str,
+    fraction: Option<&'a str>,
+    exponent: i64,
+}
+
+fn number_lexeme(lexeme: &str) -> Result<NumberLexeme<'_>, String> {
+    let (negative, unsigned) = match lexeme.strip_prefix('-') {
+        Some(unsigned) => (true, unsigned),
+        None => (false, lexeme.strip_prefix('+').unwrap_or(lexeme)),
+    };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) if !exponent.contains(['e', 'E']) => {
+            (mantissa, parse_decimal_exponent(exponent)?)
+        }
+        Some(_) => return Err("not a decimal number".to_string()),
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) if !fraction.contains('.') => (integer, Some(fraction)),
+        Some(_) => return Err("not a decimal number".to_string()),
+        None => (mantissa, None),
+    };
+    if (integer.is_empty() && fraction.is_none_or(str::is_empty))
+        || !integer.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.is_some_and(|fraction| !fraction.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("not a decimal number".to_string());
+    }
+    Ok(NumberLexeme {
+        negative,
+        integer,
+        fraction,
+        exponent,
+    })
 }
 
 fn decode_float(
@@ -969,49 +997,68 @@ fn decode_decimal(
 }
 
 fn decimal_to_unscaled(text: &str, precision: u32, scale: u32) -> Result<i128, String> {
-    let (negative, unsigned) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (int_part, frac_part) = match unsigned.split_once('.') {
-        Some((int_part, frac_part)) => (int_part, frac_part),
-        None => (unsigned, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return Err("not a decimal number".to_string());
+    let NumberLexeme {
+        negative,
+        integer: int_part,
+        fraction,
+        exponent,
+    } = number_lexeme(text)?;
+    let frac_part = fraction.unwrap_or("");
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    if digits.bytes().all(|byte| byte == b'0') {
+        return Ok(0);
     }
-    if !int_part.chars().all(|character| character.is_ascii_digit())
-        || !frac_part
-            .chars()
-            .all(|character| character.is_ascii_digit())
-    {
-        return Err("not a plain base-10 decimal (exponents are not accepted)".to_string());
-    }
-    let scale = scale as usize;
-    let significant_frac = frac_part.trim_end_matches('0');
-    if significant_frac.len() > scale {
+
+    // Count before padding: even an i64-sized exponent must not allocate its expanded value.
+    let fractional_digits = (frac_part.len() as i128
+        - i128::from(exponent)
+        - (digits.len() - digits.trim_end_matches('0').len()) as i128)
+        .max(0);
+    if fractional_digits > i128::from(scale) {
         return Err(format!(
-            "value has {} fractional digits but the scale is {scale}",
-            significant_frac.len()
+            "value has {fractional_digits} fractional digits but the scale is {scale}"
         ));
     }
-    let mut digits = String::with_capacity(int_part.len() + scale);
-    digits.push_str(int_part);
-    digits.push_str(frac_part.get(..scale.min(frac_part.len())).unwrap_or(""));
-    for _ in frac_part.len()..scale {
-        digits.push('0');
-    }
-    let unscaled: i128 = digits
-        .parse()
-        .map_err(|_| "value does not fit a 128-bit decimal".to_string())?;
-    let trimmed = digits.trim_start_matches('0');
-    let significant = if trimmed.is_empty() { 1 } else { trimmed.len() };
-    if significant > precision as usize {
+    let shift = i128::from(exponent) + i128::from(scale) - frac_part.len() as i128;
+    let significant = digits.trim_start_matches('0').len() as i128 + shift;
+    if significant > i128::from(precision) {
         return Err(format!(
             "value needs {significant} digits of precision but the type allows {precision}"
         ));
     }
+    if shift < 0 {
+        let remove = usize::try_from(
+            shift
+                .checked_neg()
+                .ok_or_else(|| "decimal exponent is out of range".to_string())?,
+        )
+        .map_err(|_| "decimal exponent is out of range".to_string())?;
+        digits.truncate(digits.len() - remove);
+    } else {
+        let append =
+            usize::try_from(shift).map_err(|_| "decimal exponent is out of range".to_string())?;
+        digits.extend(std::iter::repeat_n('0', append));
+    }
+
+    let digits = digits.trim_start_matches('0');
+    let unscaled: i128 = digits
+        .parse()
+        .map_err(|_| "value does not fit a 128-bit decimal".to_string())?;
     Ok(if negative { -unscaled } else { unscaled })
+}
+
+fn parse_decimal_exponent(text: &str) -> Result<i64, String> {
+    let digits = text
+        .strip_prefix(['+', '-'])
+        .filter(|digits| !digits.is_empty())
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("not a decimal number".to_string());
+    }
+    text.parse()
+        .map_err(|_| "decimal exponent is out of range".to_string())
 }
 
 fn decode_binary(
@@ -1272,6 +1319,15 @@ fn finish_map(
     value_type: &DataType,
     entries: Vec<(Datum<'static>, Datum<'static>)>,
 ) -> DecodeResult<Datum<'static>> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (index, (key, _)) in entries.iter().enumerate() {
+        if !seen.insert(key) {
+            return Err(path
+                .map_part(index, "key")
+                .invalid("duplicates an earlier MAP key"));
+        }
+    }
+
     let mut writer = FlussMapWriter::new(entries.len(), key_type, value_type);
     for (key, value) in entries {
         if let Err(error) = writer.write_entry(key, value) {
@@ -1477,6 +1533,7 @@ fn write_element(
         },
         Datum::Array(value) => writer.write_array(index, &value),
         Datum::Map(value) => writer.write_map(index, &value),
+        Datum::Variant(_) => return Err("VARIANT writes are not supported".into()),
         Datum::Row(value) => writer
             .write_row(index, value.as_ref())
             .map_err(|error| format!("could not be encoded as a nested ROW: {error}"))?,
@@ -1718,6 +1775,8 @@ mod tests {
             (DataType::SmallInt(SmallIntType::new()), "-32769"),
             (DataType::Int(IntType::new()), "1.5"),
             (DataType::Int(IntType::new()), "\"1e-1\""),
+            (DataType::Int(IntType::new()), "\".5e1\""),
+            (DataType::Int(IntType::new()), "\"5.\""),
             (
                 DataType::BigInt(BigIntType::new()),
                 "\"9223372036854775808\"",
@@ -1766,7 +1825,29 @@ mod tests {
             panic!("expected decimal");
         };
         assert_eq!(decimal.to_big_decimal().to_string(), "12.34");
-        for json in ["\"12.345\"", "\"1e2\"", "\"1000.00\""] {
+        for (json, expected) in [
+            ("1e2", "100.00"),
+            ("\"1e2\"", "100.00"),
+            ("1234e-2", "12.34"),
+            ("\"+1.234E+1\"", "12.34"),
+            ("\"-1.234e1\"", "-12.34"),
+            ("123400e-4", "12.34"),
+            ("\".5e1\"", "5.00"),
+            ("\"5.\"", "5.00"),
+        ] {
+            let Datum::Decimal(decimal) =
+                decode_one(DataType::Decimal(DecimalType::new(5, 2).unwrap()), json).unwrap()
+            else {
+                panic!("expected decimal");
+            };
+            assert_eq!(decimal.to_big_decimal().to_string(), expected, "{json}");
+        }
+        for json in [
+            "\"1e\"",
+            "\"1e+\"",
+            "\"0einvalid\"",
+            "\"0e9223372036854775808\"",
+        ] {
             assert!(
                 decode_one(DataType::Decimal(DecimalType::new(5, 2).unwrap()), json).is_err(),
                 "{json}"
@@ -1798,6 +1879,44 @@ mod tests {
             panic!("expected float");
         };
         assert!(value.into_inner().is_nan());
+    }
+
+    #[test]
+    fn decimal_errors_report_expanded_precision_and_scale() {
+        for (json, reason) in [
+            (
+                "\"1000.00\"",
+                "value needs 6 digits of precision but the type allows 5",
+            ),
+            (
+                "1e3",
+                "value needs 6 digits of precision but the type allows 5",
+            ),
+            (
+                "\"12.345\"",
+                "value has 3 fractional digits but the scale is 2",
+            ),
+            ("1e-3", "value has 3 fractional digits but the scale is 2"),
+            (
+                "\"1234500e-5\"",
+                "value has 3 fractional digits but the scale is 2",
+            ),
+            (
+                "\"1e9223372036854775807\"",
+                "value needs 9223372036854775810 digits of precision but the type allows 5",
+            ),
+            (
+                "\"1e-9223372036854775808\"",
+                "value has 9223372036854775808 fractional digits but the scale is 2",
+            ),
+        ] {
+            let error =
+                decode_one(DataType::Decimal(DecimalType::new(5, 2).unwrap()), json).unwrap_err();
+            assert!(
+                error.error.to_string().ends_with(reason),
+                "{json}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -1973,6 +2092,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(duplicate.message().contains("duplicate key `a`"));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_in_map_entry_arrays() {
+        for (map_type, json, duplicate_path) in [
+            (
+                DataType::Map(MapType::new(
+                    DataType::String(StringType::new()),
+                    DataType::Int(IntType::new()),
+                )),
+                r#"[{"key":"role","value":1},{"key":"region","value":2},{"key":"role","value":3}]"#,
+                "v[2].key",
+            ),
+            (
+                DataType::Map(MapType::new(
+                    DataType::Int(IntType::new()),
+                    DataType::String(StringType::new()),
+                )),
+                r#"[{"key":7,"value":"first"},{"key":"7","value":"second"}]"#,
+                "v[1].key",
+            ),
+        ] {
+            let error = decode_one(map_type, json).unwrap_err();
+            assert!(!error.is_schema_mismatch(), "{json}");
+            assert!(error.message().contains(duplicate_path), "{json}");
+            assert!(error.message().contains("duplicate"), "{json}");
+        }
     }
 
     #[test]

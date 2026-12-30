@@ -23,6 +23,19 @@
 
 <suppressions>
     <suppress files="DataTypes.java" checks="MethodNameCheck"/>
+    <!-- TODO: Remove this suppression once https://github.com/apache/fluss/issues/4578 is resolved. -->
+    <suppress files="[\\/]ConfigOptions\.java$" checks="FileLength"/>
+
+    <!-- TODO: Refactor CoordinatorEventProcessor and split its tests by responsibility,
+         then remove these FileLength suppressions. Track: https://github.com/apache/fluss/issues/4312 -->
+    <suppress files="[\\/]CoordinatorEventProcessor\.java$" checks="FileLength"/>
+    <suppress files="[\\/]CoordinatorEventProcessorTest\.java$" checks="FileLength"/>
+    <suppress files="FlussAdminITCase.java" checks="FileLength"/>
+    <!-- TODO: Refactor Replica and then remove this suppression. -->
+    <suppress files="[\\/]Replica\.java$" checks="FileLength"/>
+    <!-- FIP-45 proof of concept: upstream ReplicaManager is within five lines of the limit, so
+         even the hooks into ColumnGroupReplicaSupport take it over. -->
+    <suppress files="[\\/]ReplicaManager\.java$" checks="FileLength"/>
 
     <!-- target directory is not relevant for checkstyle -->
     <suppress

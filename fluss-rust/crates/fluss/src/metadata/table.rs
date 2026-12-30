@@ -537,10 +537,24 @@ impl SchemaBuilder {
         primary_key: Option<&PrimaryKey>,
     ) -> Result<Vec<Column>> {
         let names: Vec<_> = columns.iter().map(|c| &c.name).collect();
+        if names.iter().any(|name| name.trim().is_empty()) {
+            return Err(Error::invalid_table(
+                "Field names must contain at least one non-whitespace character.",
+            ));
+        }
         if let Some(duplicates) = Self::find_duplicates(&names) {
             return Err(Error::invalid_table(format!(
                 "Duplicate column names found: {duplicates:?}"
             )));
+        }
+        for column in columns {
+            column
+                .data_type()
+                .validate_row_field_names()
+                .map_err(|error| match error {
+                    IllegalArgument { message } => Error::invalid_table(message),
+                    other => other,
+                })?;
         }
 
         let Some(pk) = primary_key else {
@@ -1162,6 +1176,7 @@ pub struct TableInfo {
     /// Resolved once at construction. The failure is held rather than raised so
     /// that a malformed property only breaks writers, not metadata loading.
     stats_index_mapping: std::result::Result<Vec<usize>, String>,
+    bucket_count_epoch: i64,
 }
 
 impl TableInfo {
@@ -1244,9 +1259,50 @@ pub struct TableConfig {
     pub properties: HashMap<String, String>,
 }
 
+/// Merge engine configured for a primary-key table.
+///
+/// The absence of `table.merge-engine` is the ordinary deduplicate/upsert
+/// behavior. These explicit engines require semantics different from the
+/// deduplicate current-view reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString)]
+#[strum(ascii_case_insensitive)]
+pub enum MergeEngineType {
+    #[strum(serialize = "first_row")]
+    FirstRow,
+    #[strum(serialize = "versioned")]
+    Versioned,
+    #[strum(serialize = "aggregation")]
+    Aggregation,
+}
+
+impl Display for MergeEngineType {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::FirstRow => "first_row",
+            Self::Versioned => "versioned",
+            Self::Aggregation => "aggregation",
+        })
+    }
+}
+
 impl TableConfig {
     pub fn from_properties(properties: HashMap<String, String>) -> Self {
         TableConfig { properties }
+    }
+
+    /// Returns whether lake storage is enabled for the table.
+    ///
+    /// A table may preconfigure `table.datalake.format` while leaving lake
+    /// storage disabled, so callers must not infer enablement from the format.
+    pub fn is_datalake_enabled(&self) -> Result<bool> {
+        match self.properties.get("table.datalake.enabled") {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(Error::invalid_table(format!(
+                "Invalid table.datalake.enabled {value:?}: expected true or false"
+            ))),
+        }
     }
 
     pub fn get_arrow_compression_info(&self) -> Result<ArrowCompressionInfo> {
@@ -1294,6 +1350,20 @@ impl TableConfig {
             .map(String::as_str)
             .unwrap_or(DEFAULT_LOG_FORMAT);
         LogFormat::parse(log_format)
+    }
+
+    /// Returns the explicitly configured primary-key merge engine.
+    ///
+    /// `None` is the default deduplicate/upsert behavior.
+    pub fn get_merge_engine_type(&self) -> Result<Option<MergeEngineType>> {
+        self.properties
+            .get("table.merge-engine")
+            .map(|value| {
+                value.parse().map_err(|error| {
+                    Error::invalid_table(format!("Invalid table.merge-engine {value:?}: {error}"))
+                })
+            })
+            .transpose()
     }
 
     pub fn get_auto_partition_strategy(&self) -> AutoPartitionStrategy {
@@ -1417,7 +1487,13 @@ impl TableInfo {
             created_time,
             modified_time,
             stats_index_mapping,
+            bucket_count_epoch: 0,
         }
+    }
+
+    pub fn with_bucket_count_epoch(mut self, bucket_count_epoch: i64) -> Self {
+        self.bucket_count_epoch = bucket_count_epoch;
+        self
     }
 
     pub fn get_table_path(&self) -> &TablePath {
@@ -1486,6 +1562,11 @@ impl TableInfo {
 
     pub fn get_num_buckets(&self) -> i32 {
         self.num_buckets
+    }
+
+    /// Above 0, `bucket.num` has changed and partitions may differ from `num_buckets`.
+    pub fn get_bucket_count_epoch(&self) -> i64 {
+        self.bucket_count_epoch
     }
 
     pub fn get_properties(&self) -> &HashMap<String, String> {
@@ -1579,6 +1660,23 @@ impl Display for TableInfo {
     }
 }
 
+/// The owner of a bucket layout: a non-partitioned table, or one partition of a partitioned table.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum TableOrPartition {
+    Table(TableId),
+    Partition(PartitionId),
+}
+
+impl TableOrPartition {
+    /// Returns the partition when `partition_id` is set, otherwise the table.
+    pub fn of(table_id: TableId, partition_id: Option<PartitionId>) -> Self {
+        match partition_id {
+            Some(partition_id) => TableOrPartition::Partition(partition_id),
+            None => TableOrPartition::Table(table_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq)]
 pub struct TableBucket {
     table_id: TableId,
@@ -1617,6 +1715,10 @@ impl TableBucket {
 
     pub fn partition_id(&self) -> Option<PartitionId> {
         self.partition_id
+    }
+
+    pub fn table_or_partition(&self) -> TableOrPartition {
+        TableOrPartition::of(self.table_id, self.partition_id)
     }
 
     pub fn to_pb(&self) -> crate::proto::PbTableBucket {
@@ -1710,6 +1812,20 @@ mod tests {
     }
 
     #[test]
+    fn blank_column_names_are_rejected() {
+        let err = Schema::builder()
+            .column(" \t", DataTypes::int())
+            .build()
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Field names must contain at least one non-whitespace character."),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn multiple_primary_keys_are_rejected() {
         let err = Schema::builder()
             .column("id", DataTypes::int())
@@ -1723,6 +1839,82 @@ mod tests {
                 .contains("Multiple primary keys are not supported."),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn invalid_nested_row_field_names_are_rejected() {
+        let err = Schema::builder()
+            .column(
+                "payload",
+                DataTypes::array(DataTypes::map(
+                    DataTypes::string(),
+                    DataTypes::row(vec![
+                        DataTypes::field("value", DataTypes::int()),
+                        DataTypes::field("value", DataTypes::bigint()),
+                    ]),
+                )),
+            )
+            .build()
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Field names must be unique. Found duplicates:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn table_config_parses_explicit_merge_engines_and_keeps_default_deduplicate() {
+        let default = TableConfig::from_properties(HashMap::new());
+        assert_eq!(default.get_merge_engine_type().unwrap(), None);
+
+        for (value, expected) in [
+            ("first_row", MergeEngineType::FirstRow),
+            ("VERSIONED", MergeEngineType::Versioned),
+            ("aggregation", MergeEngineType::Aggregation),
+        ] {
+            let config = TableConfig::from_properties(HashMap::from([(
+                "table.merge-engine".to_string(),
+                value.to_string(),
+            )]));
+            assert_eq!(config.get_merge_engine_type().unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn table_config_rejects_unknown_merge_engine() {
+        let config = TableConfig::from_properties(HashMap::from([(
+            "table.merge-engine".to_string(),
+            "deduplicate".to_string(),
+        )]));
+
+        assert!(config.get_merge_engine_type().is_err());
+    }
+
+    #[test]
+    fn table_config_distinguishes_lake_format_from_lake_enablement() {
+        let format_only = TableConfig::from_properties(HashMap::from([(
+            "table.datalake.format".to_string(),
+            "paimon".to_string(),
+        )]));
+        assert!(!format_only.is_datalake_enabled().unwrap());
+
+        let enabled = TableConfig::from_properties(HashMap::from([
+            ("table.datalake.enabled".to_string(), "TRUE".to_string()),
+            ("table.datalake.format".to_string(), "paimon".to_string()),
+        ]));
+        assert!(enabled.is_datalake_enabled().unwrap());
+    }
+
+    #[test]
+    fn table_config_rejects_invalid_lake_enablement() {
+        let config = TableConfig::from_properties(HashMap::from([(
+            "table.datalake.enabled".to_string(),
+            "yes".to_string(),
+        )]));
+
+        assert!(config.is_datalake_enabled().is_err());
     }
 
     #[test]

@@ -19,12 +19,19 @@ package org.apache.fluss.flink.utils;
 
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.ConsumerOffsetReset;
+import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
+import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.configuration.ConfigurationUtils;
@@ -42,23 +49,76 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-import static org.apache.fluss.config.ConfigOptions.CLIENT_SCANNER_IO_TMP_DIR;
+import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.config.ConfigOptions.LAKE_TIERING_IO_TMP_DIRS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_BOUNDED_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_BOUNDED_TIMESTAMP;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP;
+import static org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode.GROUP_OFFSETS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode.TIMESTAMP;
+import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 
 /** Utility class for {@link FlinkConnectorOptions}. */
 public class FlinkConnectorOptionsUtils {
 
+    /** Resolves the visibility boundary shared by SQL and DataStream scans. */
+    public static ReadMode resolveScanReadMode(
+            ScanReadMode requestedMode,
+            boolean streaming,
+            boolean fullStartup,
+            boolean hasPrimaryKey,
+            boolean hasSyncIndex,
+            boolean enableLakeSource,
+            TablePath tablePath) {
+        if (requestedMode == ScanReadMode.AUTO) {
+            return streaming && fullStartup && hasPrimaryKey && !enableLakeSource && hasSyncIndex
+                    ? ReadMode.SYNC_INDEX_WATERMARK
+                    : ReadMode.HIGH_WATERMARK;
+        }
+        if (requestedMode == ScanReadMode.SYNC_INDEX_WATERMARK) {
+            if (!hasPrimaryKey) {
+                throw new ValidationException(
+                        "scan.read-mode='sync-index-watermark' requires a primary key on "
+                                + tablePath);
+            }
+            if (enableLakeSource) {
+                throw new ValidationException(
+                        "scan.read-mode='sync-index-watermark' does not support lake union reads on "
+                                + tablePath
+                                + ". Use $stream or disable lake union reads.");
+            }
+        }
+        return resolveLogReadMode(requestedMode, streaming, tablePath);
+    }
+
+    /** Resolves log visibility for scans that wait for indexes only on explicit request. */
+    public static ReadMode resolveLogReadMode(
+            ScanReadMode requestedMode, boolean streaming, TablePath tablePath) {
+        if (requestedMode != ScanReadMode.SYNC_INDEX_WATERMARK) {
+            return ReadMode.HIGH_WATERMARK;
+        }
+        if (!streaming) {
+            throw new ValidationException(
+                    "scan.read-mode='sync-index-watermark' does not support batch scans of "
+                            + tablePath);
+        }
+        return ReadMode.SYNC_INDEX_WATERMARK;
+    }
+
     private static final DateTimeFormatter DATE_TIME_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private static final org.apache.fluss.config.ConfigOption<Boolean> COMMIT_OFFSET_ON_CHECKPOINT =
+            org.apache.fluss.config.ConfigBuilder.key(
+                            FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key())
+                    .booleanType()
+                    .noDefaultValue();
 
     public static ZoneId getLocalTimeZone(String timeZone) {
         return TableConfigOptions.LOCAL_TIME_ZONE.defaultValue().equals(timeZone)
@@ -67,9 +127,55 @@ public class FlinkConnectorOptionsUtils {
     }
 
     public static void validateTableSourceOptions(ReadableConfig tableOptions) {
+        if (commitOffsetsOnCheckpoint(tableOptions)) {
+            validateConsumerGroupId(
+                    tableOptions, FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT.key());
+        }
         validateScanStartupMode(tableOptions);
         validateScanBoundedMode(tableOptions);
         validateScanSplitAssignmentBatchSize(tableOptions);
+    }
+
+    public static boolean commitOffsetsOnCheckpoint(ReadableConfig tableOptions) {
+        return tableOptions
+                .getOptional(FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT)
+                .orElseGet(
+                        () ->
+                                tableOptions
+                                        .getOptional(
+                                                toFlinkOption(
+                                                        ConfigOptions.CLIENT_CONSUMER_GROUP_ID))
+                                        .isPresent());
+    }
+
+    public static boolean commitOffsetsOnCheckpoint(Configuration flussConfig) {
+        return flussConfig
+                .getOptional(COMMIT_OFFSET_ON_CHECKPOINT)
+                .orElseGet(() -> flussConfig.get(ConfigOptions.CLIENT_CONSUMER_GROUP_ID) != null);
+    }
+
+    public static boolean commitOffsetsOnCheckpoint(Map<String, String> tableOptions) {
+        return commitOffsetsOnCheckpoint(
+                org.apache.flink.configuration.Configuration.fromMap(tableOptions));
+    }
+
+    private static void validateConsumerGroupId(
+            ReadableConfig tableOptions, String requiringOptionKey) {
+        String groupId =
+                tableOptions
+                        .getOptional(toFlinkOption(ConfigOptions.CLIENT_CONSUMER_GROUP_ID))
+                        .orElse(null);
+        try {
+            GroupId.of(groupId);
+        } catch (InvalidConsumerGroupIdException e) {
+            throw new ValidationException(
+                    String.format(
+                            "Option '%s' requires a valid '%s': %s",
+                            requiringOptionKey,
+                            ConfigOptions.CLIENT_CONSUMER_GROUP_ID.key(),
+                            e.getMessage()),
+                    e);
+        }
     }
 
     /**
@@ -83,6 +189,10 @@ public class FlinkConnectorOptionsUtils {
      *   <li>FIRST_ROW/VERSIONED: merge semantics require same-key records go to same task
      * </ul>
      *
+     * <p>Additionally, the AGGREGATION merge engine enables Undo Recovery on the sink, whose
+     * one-writer-per-bucket assumption further excludes BUCKET_BALANCE; see {@link
+     * #validateDistributionModeForUndoRecovery}.
+     *
      * @param mergeEngineType the merge engine type (can be null for non-merge-engine tables)
      * @param distributionMode the distribution mode configured for the sink
      * @throws IllegalArgumentException if distribution mode is incompatible with merge engine
@@ -91,14 +201,53 @@ public class FlinkConnectorOptionsUtils {
             @Nullable MergeEngineType mergeEngineType, DistributionMode distributionMode) {
         if (mergeEngineType != null
                 && distributionMode != DistributionMode.BUCKET
+                && distributionMode != DistributionMode.BUCKET_BALANCE
                 && distributionMode != DistributionMode.AUTO) {
             throw new IllegalArgumentException(
                     String.format(
                             "For primary key tables with merge engine ('%s'), "
-                                    + "'sink.distribution-mode' must be 'bucket' or 'auto' (default). "
-                                    + "Disabling shuffle breaks merge semantics because records with the same key "
+                                    + "'sink.distribution-mode' must be 'bucket', 'bucket_balance' or 'auto' (default). "
+                                    + "Disabling keyed shuffle breaks merge semantics because records with the same key "
                                     + "must be processed by the same task. Current mode: %s",
                             mergeEngineType, distributionMode));
+        }
+        // The AGGREGATION merge engine enables Undo Recovery on the sink; the
+        // one-writer-per-bucket constraint of Undo Recovery further excludes BUCKET_BALANCE.
+        validateDistributionModeForUndoRecovery(
+                mergeEngineType == MergeEngineType.AGGREGATION, distributionMode);
+    }
+
+    /**
+     * Validates that the distribution mode is safe for the sink's Undo Recovery.
+     *
+     * <p>Undo Recovery, which is enabled automatically for aggregation tables, assumes each bucket
+     * is written by exactly one sink subtask: the writer state tracks the last written offset per
+     * bucket and fails on conflicting offsets during recovery. BUCKET_BALANCE and NONE may fan one
+     * bucket out to several subtasks and break that assumption.
+     *
+     * <p>This is the single guard shared by the entry-point validation ({@link
+     * #validateDistributionModeForMergeEngine}) and the sink builder's defense-in-depth check, so
+     * the two can never drift apart.
+     *
+     * @param enableUndoRecovery whether Undo Recovery is enabled for the sink
+     * @param distributionMode the distribution mode configured for the sink
+     * @throws IllegalArgumentException if the distribution mode may fan one bucket out to several
+     *     subtasks while Undo Recovery is enabled
+     */
+    public static void validateDistributionModeForUndoRecovery(
+            boolean enableUndoRecovery, DistributionMode distributionMode) {
+        if (enableUndoRecovery
+                && distributionMode != DistributionMode.AUTO
+                && distributionMode != DistributionMode.BUCKET) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "'sink.distribution-mode' = '%s' is not supported when Undo Recovery "
+                                    + "is enabled (automatic for the aggregation merge engine): "
+                                    + "Undo Recovery assumes each bucket is written by exactly one "
+                                    + "sink subtask, but this distribution mode may fan one bucket "
+                                    + "out to several subtasks. Please use 'bucket' or 'auto' "
+                                    + "(default) instead.",
+                            distributionMode));
         }
     }
 
@@ -112,6 +261,14 @@ public class FlinkConnectorOptionsUtils {
                             tableOptions.get(SCAN_STARTUP_TIMESTAMP),
                             SCAN_STARTUP_TIMESTAMP.key(),
                             timeZone);
+        } else if (scanStartupMode == GROUP_OFFSETS) {
+            options.groupId =
+                    tableOptions
+                            .getOptional(toFlinkOption(ConfigOptions.CLIENT_CONSUMER_GROUP_ID))
+                            .orElse(null);
+            options.consumerOffsetReset =
+                    tableOptions.get(
+                            toFlinkOption(ConfigOptions.CLIENT_CONSUMER_AUTO_OFFSET_RESET));
         }
         return options;
     }
@@ -207,6 +364,9 @@ public class FlinkConnectorOptionsUtils {
 
     private static void validateScanStartupMode(ReadableConfig tableOptions) {
         ScanStartupMode scanStartupMode = tableOptions.get(SCAN_STARTUP_MODE);
+        if (scanStartupMode == GROUP_OFFSETS) {
+            validateConsumerGroupId(tableOptions, SCAN_STARTUP_MODE.key());
+        }
         if (scanStartupMode == TIMESTAMP) {
             if (!tableOptions.getOptional(SCAN_STARTUP_TIMESTAMP).isPresent()) {
                 throw new ValidationException(
@@ -275,7 +435,7 @@ public class FlinkConnectorOptionsUtils {
     public static String getClientScannerIoTmpDir(
             Configuration flussConf, org.apache.flink.configuration.Configuration flinkConfig) {
         return flussConf
-                .getOptional(CLIENT_SCANNER_IO_TMP_DIR)
+                .getOptional(CLIENT_IO_TMP_DIR)
                 .orElseGet(
                         () ->
                                 new File(
@@ -310,6 +470,8 @@ public class FlinkConnectorOptionsUtils {
     public static class StartupOptions {
         public ScanStartupMode startupMode;
         public long startupTimestampMs;
+        public String groupId;
+        public ConsumerOffsetReset consumerOffsetReset;
     }
 
     /** Immutable Fluss bounded options. */

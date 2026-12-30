@@ -811,10 +811,12 @@ class RetainedRowsTest {
             long filteredEndOffset,
             long groupHighWatermark) {
         FetchLogResultForBucket result =
-                (filteredEndOffset < 0
-                                ? new FetchLogResultForBucket(tb, base, 1_000_000L)
-                                : new FetchLogResultForBucket(
-                                        tb, base, 1_000_000L, filteredEndOffset))
+                FetchLogResultForBucket.records(
+                                tb,
+                                base,
+                                1_000_000L,
+                                filteredEndOffset < 0 ? -1L : filteredEndOffset,
+                                -1L)
                         .withColumnGroups(
                                 Collections.singletonMap(
                                         GROUP,

@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.TabletServerInfo;
 import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
+import org.apache.fluss.cluster.rebalance.RebalanceResultForBucket;
 import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -27,7 +28,11 @@ import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
@@ -36,27 +41,28 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.rpc.messages.AdjustIsrResponse;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.rpc.messages.CommitRemoteLogManifestResponse;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetRequest;
-import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
-import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
+import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
-import org.apache.fluss.server.coordinator.event.AccessContextEvent;
+import org.apache.fluss.server.coordinator.TestingControlledNotifyGateway.PendingNotify;
 import org.apache.fluss.server.coordinator.event.AdjustIsrReceivedEvent;
 import org.apache.fluss.server.coordinator.event.CommitKvSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitRemoteLogManifestEvent;
 import org.apache.fluss.server.coordinator.event.CoordinatorEventManager;
+import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrRequestContext;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
 import org.apache.fluss.server.coordinator.event.RetryOfflineLeaderEvent;
-import org.apache.fluss.server.coordinator.lease.KvSnapshotLeaseManager;
 import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
 import org.apache.fluss.server.coordinator.statemachine.BucketState;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaState;
@@ -65,47 +71,46 @@ import org.apache.fluss.server.entity.CommitKvSnapshotData;
 import org.apache.fluss.server.entity.CommitRemoteLogManifestData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.TablePropertyChanges;
+import org.apache.fluss.server.kv.SecondaryIndexTestUtils;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.ZooKeeperCompletedSnapshotHandleStore;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.TableMetadata;
+import org.apache.fluss.server.metadata.TabletServerResource;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.NOPErrorHandler;
-import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
-import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
 import org.apache.fluss.server.zk.data.ZkData;
-import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
-import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
-import org.apache.fluss.testutils.common.AllCallbackWrapper;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
-import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
-import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
-import org.apache.fluss.utils.concurrent.FlussScheduler;
-import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.types.Tuple2;
 
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -115,11 +120,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
-import java.util.function.Function;
+import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -131,6 +135,7 @@ import static org.apache.fluss.server.coordinator.statemachine.BucketState.Offli
 import static org.apache.fluss.server.coordinator.statemachine.BucketState.OnlineBucket;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OfflineReplica;
 import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.OnlineReplica;
+import static org.apache.fluss.server.metadata.PartitionMetadata.DELETED_PARTITION_NAME;
 import static org.apache.fluss.server.testutils.KvTestUtils.mockCompletedSnapshot;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getAdjustIsrResponseData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
@@ -138,10 +143,11 @@ import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignm
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link CoordinatorEventProcessor}. */
-class CoordinatorEventProcessorTest {
+class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
 
     private static final int N_BUCKETS = 3;
     private static final int REPLICATION_FACTOR = 3;
@@ -157,107 +163,6 @@ class CoordinatorEventProcessorTest {
                     .property(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key(), "true")
                     .build()
                     .withReplicationFactor(REPLICATION_FACTOR);
-
-    @RegisterExtension
-    public static final AllCallbackWrapper<ZooKeeperExtension> ZOO_KEEPER_EXTENSION_WRAPPER =
-            new AllCallbackWrapper<>(new ZooKeeperExtension());
-
-    private static ZooKeeperClient zookeeperClient;
-    private static MetadataManager metadataManager;
-    private static ZkEpoch zkEpoch;
-
-    private CoordinatorEventProcessor eventProcessor;
-    private final String defaultDatabase = "db";
-    private TestCoordinatorChannelManager testCoordinatorChannelManager;
-    private AutoPartitionManager autoPartitionManager;
-    private LakeTableTieringManager lakeTableTieringManager;
-    private CompletedSnapshotStoreManager completedSnapshotStoreManager;
-    private CoordinatorMetadataCache serverMetadataCache;
-    private ReplicaCapacityController replicaCapacityController;
-    private KvSnapshotLeaseManager kvSnapshotLeaseManager;
-    private Scheduler scheduler;
-    private String remoteDataDir;
-
-    @BeforeAll
-    static void baseBeforeAll() throws Exception {
-        zookeeperClient =
-                ZOO_KEEPER_EXTENSION_WRAPPER
-                        .getCustomExtension()
-                        .getZooKeeperClient(NOPErrorHandler.INSTANCE);
-        metadataManager =
-                new MetadataManager(
-                        zookeeperClient,
-                        new Configuration(),
-                        new LakeCatalogDynamicLoader(new Configuration(), null, true));
-
-        // register coordinator server
-        zookeeperClient.registerCoordinatorLeader(
-                new CoordinatorAddress(
-                        "2", Endpoint.fromListenersString("CLIENT://localhost:10012")));
-
-        zkEpoch = zookeeperClient.fenceBecomeCoordinatorLeader("2");
-        // register 3 tablet servers
-        for (int i = 0; i < 3; i++) {
-            zookeeperClient.registerTabletServer(
-                    i,
-                    new TabletServerRegistration(
-                            "rack" + i,
-                            Collections.singletonList(
-                                    new Endpoint("host" + i, 1000, DEFAULT_LISTENER_NAME)),
-                            System.currentTimeMillis()));
-        }
-    }
-
-    @BeforeEach
-    void beforeEach() {
-        serverMetadataCache = new CoordinatorMetadataCache();
-        // set a test channel manager for the context
-        testCoordinatorChannelManager = new TestCoordinatorChannelManager();
-        lakeTableTieringManager =
-                new LakeTableTieringManager(TestingMetricGroups.LAKE_TIERING_METRICS);
-        remoteDataDir = zookeeperClient.getDefaultRemoteDataDir();
-        Configuration conf = new Configuration();
-        conf.setString(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
-        replicaCapacityController = new ReplicaCapacityController(conf, serverMetadataCache);
-        autoPartitionManager =
-                new AutoPartitionManager(
-                        serverMetadataCache,
-                        metadataManager,
-                        new RemoteDirDynamicLoader(conf),
-                        conf,
-                        replicaCapacityController);
-        kvSnapshotLeaseManager =
-                new KvSnapshotLeaseManager(
-                        Duration.ofMinutes(10).toMillis(),
-                        zookeeperClient,
-                        remoteDataDir,
-                        SystemClock.getInstance(),
-                        TestingMetricGroups.COORDINATOR_METRICS);
-        kvSnapshotLeaseManager.start();
-
-        scheduler = new FlussScheduler(1);
-        scheduler.startup();
-
-        eventProcessor = buildCoordinatorEventProcessor();
-        eventProcessor.startup();
-        metadataManager.createDatabase(
-                defaultDatabase, DatabaseDescriptor.builder().build(), false);
-        completedSnapshotStoreManager = eventProcessor.completedSnapshotStoreManager();
-    }
-
-    @AfterEach
-    void afterEach() throws Exception {
-        if (eventProcessor != null) {
-            eventProcessor.shutdown();
-        }
-        if (scheduler != null) {
-            scheduler.shutdown();
-        }
-        metadataManager.dropDatabase(defaultDatabase, false, true);
-        // clear the assignment info for all tables;
-        ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().cleanupPath(TableIdsZNode.path());
-        ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().cleanupPath(PartitionIdsZNode.path());
-    }
 
     @Test
     void testLoadedAssignmentsTrackKnownKvAndUnknownTablesConservatively() throws Exception {
@@ -276,7 +181,7 @@ class CoordinatorEventProcessorTest {
         fromCtx(
                 ctx -> {
                     long now = System.currentTimeMillis();
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_kv"),
                                     kvTableId,
@@ -285,7 +190,7 @@ class CoordinatorEventProcessorTest {
                                     remoteDataDir,
                                     now,
                                     now));
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_log"),
                                     logTableId,
@@ -311,6 +216,68 @@ class CoordinatorEventProcessorTest {
                     return null;
                 });
         assertThat(fromCtx(CoordinatorContext::getKvBucketCount)).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "unreadable", "stale_owner"})
+    void testFailoverPreservesAssignmentWithInvalidIndexRegistration(String corruption)
+            throws Exception {
+        initCoordinatorChannel();
+        TablePath path = TablePath.of(defaultDatabase, "failover_index");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        metadataManager.createTableWithIndexes(
+                path,
+                remoteDataDir,
+                descriptor,
+                assignment,
+                Collections.singletonMap("by_value", assignment),
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                false);
+        IndexRegistration registration =
+                zookeeperClient.getIndexRegistrations(path, descriptor.getSchema()).get("by_value");
+        long indexId = registration.getIndexTableId();
+        verifyTableCreated(indexId, assignment, 1, 1);
+        eventProcessor.shutdown();
+        String registrationPath = IndexZNode.path(path, "by_value");
+        if ("missing".equals(corruption)) {
+            zookeeperClient.getCuratorClient().delete().forPath(registrationPath);
+        } else if ("unreadable".equals(corruption)) {
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, new byte[] {'{'});
+        } else {
+            IndexRegistration staleOwner =
+                    new IndexRegistration(
+                            registration.getMainTableId() + 1000,
+                            indexId,
+                            registration.getBucketCount(),
+                            registration.getProperties(),
+                            registration.getRemoteDataDir());
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, IndexZNode.encode(staleOwner));
+        }
+        eventProcessor = buildCoordinatorEventProcessor();
+        initCoordinatorChannel();
+        assertThatThrownBy(eventProcessor::startup)
+                .hasMessageContaining("Fail to initialize coordinator context");
+        assertThat(zookeeperClient.getTableAssignment(indexId)).isPresent();
     }
 
     @Test
@@ -521,7 +488,9 @@ class CoordinatorEventProcessorTest {
                 new TabletServerRegistration(
                         "rack3",
                         Endpoint.fromListenersString(DEFAULT_LISTENER_NAME + "://host3:1234"),
-                        System.currentTimeMillis());
+                        System.currentTimeMillis(),
+                        TabletServerResource.unknown(),
+                        null);
         client.registerTabletServer(newlyServerId, tabletServerRegistration);
 
         // retry until the tablet server register event is been handled
@@ -737,7 +706,11 @@ class CoordinatorEventProcessorTest {
                 coordinatorEventManager.put(
                         new CommitKvSnapshotEvent(
                                 new CommitKvSnapshotData(
-                                        completedSnapshot, coordinatorEpoch, bucketLeaderEpoch),
+                                        completedSnapshot,
+                                        coordinatorEpoch,
+                                        bucketLeaderEpoch,
+                                        null,
+                                        null),
                                 responseCompletableFuture));
 
                 // get the response
@@ -765,7 +738,11 @@ class CoordinatorEventProcessorTest {
         coordinatorEventManager.put(
                 new CommitKvSnapshotEvent(
                         new CommitKvSnapshotData(
-                                completedSnapshot, coordinatorEpoch, invalidBucketLeaderEpoch),
+                                completedSnapshot,
+                                coordinatorEpoch,
+                                invalidBucketLeaderEpoch,
+                                null,
+                                null),
                         responseCompletableFuture));
         assertThatThrownBy(responseCompletableFuture::get)
                 .cause()
@@ -778,11 +755,163 @@ class CoordinatorEventProcessorTest {
         coordinatorEventManager.put(
                 new CommitKvSnapshotEvent(
                         new CommitKvSnapshotData(
-                                completedSnapshot, bucketLeaderEpoch, invalidCoordinatorEpoch),
+                                completedSnapshot,
+                                bucketLeaderEpoch,
+                                invalidCoordinatorEpoch,
+                                null,
+                                null),
                         responseCompletableFuture));
         assertThatThrownBy(responseCompletableFuture::get)
                 .cause()
                 .isInstanceOf(InvalidCoordinatorException.class);
+    }
+
+    @Test
+    void testMetricsRemainCollectableAfterDropTableFailure() throws Exception {
+        eventProcessor.shutdown();
+
+        FailingUpdateMetadataChannelManager failingChannelManager =
+                new FailingUpdateMetadataChannelManager();
+        testCoordinatorChannelManager = failingChannelManager;
+        eventProcessor = buildCoordinatorEventProcessor();
+        eventProcessor.startup();
+        completedSnapshotStoreManager = eventProcessor.completedSnapshotStoreManager();
+
+        TablePath tablePath = TablePath.of(defaultDatabase, "test_metrics_during_drop_table");
+        initCoordinatorChannel();
+        TableAssignment tableAssignment =
+                generateAssignment(
+                        N_BUCKETS,
+                        REPLICATION_FACTOR,
+                        new TabletServerInfo[] {
+                            new TabletServerInfo(0, "rack0"),
+                            new TabletServerInfo(1, "rack1"),
+                            new TabletServerInfo(2, "rack2")
+                        });
+        long tableId =
+                metadataManager.createTable(
+                        tablePath, remoteDataDir, TEST_TABLE, tableAssignment, false);
+        verifyTableCreated(tableId, tableAssignment, N_BUCKETS, REPLICATION_FACTOR);
+
+        List<TableBucket> tableBuckets = allTableBuckets(tableId, N_BUCKETS);
+        List<AbstractMetricGroup> bucketMetricGroups = new ArrayList<>();
+        List<Gauge<?>> inFlightGauges = new ArrayList<>();
+        for (TableBucket tableBucket : tableBuckets) {
+            completedSnapshotStoreManager.getOrCreateCompletedSnapshotStore(tablePath, tableBucket);
+            AbstractMetricGroup bucketMetricGroup =
+                    (AbstractMetricGroup)
+                            TestingMetricGroups.COORDINATOR_METRICS.getTableBucketMetricGroup(
+                                    tablePath, tableBucket);
+            assertThat(bucketMetricGroup).isNotNull();
+            bucketMetricGroups.add(bucketMetricGroup);
+            inFlightGauges.add(
+                    (Gauge<?>) bucketMetricGroup.getMetrics().get(MetricNames.KV_NUM_SNAPSHOTS));
+            inFlightGauges.add(
+                    (Gauge<?>)
+                            bucketMetricGroup.getMetrics().get(MetricNames.KV_ALL_SNAPSHOT_SIZE));
+        }
+        assertThat(inFlightGauges).doesNotContainNull();
+
+        failingChannelManager.failNextUpdateMetadata(request -> true);
+        metadataManager.dropTable(tablePath, false);
+        failingChannelManager.awaitFailure();
+        fromCtx(context -> null);
+
+        assertThat(completedSnapshotStoreManager.getBucketCompletedSnapshotStores()).isEmpty();
+        assertThat(bucketMetricGroups).allMatch(AbstractMetricGroup::isClosed);
+        assertThat(tableBuckets)
+                .allSatisfy(
+                        tableBucket ->
+                                assertThat(
+                                                TestingMetricGroups.COORDINATOR_METRICS
+                                                        .getTableBucketMetricGroup(
+                                                                tablePath, tableBucket))
+                                        .isNull());
+        assertThatCode(() -> inFlightGauges.forEach(Gauge::getValue)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testMetricsRemainCollectableAfterDropPartitionFailure() throws Exception {
+        eventProcessor.shutdown();
+
+        FailingUpdateMetadataChannelManager failingChannelManager =
+                new FailingUpdateMetadataChannelManager();
+        testCoordinatorChannelManager = failingChannelManager;
+        eventProcessor = buildCoordinatorEventProcessor();
+        eventProcessor.startup();
+        completedSnapshotStoreManager = eventProcessor.completedSnapshotStoreManager();
+
+        TablePath tablePath = TablePath.of(defaultDatabase, "test_metrics_during_drop_partition");
+        initCoordinatorChannel();
+        long tableId =
+                metadataManager.createTable(
+                        tablePath, remoteDataDir, getPartitionedTable(), null, false);
+        Map<Integer, BucketAssignment> assignments =
+                generateAssignment(
+                                N_BUCKETS,
+                                REPLICATION_FACTOR,
+                                new TabletServerInfo[] {
+                                    new TabletServerInfo(0, "rack0"),
+                                    new TabletServerInfo(1, "rack1"),
+                                    new TabletServerInfo(2, "rack2")
+                                })
+                        .getBucketAssignments();
+        PartitionAssignment partitionAssignment = new PartitionAssignment(tableId, assignments);
+        PartitionIdName partition =
+                preparePartitionAssignment(tablePath, tableId, partitionAssignment).f0;
+        failingChannelManager.failNextUpdateMetadata(
+                request ->
+                        request.getPartitionMetadatasList().stream()
+                                .anyMatch(
+                                        metadata ->
+                                                metadata.getTableId() == tableId
+                                                        && metadata.getPartitionId()
+                                                                == partition.partitionId
+                                                        && DELETED_PARTITION_NAME.equals(
+                                                                metadata.getPartitionName())));
+        verifyPartitionCreated(
+                new TablePartition(tableId, partition.partitionId),
+                partitionAssignment,
+                N_BUCKETS,
+                REPLICATION_FACTOR);
+
+        List<TableBucket> tableBuckets = allTableBuckets(tableId, partition.partitionId, N_BUCKETS);
+        List<AbstractMetricGroup> bucketMetricGroups = new ArrayList<>();
+        List<Gauge<?>> inFlightGauges = new ArrayList<>();
+        for (TableBucket tableBucket : tableBuckets) {
+            completedSnapshotStoreManager.getOrCreateCompletedSnapshotStore(tablePath, tableBucket);
+            AbstractMetricGroup bucketMetricGroup =
+                    (AbstractMetricGroup)
+                            TestingMetricGroups.COORDINATOR_METRICS.getTableBucketMetricGroup(
+                                    tablePath, tableBucket);
+            assertThat(bucketMetricGroup).isNotNull();
+            bucketMetricGroups.add(bucketMetricGroup);
+            inFlightGauges.add(
+                    (Gauge<?>) bucketMetricGroup.getMetrics().get(MetricNames.KV_NUM_SNAPSHOTS));
+            inFlightGauges.add(
+                    (Gauge<?>)
+                            bucketMetricGroup.getMetrics().get(MetricNames.KV_ALL_SNAPSHOT_SIZE));
+        }
+        assertThat(inFlightGauges).doesNotContainNull();
+
+        assertThat(failingChannelManager.failureObserved.getCount())
+                .as("metadata updates before the drop must not trigger the injected failure")
+                .isOne();
+        zookeeperClient.deletePartition(tablePath, partition.partitionName);
+        failingChannelManager.awaitFailure();
+        fromCtx(context -> null);
+
+        assertThat(completedSnapshotStoreManager.getBucketCompletedSnapshotStores()).isEmpty();
+        assertThat(bucketMetricGroups).allMatch(AbstractMetricGroup::isClosed);
+        assertThat(tableBuckets)
+                .allSatisfy(
+                        tableBucket ->
+                                assertThat(
+                                                TestingMetricGroups.COORDINATOR_METRICS
+                                                        .getTableBucketMetricGroup(
+                                                                tablePath, tableBucket))
+                                        .isNull());
+        assertThatCode(() -> inFlightGauges.forEach(Gauge::getValue)).doesNotThrowAnyException();
     }
 
     @Test
@@ -856,6 +985,78 @@ class CoordinatorEventProcessorTest {
         initCoordinatorChannel();
         eventProcessor.startup();
         verifyPartitionDropped(tableId, partition2Id);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRestartRestoresPartitionRemoteDirectory(
+            boolean legacyRegistration, @TempDir Path tempDir) throws Exception {
+        initCoordinatorChannel();
+        TablePath tablePath = TablePath.of(defaultDatabase, "test_partition_remote_directory");
+        String partitionRemoteDir = legacyRegistration ? remoteDataDir : tempDir.toUri().toString();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("p", DataTypes.STRING()).build())
+                        .distributedBy(1)
+                        .partitionedBy("p")
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, false)
+                        .build()
+                        .withReplicationFactor(1);
+        long tableId =
+                metadataManager.createTable(tablePath, remoteDataDir, descriptor, null, false);
+        retryVerifyContext(ctx -> assertThat(ctx.containsTableId(tableId)).isTrue());
+        long partitionId = zookeeperClient.getPartitionIdAndIncrement();
+        String partitionName = "retained";
+        TablePartition partition = new TablePartition(tableId, partitionId);
+        PartitionAssignment assignment =
+                new PartitionAssignment(
+                        tableId, Collections.singletonMap(0, BucketAssignment.of(0)));
+        zookeeperClient.registerPartitionAssignmentAndMetadata(
+                partitionId, partitionName, assignment, partitionRemoteDir, tablePath, tableId, 1);
+        verifyPartitionCreated(partition, assignment, 1, 1);
+        FsPath remotePartitionDir =
+                FlussPaths.remotePartitionDir(
+                        FlussPaths.remoteLogDir(partitionRemoteDir),
+                        PhysicalTablePath.of(tablePath, partitionName),
+                        partition);
+        remotePartitionDir.getFileSystem().mkdirs(remotePartitionDir);
+        Path dataFile = Paths.get(remotePartitionDir.toUri()).resolve("data");
+        Files.write(dataFile, new byte[] {1});
+        eventProcessor.shutdown();
+        if (legacyRegistration) {
+            // Old registrations have neither a remote directory nor a per-partition bucket count.
+            String registration =
+                    String.format(
+                            "{\"version\":1,\"table_id\":%d,\"partition_id\":%d}",
+                            tableId, partitionId);
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(
+                            ZkData.PartitionZNode.path(tablePath, partitionName),
+                            registration.getBytes(StandardCharsets.UTF_8));
+        }
+        eventProcessor = buildCoordinatorEventProcessor();
+        eventProcessor.startup();
+        PartitionInfo restored = fromCtx(ctx -> ctx.getPartitionInfoById(partitionId));
+        assertThat(restored).isNotNull();
+        assertThat(restored.getRemoteDataDir()).isEqualTo(partitionRemoteDir);
+        assertThat(restored.getBucketCount()).isEqualTo(1);
+        Integer restoredBucketCount = fromCtx(ctx -> ctx.getPartitionBucketCount(partition));
+        assertThat(restoredBucketCount).isEqualTo(1);
+        assertThat(dataFile).exists();
+
+        zookeeperClient.deletePartition(tablePath, partitionName);
+        retry(
+                Duration.ofSeconds(30),
+                () -> {
+                    assertThat(zookeeperClient.getPartitionAssignment(partitionId)).isEmpty();
+                    assertThat(remotePartitionDir.getFileSystem().exists(remotePartitionDir))
+                            .isFalse();
+                    boolean deletionQueued =
+                            fromCtx(ctx -> ctx.isPartitionQueuedForDeletion(partition));
+                    assertThat(deletionQueued).isFalse();
+                });
     }
 
     @Test
@@ -1144,6 +1345,60 @@ class CoordinatorEventProcessorTest {
     }
 
     @Test
+    void testSnapshotNotificationOnlyForPhysicalIndex(@TempDir Path dir) throws Exception {
+        initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
+        IndexTableInfo index =
+                SecondaryIndexTestUtils.registerIndex(
+                        metadataManager,
+                        zookeeperClient,
+                        TablePath.of(defaultDatabase, "snapshot_index"),
+                        remoteDataDir,
+                        TableAssignment.builder().add(0, BucketAssignment.of(0, 1, 2)).build(),
+                        false);
+        long indexId = index.getTableId();
+        commitSnapshot(dir, index.getMainTableId());
+        int leader = commitSnapshot(dir, indexId);
+        retry(
+                Duration.ofSeconds(10),
+                () ->
+                        verifyReceiveRequestExceptFor(
+                                3, leader, NotifyKvSnapshotOffsetRequest.class));
+        for (int server = 0; server < 3; server++) {
+            if (server != leader) {
+                TestTabletServerGateway gateway =
+                        (TestTabletServerGateway)
+                                testCoordinatorChannelManager.getTabletServerGateway(server).get();
+                assertThat(gateway.pendingRequestSize()).isOne();
+                assertThat(((NotifyKvSnapshotOffsetRequest) gateway.getRequest(0)).getTableId())
+                        .isEqualTo(indexId);
+            }
+        }
+    }
+
+    private int commitSnapshot(Path dir, long id) throws Exception {
+        TableBucket bucket = new TableBucket(id, 0);
+        LeaderAndIsr role =
+                waitValue(
+                        () -> fromCtx(ctx -> ctx.getBucketLeaderAndIsr(bucket)),
+                        Duration.ofSeconds(30),
+                        "leader not elected");
+        CompletableFuture<CommitKvSnapshotResponse> committed = new CompletableFuture<>();
+        eventProcessor
+                .getCoordinatorEventManager()
+                .put(
+                        new CommitKvSnapshotEvent(
+                                new CommitKvSnapshotData(
+                                        mockCompletedSnapshot(dir, bucket, 0),
+                                        role.coordinatorEpoch(),
+                                        role.leaderEpoch(),
+                                        null,
+                                        null),
+                                committed));
+        committed.get(10, TimeUnit.SECONDS);
+        return role.leader();
+    }
+
+    @Test
     void testNotifyOffsetsWithShrinkISR(@TempDir Path tempDir) throws Exception {
         initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
         TablePath t1 = TablePath.of(defaultDatabase, "test_notify_with_shrink_isr");
@@ -1202,15 +1457,29 @@ class CoordinatorEventProcessorTest {
         responseCompletableFuture1.get();
         verifyReceiveRequestExceptFor(3, leader, NotifyRemoteLogOffsetsRequest.class);
 
-        // verify CommitKvSnapshot trigger notify offsets request
+        // Successful ordinary commits notify their own flushed offset.
         initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
-        CompletedSnapshot completedSnapshot = mockCompletedSnapshot(tempDir, tableBucket, 0);
+        CompletedSnapshot selected = mockCompletedSnapshot(tempDir, tableBucket, 0);
+        eventProcessor
+                .completedSnapshotStoreManager()
+                .getOrCreateCompletedSnapshotStore(t1, tableBucket)
+                .add(selected, null, bucketLeaderEpoch);
+        CompletedSnapshot completedSnapshot =
+                new CompletedSnapshot(
+                        tableBucket,
+                        1L,
+                        new FsPath(tempDir.resolve("late-snapshot").toUri()),
+                        KvSnapshotHandle.create(
+                                Collections.emptyList(), Collections.emptyList(), 0),
+                        10L,
+                        null,
+                        null);
         CompletableFuture<CommitKvSnapshotResponse> responseCompletableFuture2 =
                 new CompletableFuture<>();
         coordinatorEventManager.put(
                 new CommitKvSnapshotEvent(
                         new CommitKvSnapshotData(
-                                completedSnapshot, coordinatorEpoch, bucketLeaderEpoch),
+                                completedSnapshot, coordinatorEpoch, bucketLeaderEpoch, null, null),
                         responseCompletableFuture2));
         responseCompletableFuture2.get();
         retry(
@@ -1218,6 +1487,17 @@ class CoordinatorEventProcessorTest {
                 () ->
                         verifyReceiveRequestExceptFor(
                                 3, leader, NotifyKvSnapshotOffsetRequest.class));
+        for (int server = 0; server < 3; server++) {
+            if (server != leader) {
+                TestTabletServerGateway gateway =
+                        (TestTabletServerGateway)
+                                testCoordinatorChannelManager.getTabletServerGateway(server).get();
+                NotifyKvSnapshotOffsetRequest request =
+                        (NotifyKvSnapshotOffsetRequest) gateway.getRequest(0);
+                assertThat(request.getMinRetainOffset())
+                        .isEqualTo(completedSnapshot.getLogOffset());
+            }
+        }
     }
 
     @Test
@@ -1359,10 +1639,53 @@ class CoordinatorEventProcessorTest {
         verifyTableCreated(tableId, tableAssignment, nBuckets, replicationFactor);
 
         TableBucket tableBucket = new TableBucket(tableId, 0);
-        int leader =
-                tableAssignment.getBucketAssignment(tableBucket.getBucket()).getReplicas().get(0);
+        List<Integer> replicas =
+                tableAssignment.getBucketAssignment(tableBucket.getBucket()).getReplicas();
+        int leader = replicas.get(0);
         TableBucketReplica tableBucketReplica = new TableBucketReplica(tableBucket, leader);
 
+        putFailedNotifyResponse(tableBucket, leader, Collections.emptyMap());
+
+        fromCtx(
+                ctx -> {
+                    assertThat(ctx.getReplicaState(tableBucketReplica)).isEqualTo(OfflineReplica);
+                    assertThat(ctx.isReplicaOnline(leader, tableBucket)).isFalse();
+                    return null;
+                });
+
+        // The same holds for a response that no longer matches the state we last sent, for example
+        // because the leader shrank the ISR in the meantime.
+        int follower = replicas.get(2);
+        LeaderAndIsr current = fromCtx(ctx -> ctx.getBucketLeaderAndIsr(tableBucket).get());
+        putFailedNotifyResponse(
+                tableBucket,
+                follower,
+                Collections.singletonMap(
+                        tableBucket,
+                        new NotifyLeaderAndIsrRequestContext(
+                                eventProcessor.getCoordinatorEpoch(),
+                                current.leader(),
+                                current.leaderEpoch(),
+                                current.bucketEpoch() - 1)));
+
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        fromCtx(
+                                ctx -> {
+                                    assertThat(
+                                                    ctx.getReplicaState(
+                                                            new TableBucketReplica(
+                                                                    tableBucket, follower)))
+                                            .isEqualTo(OfflineReplica);
+                                    return null;
+                                }));
+    }
+
+    private void putFailedNotifyResponse(
+            TableBucket tableBucket,
+            int serverId,
+            Map<TableBucket, NotifyLeaderAndIsrRequestContext> requestContexts) {
         eventProcessor
                 .getCoordinatorEventManager()
                 .put(
@@ -1373,14 +1696,8 @@ class CoordinatorEventProcessorTest {
                                                 new ApiError(
                                                         Errors.DISK_WRITE_LOCKED,
                                                         "disk write locked"))),
-                                leader));
-
-        fromCtx(
-                ctx -> {
-                    assertThat(ctx.getReplicaState(tableBucketReplica)).isEqualTo(OfflineReplica);
-                    assertThat(ctx.isReplicaOnline(leader, tableBucket)).isFalse();
-                    return null;
-                });
+                                serverId,
+                                requestContexts));
     }
 
     @Test
@@ -1486,7 +1803,7 @@ class CoordinatorEventProcessorTest {
                 });
         assertThat(eventProcessor.hasOfflineLeaderRetryTaskScheduled()).isTrue();
 
-        CountingFailingNotifyGateway failingGateway = new CountingFailingNotifyGateway();
+        TestingFailingNotifyGateway failingGateway = new TestingFailingNotifyGateway();
         testCoordinatorChannelManager.setGateways(Collections.singletonMap(leader, failingGateway));
 
         eventProcessor.getCoordinatorEventManager().put(new RetryOfflineLeaderEvent());
@@ -1629,6 +1946,96 @@ class CoordinatorEventProcessorTest {
     }
 
     @Test
+    void testSchemaChangeKeepsBucketCountEpochAfterRescale() throws Exception {
+        initCoordinatorChannel();
+        TablePath t1 = TablePath.of(defaultDatabase, "schema_change_keeps_epoch");
+        int originalBucketCount = 3;
+        TableAssignment tableAssignment =
+                generateAssignment(
+                        originalBucketCount,
+                        REPLICATION_FACTOR,
+                        new TabletServerInfo[] {
+                            new TabletServerInfo(0, "rack0"),
+                            new TabletServerInfo(1, "rack1"),
+                            new TabletServerInfo(2, "rack2")
+                        });
+        TableDescriptor partitionedTable =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("a", DataTypes.INT())
+                                        .column("b", DataTypes.STRING())
+                                        .primaryKey("a", "b")
+                                        .build())
+                        .distributedBy(originalBucketCount)
+                        .partitionedBy("b")
+                        .build()
+                        .withReplicationFactor(REPLICATION_FACTOR);
+        long tableId =
+                metadataManager.createTable(
+                        t1, remoteDataDir, partitionedTable, tableAssignment, false);
+        // create one partition so the ALTER bucket.num rescale can commit
+        metadataManager.createPartition(
+                t1,
+                tableId,
+                remoteDataDir,
+                new PartitionAssignment(
+                        tableId,
+                        generateAssignment(
+                                        originalBucketCount,
+                                        REPLICATION_FACTOR,
+                                        new TabletServerInfo[] {
+                                            new TabletServerInfo(0, "rack0"),
+                                            new TabletServerInfo(1, "rack1"),
+                                            new TabletServerInfo(2, "rack2")
+                                        })
+                                .getBucketAssignments()),
+                ResolvedPartitionSpec.fromPartitionSpec(
+                        Collections.singletonList("b"),
+                        new PartitionSpec(Collections.singletonMap("b", "2024-01-01"))),
+                false,
+                originalBucketCount);
+
+        // ALTER bucket.num advances the bucket count epoch (persisted in ZK TableRegistration)
+        metadataManager.alterBucketCount(
+                t1, 8, false, null, ZkVersion.MATCH_ANY_VERSION.getVersion());
+
+        long epochAfterAlter = metadataManager.getTable(t1).getBucketCountEpoch();
+        assertThat(epochAfterAlter).isGreaterThan(0L);
+
+        // A later schema change rebuilds the context TableInfo; the epoch must survive it
+        alterTable(
+                t1,
+                Collections.singletonList(
+                        TableChange.addColumn(
+                                "add_column",
+                                DataTypes.INT(),
+                                null,
+                                TableChange.ColumnPosition.last())));
+
+        retryVerifyContext(
+                ctx -> {
+                    TableInfo tableInfoInCtx = ctx.getTableInfoById(tableId);
+                    assertThat(tableInfoInCtx).isNotNull();
+                    // the schema change took effect
+                    assertThat(tableInfoInCtx.getSchema().getColumnNames()).contains("add_column");
+                    // and the bucket count epoch did NOT roll back to 0
+                    assertThat(tableInfoInCtx.getBucketCountEpoch()).isEqualTo(epochAfterAlter);
+                });
+
+        // the UpdateMetadata pushed for the schema change carries the same epoch
+        TableInfo tableInfoAfterSchemaChange = metadataManager.getTable(t1);
+        assertThat(tableInfoAfterSchemaChange.getBucketCountEpoch()).isEqualTo(epochAfterAlter);
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        verifyMetadataUpdateRequest(
+                                3,
+                                new TableMetadata(
+                                        tableInfoAfterSchemaChange, Collections.emptyList())));
+    }
+
+    @Test
     void testTableRegistrationChange() throws Exception {
         // make sure all request to gateway should be successful
         initCoordinatorChannel();
@@ -1678,7 +2085,8 @@ class CoordinatorEventProcessorTest {
                 false,
                 null,
                 (currentTable, updatedTable) -> {},
-                (currentTable, updatedTable) -> {});
+                (currentTable, updatedTable) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
 
         // get updated table info and verify metadata update request is sent
         TableInfo updatedTableInfo = metadataManager.getTable(t1);
@@ -1745,7 +2153,8 @@ class CoordinatorEventProcessorTest {
                 false,
                 null,
                 (currentTable, updatedTable) -> {},
-                (currentTable, updatedTable) -> {});
+                (currentTable, updatedTable) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
 
         // verify standby replicas are removed after re-election
         retryVerifyContext(
@@ -1819,7 +2228,8 @@ class CoordinatorEventProcessorTest {
                 false,
                 null,
                 (currentTable, updatedTable) -> {},
-                (currentTable, updatedTable) -> {});
+                (currentTable, updatedTable) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
 
         // Verify re-election happened: standby assigned and leaderEpoch incremented
         retryVerifyContext(
@@ -1882,7 +2292,8 @@ class CoordinatorEventProcessorTest {
                                         false,
                                         null,
                                         (currentTable, updatedTable) -> {},
-                                        (currentTable, updatedTable) -> {}))
+                                        (currentTable, updatedTable) -> {},
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion()))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining("can only be altered on primary key tables");
 
@@ -1899,86 +2310,16 @@ class CoordinatorEventProcessorTest {
                                         false,
                                         null,
                                         (currentTable, updatedTable) -> {},
-                                        (currentTable, updatedTable) -> {}))
+                                        (currentTable, updatedTable) -> {},
+                                        ZkVersion.MATCH_ANY_VERSION.getVersion()))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining("can only be altered on primary key tables");
     }
 
     @Test
-    void testDoBucketReassignment() throws Exception {
-        zookeeperClient.registerTabletServer(
-                3,
-                new TabletServerRegistration(
-                        "rack3",
-                        Collections.singletonList(
-                                new Endpoint("host3", 1001, DEFAULT_LISTENER_NAME)),
-                        System.currentTimeMillis()));
-
-        initCoordinatorChannel();
-        TablePath t1 = TablePath.of(defaultDatabase, "test_bucket_reassignment_table");
-        // Mock un-balanced table assignment.
-        Map<Integer, BucketAssignment> bucketAssignments = new HashMap<>();
-        bucketAssignments.put(0, BucketAssignment.of(0, 1, 3));
-        TableAssignment tableAssignment = new TableAssignment(bucketAssignments);
-        long t1Id =
-                metadataManager.createTable(
-                        t1,
-                        remoteDataDir,
-                        CoordinatorEventProcessorTest.TEST_TABLE,
-                        tableAssignment,
-                        false);
-        TableBucket tb0 = new TableBucket(t1Id, 0);
-        verifyIsr(tb0, 0, Arrays.asList(0, 1, 3));
-
-        // trigger bucket reassignment for tb0:
-        // bucket0 -> (0, 1, 2)
-        Map<TableBucket, RebalancePlanForBucket> rebalancePlan = new HashMap<>();
-        RebalancePlanForBucket planForBucket0 =
-                new RebalancePlanForBucket(
-                        tb0, 0, 0, Arrays.asList(0, 1, 3), Arrays.asList(0, 1, 2));
-
-        rebalancePlan.put(tb0, planForBucket0);
-        // try to execute.
-        eventProcessor
-                .getRebalanceManager()
-                .registerRebalance(
-                        "rebalance-task-jdsds1", rebalancePlan, RebalanceStatus.NOT_STARTED);
-
-        // Mock to finish rebalance tasks, in production case, this need to be trigged by receiving
-        // AdjustIsrRequest.
-        Map<TableBucket, LeaderAndIsr> leaderAndIsrMap = new HashMap<>();
-        CompletableFuture<AdjustIsrResponse> respCallback = new CompletableFuture<>();
-
-        // This isr list equals originReplicas + addingReplicas. the bucket epoch is 1.
-        leaderAndIsrMap.put(
-                tb0,
-                new LeaderAndIsr(0, 0, Arrays.asList(0, 1, 2, 3), Collections.emptyList(), 0, 1));
-        eventProcessor
-                .getCoordinatorEventManager()
-                .put(new AdjustIsrReceivedEvent(leaderAndIsrMap, respCallback));
-        respCallback.get();
-        verifyIsr(tb0, 0, Arrays.asList(0, 1, 2));
-
-        // clean up the tablet server 3
-        ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().cleanupPath(ZkData.ServerIdZNode.path(3));
-    }
-
-    @Test
     void testLeaderOnlyRebalanceExecutesSequentially() throws Exception {
-        // Set up controlled gateways that capture NotifyLeaderAndIsr calls.
-        // Gateways start in pass-through mode for table creation, then switch
-        // to controlled mode to verify sequential leader migration.
-        ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers =
-                new ConcurrentLinkedDeque<>();
-        int[] servers = zookeeperClient.getSortedTabletServerList();
-        Map<Integer, TabletServerGateway> gateways = new HashMap<>();
-        ControlledNotifyGateway[] controlledGateways = new ControlledNotifyGateway[servers.length];
-        for (int i = 0; i < servers.length; i++) {
-            ControlledNotifyGateway gw = new ControlledNotifyGateway(servers[i], pendingTriggers);
-            gateways.put(servers[i], gw);
-            controlledGateways[i] = gw;
-        }
-        testCoordinatorChannelManager.setGateways(gateways);
+        initCoordinatorChannel();
+        ConcurrentLinkedDeque<PendingNotify> pendingTriggers = new ConcurrentLinkedDeque<>();
 
         // Create a table with 3 buckets, each assigned to replicas [0, 1, 2] with leader 0.
         TablePath t1 = TablePath.of(defaultDatabase, "test_leader_rebalance_sequential");
@@ -1999,12 +2340,7 @@ class CoordinatorEventProcessorTest {
         verifyIsr(tb1, 0, Arrays.asList(0, 1, 2));
         verifyIsr(tb2, 0, Arrays.asList(0, 1, 2));
 
-        // Switch to controlled mode: from now on, NotifyLeaderAndIsr responses
-        // are held until the test explicitly releases them.
-        for (ControlledNotifyGateway gw : controlledGateways) {
-            gw.enableControlMode();
-        }
-        pendingTriggers.clear();
+        installBlockingNotifyGateways(pendingTriggers);
 
         // Create leader-only rebalance plan (replicas stay the same, only leaders change):
         // tb0: leader 0 -> 1 (newReplicas=[1,0,2] puts target leader first)
@@ -2026,10 +2362,13 @@ class CoordinatorEventProcessorTest {
 
         // Register the rebalance. Only the FIRST task should trigger a leader election
         // because subsequent tasks must wait for the NotifyLeaderAndIsr response.
-        eventProcessor
-                .getRebalanceManager()
-                .registerRebalance(
-                        "rebalance-leader-sequential", rebalancePlan, RebalanceStatus.NOT_STARTED);
+        fromCtx(
+                ctx -> {
+                    eventProcessor
+                            .getRebalanceManager()
+                            .registerRebalance("rebalance-leader-sequential", rebalancePlan);
+                    return null;
+                });
 
         // === Step 1: Verify only the first task started ===
         // registerRebalance() is synchronous, so after it returns, the first task's
@@ -2037,6 +2376,14 @@ class CoordinatorEventProcessorTest {
         // Other tasks must NOT have started because the first response is held.
         assertThat(pendingTriggers).isNotEmpty();
         // All 3 tasks are still in progress (first executing, two waiting).
+        assertThat(countInProgressRebalanceTasks(tb0, tb1, tb2)).isEqualTo(3);
+
+        // An acknowledgement from the old leader must not release the execution slot.
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(hasPendingNotifyTrigger(pendingTriggers, 0)).isTrue());
+        completePendingNotifyTrigger(pendingTriggers, 0);
+        fromCtx(ctx -> null);
         assertThat(countInProgressRebalanceTasks(tb0, tb1, tb2)).isEqualTo(3);
 
         // Release the first batch - this allows the event processor to complete
@@ -2058,11 +2405,7 @@ class CoordinatorEventProcessorTest {
         drainPendingNotifyTriggers(pendingTriggers);
 
         // === Step 4: Wait for the rebalance to complete ===
-        retry(
-                Duration.ofMinutes(1),
-                () ->
-                        assertThat(eventProcessor.getRebalanceManager().hasInProgressRebalance())
-                                .isFalse());
+        retry(Duration.ofMinutes(1), () -> assertThat(hasInProgressRebalance()).isFalse());
 
         // Verify all leaders changed correctly.
         verifyIsr(tb0, 1, Arrays.asList(0, 1, 2));
@@ -2070,136 +2413,32 @@ class CoordinatorEventProcessorTest {
         verifyIsr(tb2, 1, Arrays.asList(0, 1, 2));
     }
 
-    @Test
-    void testLeaderOnlyRebalanceCompletionCheckRequiresSuccessfulResponseFromNewLeader() {
-        TableBucket tableBucket = new TableBucket(1L, 0);
-        RebalancePlanForBucket planForBucket =
-                new RebalancePlanForBucket(
-                        tableBucket, 0, 1, Arrays.asList(0, 1, 2), Arrays.asList(1, 0, 2));
-        NotifyLeaderAndIsrResultForBucket successResult =
-                new NotifyLeaderAndIsrResultForBucket(tableBucket);
-        NotifyLeaderAndIsrResultForBucket failedResult =
-                new NotifyLeaderAndIsrResultForBucket(
-                        tableBucket, new ApiError(Errors.UNKNOWN_SERVER_ERROR, "failed"));
+    private static class FailingUpdateMetadataChannelManager extends TestCoordinatorChannelManager {
 
-        assertThat(
-                        CoordinatorEventProcessor
-                                .isSuccessfulLeaderOnlyRebalanceResponseFromNewLeader(
-                                        successResult, 1, planForBucket))
-                .isTrue();
-        assertThat(
-                        CoordinatorEventProcessor
-                                .isSuccessfulLeaderOnlyRebalanceResponseFromNewLeader(
-                                        successResult, 0, planForBucket))
-                .isFalse();
-        assertThat(
-                        CoordinatorEventProcessor
-                                .isSuccessfulLeaderOnlyRebalanceResponseFromNewLeader(
-                                        failedResult, 1, planForBucket))
-                .isFalse();
-    }
+        private final CountDownLatch failureObserved = new CountDownLatch(1);
+        private volatile Predicate<UpdateMetadataRequest> shouldFailUpdateMetadata =
+                request -> false;
 
-    @Test
-    void testLeaderOnlyRebalanceIgnoresSuccessResponseFromOldLeader() throws Exception {
-        ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers =
-                new ConcurrentLinkedDeque<>();
-        int[] servers = zookeeperClient.getSortedTabletServerList();
-        Map<Integer, TabletServerGateway> gateways = new HashMap<>();
-        ControlledNotifyGateway[] controlledGateways = new ControlledNotifyGateway[servers.length];
-        for (int i = 0; i < servers.length; i++) {
-            ControlledNotifyGateway gw = new ControlledNotifyGateway(servers[i], pendingTriggers);
-            gateways.put(servers[i], gw);
-            controlledGateways[i] = gw;
+        private void failNextUpdateMetadata(Predicate<UpdateMetadataRequest> requestMatcher) {
+            shouldFailUpdateMetadata = requestMatcher;
         }
-        testCoordinatorChannelManager.setGateways(gateways);
 
-        TablePath t1 = TablePath.of(defaultDatabase, "test_leader_rebalance_wait_new_leader");
-        Map<Integer, BucketAssignment> bucketAssignments = new HashMap<>();
-        bucketAssignments.put(0, BucketAssignment.of(0, 1, 2));
-        TableAssignment tableAssignment = new TableAssignment(bucketAssignments);
-        long t1Id =
-                metadataManager.createTable(t1, remoteDataDir, TEST_TABLE, tableAssignment, false);
-
-        TableBucket tb0 = new TableBucket(t1Id, 0);
-
-        verifyIsr(tb0, 0, Arrays.asList(0, 1, 2));
-
-        for (ControlledNotifyGateway gw : controlledGateways) {
-            gw.enableControlMode();
+        @Override
+        public void sendUpdateMetadataRequest(
+                int serverId,
+                UpdateMetadataRequest request,
+                BiConsumer<UpdateMetadataResponse, ? super Throwable> responseConsumer) {
+            if (shouldFailUpdateMetadata.test(request)) {
+                shouldFailUpdateMetadata = ignored -> false;
+                failureObserved.countDown();
+                throw new RuntimeException("Injected update metadata failure");
+            }
+            super.sendUpdateMetadataRequest(serverId, request, responseConsumer);
         }
-        pendingTriggers.clear();
 
-        Map<TableBucket, RebalancePlanForBucket> rebalancePlan = new HashMap<>();
-        rebalancePlan.put(
-                tb0,
-                new RebalancePlanForBucket(
-                        tb0, 0, 1, Arrays.asList(0, 1, 2), Arrays.asList(1, 0, 2)));
-
-        eventProcessor
-                .getRebalanceManager()
-                .registerRebalance(
-                        "rebalance-wait-new-leader-response",
-                        rebalancePlan,
-                        RebalanceStatus.NOT_STARTED);
-
-        retry(
-                Duration.ofMinutes(1),
-                () -> assertThat(hasPendingNotifyTrigger(pendingTriggers, 0)).isTrue());
-        retry(
-                Duration.ofMinutes(1),
-                () -> assertThat(hasPendingNotifyTrigger(pendingTriggers, 1)).isTrue());
-        assertThat(countInProgressRebalanceTasks(tb0)).isEqualTo(1);
-
-        completePendingNotifyTrigger(pendingTriggers, 0);
-        fromCtx(ctx -> null);
-
-        assertThat(countInProgressRebalanceTasks(tb0)).isEqualTo(1);
-        assertThat(eventProcessor.getRebalanceManager().hasInProgressRebalance()).isTrue();
-
-        completePendingNotifyTrigger(pendingTriggers, 1);
-        retry(
-                Duration.ofMinutes(1),
-                () ->
-                        assertThat(eventProcessor.getRebalanceManager().hasInProgressRebalance())
-                                .isFalse());
-        verifyIsr(tb0, 1, Arrays.asList(0, 1, 2));
-    }
-
-    private void verifyIsr(TableBucket tb, int expectedLeader, List<Integer> expectedIsr)
-            throws Exception {
-        LeaderAndIsr leaderAndIsr =
-                waitValue(
-                        () -> fromCtx((ctx) -> ctx.getBucketLeaderAndIsr(tb)),
-                        Duration.ofMinutes(1),
-                        "leader not elected");
-        LeaderAndIsr newLeaderAndIsrOfZk = zookeeperClient.getLeaderAndIsr(tb).get();
-        assertThat(leaderAndIsr.leader())
-                .isEqualTo(newLeaderAndIsrOfZk.leader())
-                .isEqualTo(expectedLeader);
-        assertThat(leaderAndIsr.isr())
-                .isEqualTo(newLeaderAndIsrOfZk.isr())
-                .hasSameElementsAs(expectedIsr);
-    }
-
-    private CoordinatorEventProcessor buildCoordinatorEventProcessor() {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
-        conf.set(ConfigOptions.COORDINATOR_OFFLINE_LEADER_RETRY_DELAY, Duration.ofDays(1));
-        return new CoordinatorEventProcessor(
-                zookeeperClient,
-                serverMetadataCache,
-                testCoordinatorChannelManager,
-                new CoordinatorContext(zkEpoch),
-                replicaCapacityController,
-                autoPartitionManager,
-                lakeTableTieringManager,
-                TestingMetricGroups.COORDINATOR_METRICS,
-                conf,
-                Executors.newFixedThreadPool(1, new ExecutorThreadFactory("test-coordinator-io")),
-                metadataManager,
-                kvSnapshotLeaseManager,
-                scheduler,
-                SystemClock.getInstance());
+        private void awaitFailure() throws InterruptedException {
+            assertThat(failureObserved.await(30, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     private static class RecordingAutoPartitionManager extends AutoPartitionManager {
@@ -2253,15 +2492,6 @@ class CoordinatorEventProcessorTest {
         }
     }
 
-    private void initCoordinatorChannel() throws Exception {
-        makeSendLeaderAndStopRequestAlwaysSuccess(
-                testCoordinatorChannelManager,
-                Arrays.stream(zookeeperClient.getSortedTabletServerList())
-                        .boxed()
-                        .collect(Collectors.toSet()),
-                Collections.emptySet());
-    }
-
     private void initCoordinatorChannel(Set<ApiKeys> ignoreApiKeys) throws Exception {
         makeSendLeaderAndStopRequestAlwaysSuccess(
                 testCoordinatorChannelManager,
@@ -2297,14 +2527,16 @@ class CoordinatorEventProcessorTest {
                 partitionAssignment,
                 remoteDataDir,
                 tablePath,
-                tableId);
+                tableId,
+                partitionAssignment.getBucketAssignments().size());
         zookeeperClient.registerPartitionAssignmentAndMetadata(
                 partition2Id,
                 partition2Name,
                 partitionAssignment,
                 remoteDataDir,
                 tablePath,
-                tableId);
+                tableId,
+                partitionAssignment.getBucketAssignments().size());
 
         return Tuple2.of(
                 new PartitionIdName(partition1Id, partition1Name),
@@ -2546,31 +2778,6 @@ class CoordinatorEventProcessorTest {
         }
     }
 
-    private void retryVerifyContext(Consumer<CoordinatorContext> verifyFunction) {
-        retry(
-                Duration.ofMinutes(1),
-                () -> {
-                    AccessContextEvent<Void> event =
-                            new AccessContextEvent<>(
-                                    ctx -> {
-                                        verifyFunction.accept(ctx);
-                                        return null;
-                                    });
-                    eventProcessor.getCoordinatorEventManager().put(event);
-                    try {
-                        event.getResultFuture().get(30, TimeUnit.SECONDS);
-                    } catch (Throwable t) {
-                        throw ExceptionUtils.stripExecutionException(t);
-                    }
-                });
-    }
-
-    private <T> T fromCtx(Function<CoordinatorContext, T> retrieveFunction) throws Exception {
-        AccessContextEvent<T> event = new AccessContextEvent<>(retrieveFunction);
-        eventProcessor.getCoordinatorEventManager().put(event);
-        return event.getResultFuture().get(30, TimeUnit.SECONDS);
-    }
-
     private Map.Entry<TableBucket, LeaderAndIsr> createTableAndGetLeaderAndIsr(String tableName)
             throws Exception {
         initCoordinatorChannel();
@@ -2599,17 +2806,6 @@ class CoordinatorEventProcessorTest {
                                 Duration.ofMinutes(1),
                                 "leader not elected"));
         return bucketLeaderAndIsrMap.entrySet().iterator().next();
-    }
-
-    private AdjustIsrResultForBucket submitAdjustIsr(
-            TableBucket tableBucket, LeaderAndIsr newLeaderAndIsr) throws Exception {
-        CompletableFuture<AdjustIsrResponse> response = new CompletableFuture<>();
-        eventProcessor
-                .getCoordinatorEventManager()
-                .put(
-                        new AdjustIsrReceivedEvent(
-                                Collections.singletonMap(tableBucket, newLeaderAndIsr), response));
-        return getAdjustIsrResponseData(response.get()).get(tableBucket);
     }
 
     private long createTable(TablePath tablePath, TabletServerInfo[] servers) {
@@ -2658,125 +2854,6 @@ class CoordinatorEventProcessorTest {
                 .collect(Collectors.toList());
     }
 
-    private static void drainPendingNotifyTriggers(
-            ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers) {
-        ControlledNotifyTrigger trigger;
-        while ((trigger = pendingTriggers.poll()) != null) {
-            trigger.complete(null);
-        }
-    }
-
-    private static boolean hasPendingNotifyTrigger(
-            ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers, int responseServerId) {
-        for (ControlledNotifyTrigger trigger : pendingTriggers) {
-            if (trigger.getResponseServerId() == responseServerId) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void completePendingNotifyTrigger(
-            ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers, int responseServerId) {
-        for (ControlledNotifyTrigger trigger : pendingTriggers) {
-            if (trigger.getResponseServerId() == responseServerId) {
-                assertThat(pendingTriggers.remove(trigger)).isTrue();
-                trigger.complete(null);
-                return;
-            }
-        }
-        throw new AssertionError(
-                "No pending NotifyLeaderAndIsr response for server " + responseServerId);
-    }
-
-    private int countInProgressRebalanceTasks(TableBucket... buckets) {
-        int count = 0;
-        for (TableBucket tb : buckets) {
-            if (eventProcessor.getRebalanceManager().getRebalancePlanForBucket(tb) != null) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static class CountingFailingNotifyGateway extends TestTabletServerGateway {
-        private final AtomicInteger notifyLeaderAndIsrCount = new AtomicInteger();
-
-        CountingFailingNotifyGateway() {
-            super(true, Collections.emptySet());
-        }
-
-        int getNotifyLeaderAndIsrCount() {
-            return notifyLeaderAndIsrCount.get();
-        }
-
-        @Override
-        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
-                NotifyLeaderAndIsrRequest request) {
-            notifyLeaderAndIsrCount.incrementAndGet();
-            return super.notifyLeaderAndIsr(request);
-        }
-    }
-
-    /**
-     * A gateway that intercepts NotifyLeaderAndIsr calls for verifying sequential execution of
-     * leader migrations. In pass-through mode, it delegates to the parent. In controlled mode, it
-     * captures the response in a CompletableFuture trigger that the test must explicitly complete
-     * before the response is delivered.
-     */
-    private static class ControlledNotifyGateway extends TestTabletServerGateway {
-        private volatile boolean controlMode = false;
-        private final int responseServerId;
-        private final ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers;
-
-        ControlledNotifyGateway(
-                int responseServerId,
-                ConcurrentLinkedDeque<ControlledNotifyTrigger> pendingTriggers) {
-            super(false, Collections.emptySet());
-            this.responseServerId = responseServerId;
-            this.pendingTriggers = pendingTriggers;
-        }
-
-        void enableControlMode() {
-            controlMode = true;
-        }
-
-        @Override
-        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
-                NotifyLeaderAndIsrRequest request) {
-            if (!controlMode) {
-                return super.notifyLeaderAndIsr(request);
-            }
-            // Build the proper success response using parent's logic.
-            NotifyLeaderAndIsrResponse response = super.notifyLeaderAndIsr(request).join();
-            // Return a future that completes only when the test releases the trigger.
-            ControlledNotifyTrigger trigger = new ControlledNotifyTrigger(responseServerId);
-            pendingTriggers.add(trigger);
-            return trigger.getFuture().thenApply(v -> response);
-        }
-    }
-
-    private static class ControlledNotifyTrigger {
-        private final int responseServerId;
-        private final CompletableFuture<Void> future = new CompletableFuture<>();
-
-        ControlledNotifyTrigger(int responseServerId) {
-            this.responseServerId = responseServerId;
-        }
-
-        int getResponseServerId() {
-            return responseServerId;
-        }
-
-        CompletableFuture<Void> getFuture() {
-            return future;
-        }
-
-        void complete(Void value) {
-            future.complete(value);
-        }
-    }
-
     private static class PartitionIdName {
         private final long partitionId;
         private final String partitionName;
@@ -2785,5 +2862,27 @@ class CoordinatorEventProcessorTest {
             this.partitionId = partitionId;
             this.partitionName = partitionName;
         }
+    }
+
+    private boolean hasInProgressRebalance() throws Exception {
+        return fromCtx(ctx -> eventProcessor.getRebalanceManager().hasInProgressRebalance());
+    }
+
+    private int countInProgressRebalanceTasks(TableBucket... buckets) throws Exception {
+        return fromCtx(
+                ctx -> {
+                    Map<TableBucket, RebalanceResultForBucket> progress =
+                            eventProcessor
+                                    .getRebalanceManager()
+                                    .listRebalanceProgress(null)
+                                    .progressForBucketMap();
+                    int count = 0;
+                    for (TableBucket tb : buckets) {
+                        if (!RebalanceStatus.FINAL_STATUSES.contains(progress.get(tb).status())) {
+                            count++;
+                        }
+                    }
+                    return count;
+                });
     }
 }

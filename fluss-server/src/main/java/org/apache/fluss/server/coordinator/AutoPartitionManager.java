@@ -23,8 +23,10 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
+import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.exception.TooManyPartitionsException;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -71,6 +73,7 @@ import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignm
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
+import static org.apache.fluss.utils.PartitionUtils.validatePartitionValueTypes;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
@@ -261,7 +264,8 @@ public class AutoPartitionManager implements AutoCloseable {
                                 new ResolvedPartitionSpec(
                                         tableInfo.getPartitionKeys(),
                                         Collections.singletonList(HISTORICAL_PARTITION_VALUE)),
-                                currentPartitions);
+                                currentPartitions,
+                                tableInfo.getNumBuckets());
                     }
                 });
     }
@@ -278,9 +282,10 @@ public class AutoPartitionManager implements AutoCloseable {
                             && !currentPartitions.containsKey(HISTORICAL_PARTITION_VALUE)) {
                         return;
                     }
+                    TablePath tablePath = tableInfo.getTablePath();
                     try {
                         metadataManager.dropPartition(
-                                tableInfo.getTablePath(),
+                                tableInfo,
                                 new ResolvedPartitionSpec(
                                         tableInfo.getPartitionKeys(),
                                         Collections.singletonList(HISTORICAL_PARTITION_VALUE)),
@@ -288,13 +293,11 @@ public class AutoPartitionManager implements AutoCloseable {
                         if (currentPartitions != null) {
                             currentPartitions.remove(HISTORICAL_PARTITION_VALUE);
                         }
-                        LOG.info(
-                                "Deleted historical partition for table [{}].",
-                                tableInfo.getTablePath());
+                        LOG.info("Deleted historical partition for table [{}].", tablePath);
                     } catch (Exception e) {
                         LOG.warn(
-                                "Failed to delete historical partition for table [{}].",
-                                tableInfo.getTablePath(),
+                                "Failed to delete historical partition for table [{}] .",
+                                tablePath,
                                 e);
                     }
                 });
@@ -354,7 +357,10 @@ public class AutoPartitionManager implements AutoCloseable {
                 lock,
                 () -> {
                     if (autoPartitionTables.containsKey(tableId)) {
-                        partitionsByTable.get(tableId).remove(partitionName);
+                        removePartitionFromPartitionsByTable(
+                                autoPartitionTables.get(tableId),
+                                partitionsByTable.get(tableId),
+                                partitionName);
                     }
                 });
     }
@@ -396,6 +402,24 @@ public class AutoPartitionManager implements AutoCloseable {
             partitionSet.add(partitionName);
         } else {
             partitionMap.put(partitionName, null);
+        }
+    }
+
+    private void removePartitionFromPartitionsByTable(
+            TableInfo tableInfo,
+            NavigableMap<String, Set<String>> partitionMap,
+            String partitionName) {
+        if (tableInfo.getPartitionKeys().size() > 1) {
+            String autoPartitionValue = extractAutoPartitionValue(tableInfo, partitionName);
+            Set<String> partitionSet = partitionMap.get(autoPartitionValue);
+            if (partitionSet != null) {
+                partitionSet.remove(partitionName);
+                if (partitionSet.isEmpty()) {
+                    partitionMap.remove(autoPartitionValue);
+                }
+            }
+        } else {
+            partitionMap.remove(partitionName);
         }
     }
 
@@ -458,8 +482,7 @@ public class AutoPartitionManager implements AutoCloseable {
             }
 
             dropPartitions(
-                    tablePath,
-                    tableInfo.getPartitionKeys(),
+                    tableInfo,
                     now,
                     tableInfo.getTableConfig().getAutoPartitionStrategy(),
                     currentPartitions);
@@ -483,36 +506,51 @@ public class AutoPartitionManager implements AutoCloseable {
         }
 
         for (ResolvedPartitionSpec partition : partitionsToPreCreate) {
-            createPartition(tableInfo, partition, currentPartitions);
+            createPartition(tableInfo, partition, currentPartitions, tableInfo.getNumBuckets());
         }
     }
 
     private void createPartition(
             TableInfo tableInfo,
             ResolvedPartitionSpec partition,
-            TreeMap<String, Set<String>> currentPartitions) {
+            TreeMap<String, Set<String>> currentPartitions,
+            int bucketCount) {
         TablePath tablePath = tableInfo.getTablePath();
         long tableId = tableInfo.getTableId();
         int replicaFactor = tableInfo.getTableConfig().getReplicationFactor();
         TabletServerInfo[] servers = metadataCache.getLiveServers();
-        long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? tableInfo.getNumBuckets() : 0;
+        String partitionName = partition.getPartitionName();
+        long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? bucketCount : 0;
         try {
+            if (!HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+                validatePartitionValueTypes(tableInfo, partition);
+            }
             replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
 
             Map<Integer, BucketAssignment> bucketAssignments =
-                    generateAssignment(tableInfo.getNumBuckets(), replicaFactor, servers)
-                            .getBucketAssignments();
+                    generateAssignment(bucketCount, replicaFactor, servers).getBucketAssignments();
             PartitionAssignment partitionAssignment =
                     new PartitionAssignment(tableInfo.getTableId(), bucketAssignments);
 
             String remoteDataDir = remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir();
             metadataManager.createPartition(
-                    tablePath, tableId, remoteDataDir, partitionAssignment, partition, false);
-            currentPartitions.put(partition.getPartitionName(), null);
+                    tablePath,
+                    tableId,
+                    remoteDataDir,
+                    partitionAssignment,
+                    partition,
+                    false,
+                    bucketCount);
+            currentPartitions.put(partitionName, null);
             LOG.info(
                     "Auto partitioning created partition {} for table [{}].", partition, tablePath);
+        } catch (TableNotExistException e) {
+            LOG.info(
+                    "Skipping partition creation for table [{}] (id={}) as the table has been dropped.",
+                    tablePath,
+                    tableId);
         } catch (PartitionAlreadyExistsException e) {
-            currentPartitions.put(partition.getPartitionName(), null);
+            currentPartitions.put(partitionName, null);
             LOG.info(
                     "Auto partitioning skip to create partition {} for table [{}] as the partition is exist.",
                     partition,
@@ -529,7 +567,7 @@ public class AutoPartitionManager implements AutoCloseable {
                             + "because exceed the maximum number of buckets per partition.",
                     partition,
                     tablePath);
-        } catch (InsufficientKvLeaderReplicaCapacityException t) {
+        } catch (InsufficientKvLeaderReplicaCapacityException | InvalidPartitionException t) {
             LOG.warn(
                     "Auto partitioning skip to create partition {} for table [{}], because {}",
                     partition,
@@ -573,8 +611,7 @@ public class AutoPartitionManager implements AutoCloseable {
     }
 
     private void dropPartitions(
-            TablePath tablePath,
-            List<String> partitionKeys,
+            TableInfo tableInfo,
             Instant currentInstant,
             AutoPartitionStrategy autoPartitionStrategy,
             NavigableMap<String, Set<String>> currentPartitions) {
@@ -612,20 +649,20 @@ public class AutoPartitionManager implements AutoCloseable {
                 currentPartitions.headMap(lastRetainPartitionTime).entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<String, Set<String>> entry = iterator.next();
-            // Historical system partitions are managed explicitly by table configuration changes
-            // and Coordinator recovery, never by normal retention cleanup.
+            // Historical system partitions are managed explicitly by table configuration
+            // changes and Coordinator recovery, never by normal retention cleanup.
             if (HISTORICAL_PARTITION_VALUE.equals(entry.getKey())) {
                 continue;
             }
-            dropPartitions(tablePath, partitionKeys, iterator, entry);
+            dropPartitions(tableInfo, iterator, entry);
         }
     }
 
     private void dropPartitions(
-            TablePath tablePath,
-            List<String> partitionKeys,
+            TableInfo tableInfo,
             Iterator<Map.Entry<String, Set<String>>> iterator,
             Map.Entry<String, Set<String>> entry) {
+        TablePath tablePath = tableInfo.getTablePath();
         Iterator<String> dropIterator;
         if (entry.getValue() == null) {
             dropIterator = new HashSet<>(Collections.singleton(entry.getKey())).iterator();
@@ -638,8 +675,9 @@ public class AutoPartitionManager implements AutoCloseable {
             String partitionName = dropIterator.next();
             try {
                 metadataManager.dropPartition(
-                        tablePath,
-                        ResolvedPartitionSpec.fromPartitionName(partitionKeys, partitionName),
+                        tableInfo,
+                        ResolvedPartitionSpec.fromPartitionName(
+                                tableInfo.getPartitionKeys(), partitionName),
                         false);
             } catch (PartitionNotExistException e) {
                 LOG.info(
@@ -671,6 +709,30 @@ public class AutoPartitionManager implements AutoCloseable {
     @Nullable
     protected Integer getAutoCreateDayDelayMinutes(long tableId) {
         return autoCreateDayPartitionDelayMinutes.get(tableId);
+    }
+
+    /** Returns a snapshot of the cached partitions for the specified table. */
+    @VisibleForTesting
+    @Nullable
+    protected Map<String, Set<String>> getPartitionsByTable(long tableId) {
+        return inLock(
+                lock,
+                () -> {
+                    TreeMap<String, Set<String>> partitionMap = partitionsByTable.get(tableId);
+                    if (partitionMap == null) {
+                        return null;
+                    }
+
+                    Map<String, Set<String>> snapshot = new TreeMap<>();
+                    partitionMap.forEach(
+                            (partitionTime, partitionSet) ->
+                                    snapshot.put(
+                                            partitionTime,
+                                            partitionSet == null
+                                                    ? null
+                                                    : new HashSet<>(partitionSet)));
+                    return snapshot;
+                });
     }
 
     @Override

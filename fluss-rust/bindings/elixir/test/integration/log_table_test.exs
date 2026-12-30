@@ -31,7 +31,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("c2", :string)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -75,7 +75,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("name", :string)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -118,7 +118,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("h_bool", :boolean)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -179,7 +179,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("point", {:row, [{"x", :int}, {"y", :int}]})
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -224,7 +224,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("data", {:array, {:map, :string, inner_row}})
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -267,7 +267,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("row_with_null", {:row, [{"x", :int}, {"y", :int}]})
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -315,7 +315,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("val", :string)
 
       descriptor = Fluss.TableDescriptor.new!(schema, bucket_count: 3)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -327,20 +327,185 @@ defmodule Fluss.Integration.LogTableTest do
       :ok = Fluss.AppendWriter.flush(writer)
 
       scanner = Fluss.LogScanner.new!(table)
-      earliest = Fluss.earliest_offset()
+      offsets = Map.new(0..2, &{&1, Fluss.earliest_offset()})
+      :ok = Fluss.LogScanner.subscribe_buckets(scanner, offsets)
 
-      :ok =
-        Fluss.LogScanner.subscribe_buckets(scanner, [
-          {0, earliest},
-          {1, earliest},
-          {2, earliest}
-        ])
-
-      records = poll_records(scanner, 9)
+      scan_records = poll_scan_records(scanner, 9)
+      records = for s <- scan_records, {_bucket, rows} <- s.records, row <- rows, do: row
       assert length(records) == 9
 
       ids = records |> Enum.map(fn r -> r[:row][:id] end) |> Enum.sort()
       assert ids == Enum.to_list(1..9)
+
+      buckets = for s <- scan_records, {bucket, _rows} <- s.records, uniq: true, do: bucket
+
+      assert Enum.all?(buckets, &match?(%Fluss.TableBucket{partition_id: nil}, &1))
+
+      # Resuming from next_offsets, passed as is, returns nothing new.
+      next_offsets = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
+      assert next_offsets |> Map.values() |> Enum.sum() == 9
+
+      resumed = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe_buckets(resumed, next_offsets)
+      {:ok, ref} = Fluss.LogScanner.poll(resumed, 1_000)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}}, 5_000
+      assert Enum.all?(records, fn {_bucket, rows} -> rows == [] end)
+
+      cleanup_table(admin, table_name)
+    end
+
+    test "rejects offsets saved before the table was recreated", %{conn: conn, admin: admin} do
+      table_name = "ex_test_recreated_table_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema(), bucket_count: 1)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+      {:ok, _} = Fluss.AppendWriter.append(writer, [1, "old"])
+      :ok = Fluss.AppendWriter.flush(writer)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+      scan_records = poll_scan_records(scanner, 1)
+      saved = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
+
+      :ok = Fluss.Admin.drop_table(admin, @database, table_name)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      scanner = conn |> Fluss.Table.get!(@database, table_name) |> Fluss.LogScanner.new!()
+
+      assert {:error, %Fluss.Error{code: :client_error, message: message}} =
+               Fluss.LogScanner.subscribe_buckets(scanner, saved)
+
+      assert message =~ "the offsets are for table id"
+
+      cleanup_table(admin, table_name)
+    end
+  end
+
+  describe "poll" do
+    test "rejects a poll while one is pending", %{conn: conn, admin: admin} do
+      table_name = "ex_test_overlapping_poll_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema())
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 500)
+      assert {:error, %Fluss.Error{code: :client_error}} = Fluss.LogScanner.poll(scanner, 500)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{}}, 5_000
+
+      # The reply released the scanner.
+      assert {:ok, _ref} = Fluss.LogScanner.poll(scanner, 500)
+
+      cleanup_table(admin, table_name)
+    end
+
+    test "cancels the poll of a process that exits", %{conn: conn, admin: admin} do
+      table_name = "ex_test_poll_caller_exits_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema())
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      task = Task.async(fn -> Fluss.LogScanner.poll(scanner, 60_000) end)
+      assert {:ok, _ref} = Task.await(task)
+
+      # The task has exited, so its 60 s poll is cancelled long before its timeout.
+      assert eventually(fn -> match?({:ok, _}, Fluss.LogScanner.poll(scanner, 0)) end)
+
+      cleanup_table(admin, table_name)
+    end
+  end
+
+  describe "partitioned tables" do
+    test "subscribe, scan and unsubscribe partition buckets", %{conn: conn, admin: admin} do
+      table_name = "ex_test_partitioned_scan_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+
+      schema =
+        Fluss.Schema.new()
+        |> Fluss.Schema.column("id", :int)
+        |> Fluss.Schema.column("region", :string)
+
+      descriptor =
+        Fluss.TableDescriptor.new!(schema, partition_keys: ["region"], bucket_count: 1)
+
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      for region <- ["EU", "US"] do
+        :ok = Fluss.Admin.create_partition(admin, @database, table_name, %{"region" => region})
+      end
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+
+      for {id, region} <- [{1, "EU"}, {2, "EU"}, {3, "US"}],
+          do: {:ok, _} = Fluss.AppendWriter.append(writer, [id, region])
+
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      partition_ids =
+        admin
+        |> Fluss.Admin.list_partition_infos!(@database, table_name)
+        |> Map.new(&{&1.partition_name, &1.partition_id})
+
+      scanner = Fluss.LogScanner.new!(table)
+
+      assert {:error, %Fluss.Error{}} =
+               Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      offsets = Map.new(partition_ids, fn {_name, id} -> {{id, 0}, Fluss.earliest_offset()} end)
+      :ok = Fluss.LogScanner.subscribe_partition_buckets(scanner, offsets)
+
+      scan_records = poll_scan_records(scanner, 3)
+
+      # Partition buckets from next_offsets are accepted as keys.
+      next_offsets = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
+
+      :ok =
+        Fluss.LogScanner.subscribe_partition_buckets(Fluss.LogScanner.new!(table), next_offsets)
+
+      other_table = Map.new(next_offsets, fn {b, o} -> {%{b | table_id: b.table_id + 1}, o} end)
+
+      assert {:error, %Fluss.Error{code: :client_error}} =
+               Fluss.LogScanner.subscribe_partition_buckets(scanner, other_table)
+
+      ids_by_partition =
+        for s <- scan_records,
+            {bucket, rows} <- s.records,
+            row <- rows,
+            reduce: %{} do
+          acc -> Map.update(acc, bucket.partition_id, [row.row.id], &[row.row.id | &1])
+        end
+
+      assert Enum.sort(ids_by_partition[partition_ids["EU"]]) == [1, 2]
+      assert ids_by_partition[partition_ids["US"]] == [3]
+
+      # EU is unsubscribed: only US, resubscribed from the start, is read.
+      :ok = Fluss.LogScanner.unsubscribe_partition(scanner, partition_ids["EU"], 0)
+      {:ok, _} = Fluss.AppendWriter.append(writer, [4, "EU"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      :ok =
+        Fluss.LogScanner.subscribe_partition(
+          scanner,
+          partition_ids["US"],
+          0,
+          Fluss.earliest_offset()
+        )
+
+      assert [%{row: %{id: 3}}] = poll_records(scanner, 1)
+
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 1_000)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}}, 5_000
+      refute Enum.any?(records, fn {bucket, _} -> bucket.partition_id == partition_ids["EU"] end)
 
       cleanup_table(admin, table_name)
     end
@@ -349,12 +514,12 @@ defmodule Fluss.Integration.LogTableTest do
   describe "admin operations" do
     test "create and drop database", %{admin: admin} do
       db_name = "ex_test_db_#{:rand.uniform(100_000)}"
-      :ok = Fluss.Admin.create_database(admin, db_name)
+      :ok = Fluss.Admin.create_database(admin, db_name, Fluss.DatabaseDescriptor.new())
 
       {:ok, databases} = Fluss.Admin.list_databases(admin)
       assert db_name in databases
 
-      :ok = Fluss.Admin.drop_database(admin, db_name, true)
+      :ok = Fluss.Admin.drop_database(admin, db_name, ignore_if_not_exists: true)
     end
 
     test "list tables", %{admin: admin} do
@@ -366,7 +531,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("id", :int)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       {:ok, tables} = Fluss.Admin.list_tables(admin, @database)
       assert table_name in tables
@@ -384,7 +549,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("name", :string)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       assert Fluss.Table.has_primary_key?(table) == false
@@ -404,7 +569,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("id", :int)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -427,6 +592,33 @@ defmodule Fluss.Integration.LogTableTest do
 
       cleanup_table(admin, table_name)
     end
+
+    test "subscribe from the latest offset reads only later records", %{conn: conn, admin: admin} do
+      table_name = "ex_test_scan_latest_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema(), bucket_count: 1)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+      for i <- 1..3, do: {:ok, _} = Fluss.AppendWriter.append(writer, [i, "old"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.latest_offset())
+
+      # The first poll resolves "latest" to the end of the log.
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 1_000)
+      assert_receive {:fluss_records, ^ref, _}, 5_000
+
+      for i <- 4..5, do: {:ok, _} = Fluss.AppendWriter.append(writer, [i, "new"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      ids = scanner |> poll_records(2) |> Enum.map(& &1.row.id) |> Enum.sort()
+      assert ids == [4, 5]
+
+      cleanup_table(admin, table_name)
+    end
   end
 
   describe "multiple flushes" do
@@ -440,7 +632,7 @@ defmodule Fluss.Integration.LogTableTest do
         |> Fluss.Schema.column("batch", :string)
 
       descriptor = Fluss.TableDescriptor.new!(schema)
-      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor, false)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
 
       table = Fluss.Table.get!(conn, @database, table_name)
       writer = Fluss.AppendWriter.new!(table)
@@ -471,38 +663,145 @@ defmodule Fluss.Integration.LogTableTest do
     end
   end
 
-  defp poll_records(scanner, expected_count, timeout_ms \\ 10_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_poll(scanner, expected_count, deadline, [])
-  end
+  describe "invalid rows" do
+    test "rejects nil in a NOT NULL column", ctx do
+      schema =
+        Fluss.Schema.new()
+        |> Fluss.Schema.column("id", :int)
+        |> Fluss.Schema.column("name", {:not_null, :string})
 
-  defp do_poll(_scanner, expected_count, _deadline, acc) when length(acc) >= expected_count do
-    acc
-  end
+      writer = ctx |> create_log_table("not_null", schema) |> Fluss.AppendWriter.new!()
 
-  defp do_poll(scanner, expected_count, deadline, acc) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+      assert {:error, %Fluss.Error{} = err} = Fluss.AppendWriter.append(writer, [1, nil])
+      assert err.message =~ "NOT NULL column `name` must not be nil or omitted"
+    end
 
-    if remaining <= 0 do
-      acc
-    else
-      :ok = Fluss.LogScanner.poll(scanner, min(5_000, remaining))
+    test "rejects an improper list", ctx do
+      writer =
+        ctx
+        |> create_log_table("improper", id_name_schema())
+        |> Fluss.AppendWriter.new!()
 
-      receive do
-        {:fluss_records, records} ->
-          do_poll(scanner, expected_count, deadline, acc ++ records)
-
-        {:fluss_poll_error, reason} ->
-          IO.warn("poll error during test: #{inspect(reason)}")
-          do_poll(scanner, expected_count, deadline, acc)
-      after
-        min(6_000, remaining) ->
-          acc
-      end
+      assert {:error, %Fluss.Error{} = err} = Fluss.AppendWriter.append(writer, [1 | "a"])
+      assert err.message =~ "expected a list of values"
     end
   end
 
+  describe "write handle" do
+    test "a second wait returns an error", ctx do
+      writer =
+        ctx
+        |> create_log_table("wait_twice", id_name_schema())
+        |> Fluss.AppendWriter.new!()
+
+      {:ok, handle} = Fluss.AppendWriter.append(writer, [1, "a"])
+
+      assert :ok = Fluss.WriteHandle.wait(handle)
+      assert {:error, %Fluss.Error{} = err} = Fluss.WriteHandle.wait(handle)
+      assert err.message =~ "WriteHandle already consumed"
+    end
+  end
+
+  describe "full write buffer" do
+    # A buffer of one batch fills every few writes, which then take the waiting path.
+    setup ctx do
+      config =
+        ctx.config
+        |> Fluss.Config.set_writer_dynamic_batch_size_min(1024)
+        |> Fluss.Config.set_writer_batch_size(1024)
+        |> Fluss.Config.set_writer_buffer_memory_size(1024)
+
+      %{config: config}
+    end
+
+    test "writes wait for room instead of failing", ctx do
+      conn = Fluss.Connection.new!(ctx.config)
+      table = create_log_table(%{ctx | conn: conn}, "full_buffer", id_name_schema())
+      writer = Fluss.AppendWriter.new!(table)
+
+      for id <- 1..200 do
+        assert {:ok, _handle} = Fluss.AppendWriter.append(writer, [id, String.duplicate("x", 50)])
+      end
+
+      assert :ok = Fluss.AppendWriter.flush(writer)
+      assert length(scan_all(table, 200)) == 200
+    end
+
+    test "a write into a full buffer waits off the scheduler", ctx do
+      conn = Fluss.Connection.new!(ctx.config)
+      table = create_log_table(%{ctx | conn: conn}, "full_buffer_pending", id_name_schema())
+      writer = Fluss.AppendWriter.new!(table)
+
+      results =
+        for id <- 1..200,
+            do: Fluss.Native.append_writer_append(writer, [id, String.duplicate("x", 50)])
+
+      assert Enum.any?(results, &match?({:pending, _ref}, &1))
+
+      for result <- results do
+        assert {:ok, _handle} = Fluss.Native.await_queued(result)
+      end
+    end
+
+    # Only the retry can return this error; a full buffer on the first try is retried.
+    test "a write that waits past the timeout returns an error", ctx do
+      conn =
+        ctx.config |> Fluss.Config.set_writer_buffer_wait_timeout_ms(1) |> Fluss.Connection.new!()
+
+      table = create_log_table(%{ctx | conn: conn}, "buffer_timeout", id_name_schema())
+      writer = Fluss.AppendWriter.new!(table)
+
+      results =
+        for id <- 1..200,
+            do: Fluss.AppendWriter.append(writer, [id, String.duplicate("x", 50)])
+
+      assert Enum.any?(results, fn
+               {:error, %Fluss.Error{message: message}} -> message =~ "buffer exhausted"
+               _ -> false
+             end)
+    end
+  end
+
+  defp create_log_table(%{conn: conn, admin: admin}, label, schema) do
+    table_name = "ex_test_log_#{label}_#{:rand.uniform(100_000)}"
+    cleanup_table(admin, table_name)
+    on_exit(fn -> cleanup_table(admin, table_name) end)
+
+    # One bucket so scan_all can read everything from bucket 0.
+    descriptor = Fluss.TableDescriptor.new!(schema, bucket_count: 1)
+    :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+    Fluss.Table.get!(conn, @database, table_name)
+  end
+
+  defp id_name_schema do
+    Fluss.Schema.new()
+    |> Fluss.Schema.column("id", :int)
+    |> Fluss.Schema.column("name", :string)
+  end
+
+  defp scan_all(table, expected_count) do
+    scanner = Fluss.LogScanner.new!(table)
+    :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+    poll_records(scanner, expected_count)
+  end
+
   defp cleanup_table(admin, table_name) do
-    Fluss.Admin.drop_table(admin, @database, table_name, true)
+    Fluss.Admin.drop_table(admin, @database, table_name, ignore_if_not_exists: true)
+  end
+
+  # Retries `check` for up to 2 s.
+  defp eventually(check, attempts \\ 20) do
+    cond do
+      check.() ->
+        true
+
+      attempts == 0 ->
+        false
+
+      true ->
+        Process.sleep(100)
+        eventually(check, attempts - 1)
+    end
   end
 end

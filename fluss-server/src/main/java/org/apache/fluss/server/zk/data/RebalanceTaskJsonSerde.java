@@ -29,9 +29,11 @@ import org.apache.fluss.utils.json.JsonSerializer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Json serializer and deserializer for {@link RebalanceTask}. */
 public class RebalanceTaskJsonSerde
@@ -39,9 +41,13 @@ public class RebalanceTaskJsonSerde
 
     public static final RebalanceTaskJsonSerde INSTANCE = new RebalanceTaskJsonSerde();
 
-    private static final String VERSION_KEY = "version";
-    private static final String REBALANCE_ID = "rebalance_id";
-    private static final String REBALANCE_STATUS = "rebalance_status";
+    static final String VERSION_KEY = "version";
+    static final String REBALANCE_ID = "rebalance_id";
+    static final String REBALANCE_STATUS = "rebalance_status";
+    static final String CANCEL_REQUESTED = "cancel_requested";
+    static final String STARTED_AT_MS = "started_at_ms";
+    static final String COMPLETED_AT_MS = "completed_at_ms";
+
     private static final String REBALANCE_PLAN = "rebalance_plan";
 
     private static final String TABLE_ID = "table_id";
@@ -49,19 +55,24 @@ public class RebalanceTaskJsonSerde
 
     private static final String BUCKETS = "buckets";
     private static final String BUCKET_ID = "bucket_id";
+    private static final String CANCELED = "canceled";
     private static final String ORIGINAL_LEADER = "original_leader";
     private static final String NEW_LEADER = "new_leader";
     private static final String ORIGIN_REPLICAS = "origin_replicas";
     private static final String NEW_REPLICAS = "new_replicas";
 
-    private static final int VERSION = 1;
+    private static final int VERSION = 3;
 
     @Override
     public void serialize(RebalanceTask rebalanceTask, JsonGenerator generator) throws IOException {
+        Set<TableBucket> canceledBuckets = rebalanceTask.getCanceledBuckets();
         generator.writeStartObject();
         generator.writeNumberField(VERSION_KEY, VERSION);
         generator.writeStringField(REBALANCE_ID, rebalanceTask.getRebalanceId());
         generator.writeNumberField(REBALANCE_STATUS, rebalanceTask.getRebalanceStatus().getCode());
+        generator.writeBooleanField(CANCEL_REQUESTED, rebalanceTask.isCancelRequested());
+        generator.writeNumberField(STARTED_AT_MS, rebalanceTask.getStartedAtMs());
+        generator.writeNumberField(COMPLETED_AT_MS, rebalanceTask.getCompletedAtMs());
 
         generator.writeArrayFieldStart(REBALANCE_PLAN);
         // first to write none-partitioned tables.
@@ -71,7 +82,10 @@ public class RebalanceTaskJsonSerde
             generator.writeNumberField(TABLE_ID, entry.getKey());
             generator.writeArrayFieldStart(BUCKETS);
             for (RebalancePlanForBucket bucketPlan : entry.getValue()) {
-                serializeRebalancePlanForBucket(generator, bucketPlan);
+                serializeRebalancePlanForBucket(
+                        generator,
+                        bucketPlan,
+                        canceledBuckets.contains(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -85,7 +99,10 @@ public class RebalanceTaskJsonSerde
             generator.writeNumberField(PARTITION_ID, entry.getKey().getPartitionId());
             generator.writeArrayFieldStart(BUCKETS);
             for (RebalancePlanForBucket bucketPlan : entry.getValue()) {
-                serializeRebalancePlanForBucket(generator, bucketPlan);
+                serializeRebalancePlanForBucket(
+                        generator,
+                        bucketPlan,
+                        canceledBuckets.contains(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -102,8 +119,14 @@ public class RebalanceTaskJsonSerde
 
         String rebalanceId = node.get(REBALANCE_ID).asText();
         RebalanceStatus rebalanceStatus = RebalanceStatus.of(node.get(REBALANCE_STATUS).asInt());
+        boolean cancelRequested =
+                node.has(CANCEL_REQUESTED) && node.get(CANCEL_REQUESTED).asBoolean();
 
+        // Absent in a task written before version 3.
+        long startedAtMs = node.has(STARTED_AT_MS) ? node.get(STARTED_AT_MS).asLong() : -1L;
+        long completedAtMs = node.has(COMPLETED_AT_MS) ? node.get(COMPLETED_AT_MS).asLong() : -1L;
         Map<TableBucket, RebalancePlanForBucket> planForBuckets = new HashMap<>();
+        Set<TableBucket> canceledBuckets = new HashSet<>();
         for (JsonNode tablePartitionPlanNode : rebalancePlanNode) {
             long tableId = tablePartitionPlanNode.get(TABLE_ID).asLong();
 
@@ -116,6 +139,9 @@ public class RebalanceTaskJsonSerde
             for (JsonNode bucketPlanNode : bucketPlanNodes) {
                 int bucketId = bucketPlanNode.get(BUCKET_ID).asInt();
                 TableBucket tableBucket = new TableBucket(tableId, partitionId, bucketId);
+                if (bucketPlanNode.has(CANCELED) && bucketPlanNode.get(CANCELED).asBoolean()) {
+                    canceledBuckets.add(tableBucket);
+                }
 
                 int originLeader = bucketPlanNode.get(ORIGINAL_LEADER).asInt();
 
@@ -140,13 +166,28 @@ public class RebalanceTaskJsonSerde
             }
         }
 
-        return new RebalanceTask(rebalanceId, rebalanceStatus, planForBuckets);
+        return new RebalanceTask(
+                rebalanceId,
+                rebalanceStatus,
+                planForBuckets,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs);
+    }
+
+    static boolean supportsVersion(int version) {
+        return version == 1 || version == 2 || version == VERSION;
     }
 
     private void serializeRebalancePlanForBucket(
-            JsonGenerator generator, RebalancePlanForBucket bucketPlan) throws IOException {
+            JsonGenerator generator, RebalancePlanForBucket bucketPlan, boolean canceled)
+            throws IOException {
         generator.writeStartObject();
         generator.writeNumberField(BUCKET_ID, bucketPlan.getBucketId());
+        if (canceled) {
+            generator.writeBooleanField(CANCELED, true);
+        }
         generator.writeNumberField(ORIGINAL_LEADER, bucketPlan.getOriginalLeader());
         generator.writeNumberField(NEW_LEADER, bucketPlan.getNewLeader());
         generator.writeArrayFieldStart(ORIGIN_REPLICAS);

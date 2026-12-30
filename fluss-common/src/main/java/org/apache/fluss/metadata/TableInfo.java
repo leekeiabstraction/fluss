@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.StatisticsColumnsConfig;
@@ -46,7 +47,7 @@ import java.util.stream.Collectors;
  * @since 0.1
  */
 @PublicEvolving
-public final class TableInfo {
+public class TableInfo {
 
     public static final long UNKNOWN_TABLE_ID = -1L;
 
@@ -68,6 +69,7 @@ public final class TableInfo {
 
     private final long createdTime;
     private final long modifiedTime;
+    private final long bucketCountEpoch;
 
     private int[] cachedStatsIndexMapping = null;
 
@@ -85,6 +87,38 @@ public final class TableInfo {
             @Nullable String comment,
             long createdTime,
             long modifiedTime) {
+        this(
+                tablePath,
+                tableId,
+                schemaId,
+                schema,
+                bucketKeys,
+                partitionKeys,
+                numBuckets,
+                properties,
+                customProperties,
+                remoteDataDir,
+                comment,
+                createdTime,
+                modifiedTime,
+                0L);
+    }
+
+    public TableInfo(
+            TablePath tablePath,
+            long tableId,
+            int schemaId,
+            Schema schema,
+            List<String> bucketKeys,
+            List<String> partitionKeys,
+            int numBuckets,
+            Configuration properties,
+            Configuration customProperties,
+            @Nullable String remoteDataDir,
+            @Nullable String comment,
+            long createdTime,
+            long modifiedTime,
+            long bucketCountEpoch) {
         this.tablePath = tablePath;
         this.tableId = tableId;
         this.schemaId = schemaId;
@@ -102,6 +136,13 @@ public final class TableInfo {
         this.comment = comment;
         this.createdTime = createdTime;
         this.modifiedTime = modifiedTime;
+        this.bucketCountEpoch = bucketCountEpoch;
+    }
+
+    /** Returns whether this is a physical secondary-index table. */
+    @Internal
+    public boolean isIndexTable() {
+        return this instanceof IndexTableInfo;
     }
 
     /**
@@ -404,6 +445,14 @@ public final class TableInfo {
     }
 
     /**
+     * Returns the bucket layout epoch of the table. New tables start at 0; every committed
+     * bucket.num change increments it (see {@code TableRegistration#withBucketCount(int)}).
+     */
+    public long getBucketCountEpoch() {
+        return bucketCountEpoch;
+    }
+
+    /**
      * Converts this table info to a {@link TableDescriptor}.
      *
      * <p>NOTE: It is not recommended to use this method to get metadata of a table, such as bucket
@@ -431,6 +480,30 @@ public final class TableInfo {
             String remoteDataDir,
             long createdTime,
             long modifiedTime) {
+        return of(
+                tablePath,
+                tableId,
+                schemaId,
+                tableDescriptor,
+                remoteDataDir,
+                createdTime,
+                modifiedTime,
+                0L);
+    }
+
+    /**
+     * Creates a {@link TableInfo} from a {@link TableDescriptor} and other metadata, including the
+     * bucket layout epoch.
+     */
+    public static TableInfo of(
+            TablePath tablePath,
+            long tableId,
+            int schemaId,
+            TableDescriptor tableDescriptor,
+            String remoteDataDir,
+            long createdTime,
+            long modifiedTime,
+            long bucketCountEpoch) {
         Schema schema = tableDescriptor.getSchema();
         int numBuckets =
                 tableDescriptor
@@ -453,7 +526,8 @@ public final class TableInfo {
                 remoteDataDir,
                 tableDescriptor.getComment().orElse(null),
                 createdTime,
-                modifiedTime);
+                modifiedTime,
+                bucketCountEpoch);
     }
 
     @Override
@@ -466,6 +540,7 @@ public final class TableInfo {
         return tableId == that.tableId
                 && schemaId == that.schemaId
                 && numBuckets == that.numBuckets
+                && bucketCountEpoch == that.bucketCountEpoch
                 && Objects.equals(tablePath, that.tablePath)
                 && Objects.equals(rowType, that.rowType)
                 && Objects.equals(primaryKeys, that.primaryKeys)
@@ -494,7 +569,8 @@ public final class TableInfo {
                 properties,
                 customProperties,
                 remoteDataDir,
-                comment);
+                comment,
+                bucketCountEpoch);
     }
 
     @Override
@@ -529,6 +605,8 @@ public final class TableInfo {
                 + createdTime
                 + ", modifiedTime="
                 + modifiedTime
+                + ", bucketCountEpoch="
+                + bucketCountEpoch
                 + '}';
     }
 

@@ -138,15 +138,14 @@ public class LogTieringTask implements Runnable {
             // clean up.
             List<EnrichedLogSegment> candidateToCopySegments =
                     candidateToCopyLogSegments(logTablet);
-            // Only delete segments that have been tiered to lake to ensure data safety
             TableConfig tableConfig = replica.getTableInfo().getTableConfig();
+            long maxCleanupOffset = logTablet.getMinRetainOffset();
+            if (tableConfig.isDataLakeEnabled()) {
+                maxCleanupOffset = Math.min(maxCleanupOffset, logTablet.getLakeLogEndOffset());
+            }
             List<RemoteLogSegment> expiredRemoteLogSegments =
                     remoteLog.expiredRemoteLogSegments(
-                            clock.milliseconds(),
-                            tableConfig.isDataLakeEnabled()
-                                    ? logTablet.getLakeLogEndOffset()
-                                    : null,
-                            tableConfig.getLogTTLMs());
+                            clock.milliseconds(), maxCleanupOffset, tableConfig.getLogTTLMs());
 
             // 1. For these candidateToCopySegments, we will first copy segment files to
             // remote before commit the remote log manifest.
@@ -309,7 +308,8 @@ public class LogTieringTask implements Runnable {
                             .segmentSizeInBytes(sizeInBytes)
                             .build();
             try {
-                remoteLogStorage.copyLogSegmentFiles(copyRemoteLogSegment, logSegmentFiles);
+                remoteLogStorage.copyLogSegmentFiles(
+                        remoteLog.getRemoteLogTabletDir(), copyRemoteLogSegment, logSegmentFiles);
             } catch (RemoteStorageException e) {
                 metricGroup.remoteLogCopyErrors().inc();
                 LOG.warn(
@@ -354,7 +354,8 @@ public class LogTieringTask implements Runnable {
         try {
             // 1. upload the remote log manifest file to remote storage.
             remoteLogManifestPath =
-                    remoteLogStorage.writeRemoteLogManifestSnapshot(newRemoteLogManifest);
+                    remoteLogStorage.writeRemoteLogManifestSnapshot(
+                            remoteLog.getRemoteLogTabletDir(), newRemoteLogManifest);
         } catch (Exception e) {
             LOG.error(
                     "Write remote log manifest file to remote storage failed for bucket {}.",
@@ -400,11 +401,11 @@ public class LogTieringTask implements Runnable {
                     // TODO: commit with version to avoid the manifest has been updated
                     remoteLogTablet.loadRemoteLogManifest(newRemoteLogManifest);
                     LogTablet logTablet = replica.getLogTablet();
-                    logTablet.updateRemoteLogStartOffset(newRemoteLogStartOffset);
-                    logTablet.updateHighestCopiedEndOffset(
+
+                    logTablet.updateRemoteLogOffsets(
+                            newRemoteLogStartOffset,
+                            newRemoteLogEndOffset,
                             newRemoteLogManifest.getHighestCopiedEndOffset());
-                    // make the local log cleaner clean log segments that are committed to remote.
-                    logTablet.updateRemoteLogEndOffset(newRemoteLogEndOffset);
                     logTablet.updateRemoteLogSize(newRemoteLogSize);
                     return true;
                 }
@@ -537,7 +538,8 @@ public class LogTieringTask implements Runnable {
             List<RemoteLogSegment> remoteLogSegmentList, TableMetricGroup metricGroup) {
         for (RemoteLogSegment remoteLogSegment : remoteLogSegmentList) {
             try {
-                remoteLogStorage.deleteLogSegmentFiles(remoteLogSegment);
+                remoteLogStorage.deleteLogSegmentFiles(
+                        remoteLog.getRemoteLogTabletDir(), remoteLogSegment);
                 metricGroup.remoteLogDeleteRequests().inc();
             } catch (Exception e) {
                 LOG.error(

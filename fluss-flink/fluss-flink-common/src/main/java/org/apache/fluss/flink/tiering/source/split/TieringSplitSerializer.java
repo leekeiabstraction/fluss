@@ -17,6 +17,10 @@
 
 package org.apache.fluss.flink.tiering.source.split;
 
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
+import org.apache.fluss.client.tiering.TieringLogSplit;
+import org.apache.fluss.client.tiering.TieringSnapshotSplit;
+import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.tiering.source.TieringSource;
 import org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator;
 import org.apache.fluss.metadata.TableBucket;
@@ -27,15 +31,20 @@ import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.apache.fluss.client.tiering.TieringSplit.TIERING_LOG_SPLIT_FLAG;
+import static org.apache.fluss.client.tiering.TieringSplit.TIERING_SNAPSHOT_SPLIT_FLAG;
 
 /**
- * A serializer for the {@link TieringSplit}.
+ * A serializer for the {@link FlinkTieringSplit}.
  *
  * <p>This serializer is only used to serialize and deserialize splits sent from {@link
  * TieringSourceEnumerator} to {@link TieringSource} for network transmission. Therefore, it does
  * not need to consider compatibility.
  */
-public class TieringSplitSerializer implements SimpleVersionedSerializer<TieringSplit> {
+public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTieringSplit> {
 
     public static final TieringSplitSerializer INSTANCE = new TieringSplitSerializer();
 
@@ -43,9 +52,6 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
 
     private static final ThreadLocal<DataOutputSerializer> SERIALIZER_CACHE =
             ThreadLocal.withInitial(() -> new DataOutputSerializer(64));
-
-    private static final byte TIERING_SNAPSHOT_SPLIT_FLAG = 1;
-    private static final byte TIERING_LOG_SPLIT_FLAG = 2;
 
     private static final int CURRENT_VERSION = VERSION_0;
 
@@ -55,8 +61,9 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
     }
 
     @Override
-    public byte[] serialize(TieringSplit split) throws IOException {
+    public byte[] serialize(FlinkTieringSplit flinkSplit) throws IOException {
         final DataOutputSerializer out = SERIALIZER_CACHE.get();
+        TieringSplit split = flinkSplit.unwrap();
 
         byte splitKind = split.splitKind();
         out.writeByte(splitKind);
@@ -89,6 +96,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
         // write split metadata for this tiering round
         out.writeInt(split.getSplitIndex());
         out.writeLong(split.getTieringRoundTimestamp());
+        out.writeLong(split.getBaseLakeSnapshotId());
         if (split.isTieringSnapshotSplit()) {
             // Snapshot split
             TieringSnapshotSplit tieringSnapshotSplit = split.asTieringSnapshotSplit();
@@ -96,6 +104,18 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
             out.writeLong(tieringSnapshotSplit.getSnapshotId());
             // write log offset of snapshot
             out.writeLong(tieringSnapshotSplit.getLogOffsetOfSnapshot());
+        } else if (split instanceof LakeFileChangeSplit) {
+            LakeFileChangeSplit fileChangeSplit = (LakeFileChangeSplit) split;
+            out.writeLong(fileChangeSplit.getTargetLakeSnapshotId());
+            out.writeInt(fileChangeSplit.getAddedFileSplits().size());
+            for (byte[] task : fileChangeSplit.getAddedFileSplits()) {
+                out.writeInt(task.length);
+                out.write(task);
+            }
+            out.writeInt(fileChangeSplit.getRemovedFileNames().size());
+            for (String file : fileChangeSplit.getRemovedFileNames()) {
+                out.writeUTF(file);
+            }
         } else {
             // Log split
             TieringLogSplit tieringLogSplit = split.asTieringLogSplit();
@@ -111,7 +131,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
     }
 
     @Override
-    public TieringSplit deserialize(int version, byte[] serialized) throws IOException {
+    public FlinkTieringSplit deserialize(int version, byte[] serialized) throws IOException {
         if (version != VERSION_0) {
             throw new IOException("Unknown version " + version);
         }
@@ -144,37 +164,72 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<Tiering
         boolean skipCurrentRound = in.readBoolean();
         int splitIndex = in.readInt();
         long tieringRoundTimestamp = in.readLong();
+        long baseLakeSnapshotId = in.readLong();
 
+        TieringSplit tieringSplit;
         if (splitKind == TIERING_SNAPSHOT_SPLIT_FLAG) {
             // deserialize snapshot id
             long snapshotId = in.readLong();
             // deserialize log offset of snapshot
             long logOffsetOfSnapshot = in.readLong();
-            return new TieringSnapshotSplit(
-                    tablePath,
-                    tableBucket,
-                    partitionName,
-                    snapshotId,
-                    logOffsetOfSnapshot,
-                    numberOfSplits,
-                    skipCurrentRound,
-                    splitIndex,
-                    tieringRoundTimestamp);
-        } else {
+            tieringSplit =
+                    new TieringSnapshotSplit(
+                            tablePath,
+                            tableBucket,
+                            partitionName,
+                            snapshotId,
+                            logOffsetOfSnapshot,
+                            numberOfSplits,
+                            skipCurrentRound,
+                            splitIndex,
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
+        } else if (splitKind == TIERING_LOG_SPLIT_FLAG) {
             // deserialize starting offset
             long startingOffset = in.readLong();
-            // deserialize starting offset
+            // deserialize stopping offset
             long stoppingOffset = in.readLong();
-            return new TieringLogSplit(
-                    tablePath,
-                    tableBucket,
-                    partitionName,
-                    startingOffset,
-                    stoppingOffset,
-                    numberOfSplits,
-                    skipCurrentRound,
-                    splitIndex,
-                    tieringRoundTimestamp);
+            tieringSplit =
+                    new TieringLogSplit(
+                            tablePath,
+                            tableBucket,
+                            partitionName,
+                            startingOffset,
+                            stoppingOffset,
+                            numberOfSplits,
+                            skipCurrentRound,
+                            splitIndex,
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
+        } else if (splitKind == TieringSplit.LAKE_FILE_CHANGE_SPLIT_FLAG) {
+            long targetLakeSnapshotId = in.readLong();
+            List<byte[]> addedFiles = new ArrayList<>();
+            List<String> removedFiles = new ArrayList<>();
+            int added = in.readInt();
+            for (int i = 0; i < added; i++) {
+                byte[] task = new byte[in.readInt()];
+                in.readFully(task);
+                addedFiles.add(task);
+            }
+            int removed = in.readInt();
+            for (int i = 0; i < removed; i++) {
+                removedFiles.add(in.readUTF());
+            }
+            tieringSplit =
+                    new LakeFileChangeSplit(
+                            tablePath,
+                            tableBucket,
+                            partitionName,
+                            numberOfSplits,
+                            splitIndex,
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId,
+                            targetLakeSnapshotId,
+                            addedFiles,
+                            removedFiles);
+        } else {
+            throw new IOException("Unknown split kind " + splitKind);
         }
+        return new FlinkTieringSplit(tieringSplit);
     }
 }

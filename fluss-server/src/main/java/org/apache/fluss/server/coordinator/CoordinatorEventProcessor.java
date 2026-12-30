@@ -32,6 +32,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.IneligibleReplicaException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidUpdateVersionException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.RebalanceFailureException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
@@ -40,16 +41,26 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.AbortBulkLoadResponse;
+import org.apache.fluss.rpc.messages.AddServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.AddServerTagResponse;
 import org.apache.fluss.rpc.messages.AdjustIsrResponse;
+import org.apache.fluss.rpc.messages.BeginBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CancelRebalanceResponse;
+import org.apache.fluss.rpc.messages.CommitBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotResponse;
 import org.apache.fluss.rpc.messages.CommitRemoteLogManifestResponse;
@@ -57,12 +68,20 @@ import org.apache.fluss.rpc.messages.ControlledShutdownResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.PbCommitLakeTableSnapshotRespForTable;
 import org.apache.fluss.rpc.messages.RebalanceResponse;
+import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.server.coordinator.bulkload.BulkLoadManager;
+import org.apache.fluss.server.coordinator.event.AbortBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
+import org.apache.fluss.server.coordinator.event.AddServerTagByRackEvent;
 import org.apache.fluss.server.coordinator.event.AddServerTagEvent;
 import org.apache.fluss.server.coordinator.event.AdjustIsrReceivedEvent;
+import org.apache.fluss.server.coordinator.event.BeginBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.CancelRebalanceEvent;
+import org.apache.fluss.server.coordinator.event.CheckRebalanceTimeoutEvent;
+import org.apache.fluss.server.coordinator.event.CommitBulkLoadBucketEvent;
+import org.apache.fluss.server.coordinator.event.CommitBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.CommitKvSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitLakeTableSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitRemoteLogManifestEvent;
@@ -83,9 +102,13 @@ import org.apache.fluss.server.coordinator.event.NewCoordinatorEvent;
 import org.apache.fluss.server.coordinator.event.NewTabletServerEvent;
 import org.apache.fluss.server.coordinator.event.NotifyKvSnapshotOffsetEvent;
 import org.apache.fluss.server.coordinator.event.NotifyLakeTableOffsetEvent;
+import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrRequestContext;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
 import org.apache.fluss.server.coordinator.event.RebalanceEvent;
-import org.apache.fluss.server.coordinator.event.RebalanceTaskTimeoutEvent;
+import org.apache.fluss.server.coordinator.event.ReclaimTableBulkLoadMetadataEvent;
+import org.apache.fluss.server.coordinator.event.ReconcileRebalanceTaskEvent;
+import org.apache.fluss.server.coordinator.event.RecoverRebalanceEvent;
+import org.apache.fluss.server.coordinator.event.RemoveServerTagByRackEvent;
 import org.apache.fluss.server.coordinator.event.RemoveServerTagEvent;
 import org.apache.fluss.server.coordinator.event.ResumeDropEvent;
 import org.apache.fluss.server.coordinator.event.RetryOfflineLeaderEvent;
@@ -95,7 +118,9 @@ import org.apache.fluss.server.coordinator.event.watcher.CoordinatorChangeWatche
 import org.apache.fluss.server.coordinator.event.watcher.TableChangeWatcher;
 import org.apache.fluss.server.coordinator.event.watcher.TabletServerChangeWatcher;
 import org.apache.fluss.server.coordinator.lease.KvSnapshotLeaseManager;
+import org.apache.fluss.server.coordinator.rebalance.RebalanceExecutor;
 import org.apache.fluss.server.coordinator.rebalance.RebalanceManager;
+import org.apache.fluss.server.coordinator.remote.RemoteStorageCleaner;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaLeaderElection.ControlledShutdownLeaderElection;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaLeaderElection.ReassignmentLeaderElection;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaStateMachine;
@@ -108,13 +133,18 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotStore;
 import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metrics.group.CoordinatorMetricGroup;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.BucketSnapshot;
+import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
+import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.RebalanceTask;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.server.zk.data.ServerTags;
@@ -122,11 +152,12 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
+import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.AutoPartitionStrategy;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
-import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -163,15 +194,17 @@ import static org.apache.fluss.server.coordinator.statemachine.ReplicaState.Repl
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeAdjustIsrResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeListRebalanceProgressResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeRebalanceResponse;
+import static org.apache.fluss.shaded.guava32.com.google.common.collect.Sets.intersection;
 import static org.apache.fluss.utils.concurrent.FutureUtils.completeFromCallable;
 
 /** An implementation for {@link EventProcessor}. */
 @NotThreadSafe
-public class CoordinatorEventProcessor implements EventProcessor {
+public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorEventProcessor.class);
 
     private final ZooKeeperClient zooKeeperClient;
+    private final Configuration conf;
     private final ExecutorService ioExecutor;
     private final CoordinatorContext coordinatorContext;
     private final ReplicaCapacityController replicaCapacityController;
@@ -193,10 +226,33 @@ public class CoordinatorEventProcessor implements EventProcessor {
     private final CoordinatorMetricGroup coordinatorMetricGroup;
     private final RebalanceManager rebalanceManager;
     private final Scheduler scheduler;
+    private final long zkRetryDelayMs;
     private final long offlineLeaderRetryDelayMs;
     private final CompletedSnapshotStoreManager completedSnapshotStoreManager;
+    private final PositionIndexRetentionManager positionIndexRetentionManager;
     private final LakeTableHelper lakeTableHelper;
+    // Tracks the exact assignment last confirmed in ZooKeeper for an active rebalance bucket. A
+    // write attempt invalidates the entry before it starts.
+    private final Map<TableBucket, List<Integer>> assignmentPersistenceByBucket = new HashMap<>();
     private ScheduledFuture<?> offlineLeaderRetryTask;
+    private final BulkLoadManager bulkLoadManager;
+    private final int bulkLoadMaxTargets;
+    private final long bulkLoadResultRetentionMs;
+
+    private final Map<Long, Set<Integer>> pendingTombstoneRetries = new HashMap<>();
+    @Nullable private ScheduledFuture<?> tombstoneRetryTask;
+
+    private static final class RetryPartitionTombstones implements CoordinatorEvent {}
+
+    private static final class FailedPartitionTombstones implements CoordinatorEvent {
+        private final int serverId;
+        private final Set<Long> tableIds;
+
+        private FailedPartitionTombstones(int serverId, Set<Long> tableIds) {
+            this.serverId = serverId;
+            this.tableIds = tableIds;
+        }
+    }
 
     public CoordinatorEventProcessor(
             ZooKeeperClient zooKeeperClient,
@@ -214,27 +270,38 @@ public class CoordinatorEventProcessor implements EventProcessor {
             Scheduler scheduler,
             Clock clock) {
         this.zooKeeperClient = zooKeeperClient;
+        this.conf = conf;
         this.serverMetadataCache = serverMetadataCache;
         this.coordinatorChannelManager = coordinatorChannelManager;
         this.coordinatorContext = coordinatorContext;
         this.replicaCapacityController = replicaCapacityController;
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
-        this.replicaStateMachine =
-                new ReplicaStateMachine(
+        this.rebalanceManager =
+                new RebalanceManager(
+                        this,
+                        zooKeeperClient,
+                        coordinatorEventManager,
+                        clock,
+                        conf,
+                        scheduler,
+                        ioExecutor);
+        CoordinatorRequestBatch replicaRequestBatch =
+                new CoordinatorRequestBatch(
+                        coordinatorChannelManager,
+                        coordinatorEventManager,
                         coordinatorContext,
-                        new CoordinatorRequestBatch(
-                                coordinatorChannelManager,
-                                coordinatorEventManager,
-                                coordinatorContext),
-                        zooKeeperClient);
+                        rebalanceManager::getExecutionKey);
+        this.replicaStateMachine =
+                new ReplicaStateMachine(coordinatorContext, replicaRequestBatch, zooKeeperClient);
+        CoordinatorRequestBatch bucketRequestBatch =
+                new CoordinatorRequestBatch(
+                        coordinatorChannelManager,
+                        coordinatorEventManager,
+                        coordinatorContext,
+                        rebalanceManager::getExecutionKey);
         this.tableBucketStateMachine =
                 new TableBucketStateMachine(
-                        coordinatorContext,
-                        new CoordinatorRequestBatch(
-                                coordinatorChannelManager,
-                                coordinatorEventManager,
-                                coordinatorContext),
-                        zooKeeperClient);
+                        coordinatorContext, bucketRequestBatch, zooKeeperClient);
         this.metadataManager = metadataManager;
 
         this.lifecycleThrottler = new TableLifecycleThrottler(coordinatorEventManager, clock, conf);
@@ -257,7 +324,10 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 new TabletServerChangeWatcher(zooKeeperClient, coordinatorEventManager);
         this.coordinatorRequestBatch =
                 new CoordinatorRequestBatch(
-                        coordinatorChannelManager, coordinatorEventManager, coordinatorContext);
+                        coordinatorChannelManager,
+                        coordinatorEventManager,
+                        coordinatorContext,
+                        rebalanceManager::getExecutionKey);
 
         this.completedSnapshotStoreManager =
                 new CompletedSnapshotStoreManager(
@@ -270,9 +340,6 @@ public class CoordinatorEventProcessor implements EventProcessor {
         this.lakeTableTieringManager = lakeTableTieringManager;
         this.coordinatorMetricGroup = coordinatorMetricGroup;
         this.internalListenerName = conf.getString(ConfigOptions.INTERNAL_LISTENER_NAME);
-        this.rebalanceManager =
-                new RebalanceManager(
-                        this, zooKeeperClient, coordinatorEventManager, SystemClock.getInstance());
         this.offlineLeaderRetryDelayMs =
                 conf.get(ConfigOptions.COORDINATOR_OFFLINE_LEADER_RETRY_DELAY).toMillis();
         if (offlineLeaderRetryDelayMs <= 0) {
@@ -283,9 +350,17 @@ public class CoordinatorEventProcessor implements EventProcessor {
                             offlineLeaderRetryDelayMs));
         }
         this.scheduler = scheduler;
+        this.bulkLoadManager =
+                new BulkLoadManager(
+                        zooKeeperClient, coordinatorContext.getCoordinatorZkVersion(), ioExecutor);
+        this.bulkLoadMaxTargets = conf.get(ConfigOptions.COORDINATOR_BULKLOAD_MAX_TARGETS);
+        this.bulkLoadResultRetentionMs =
+                conf.get(ConfigOptions.COORDINATOR_BULKLOAD_RESULT_RETENTION).toMillis();
+        this.zkRetryDelayMs = conf.get(ConfigOptions.ZOOKEEPER_RETRY_WAIT).toMillis();
         this.ioExecutor = ioExecutor;
-        this.lakeTableHelper =
-                new LakeTableHelper(zooKeeperClient, conf.getString(ConfigOptions.REMOTE_DATA_DIR));
+        this.positionIndexRetentionManager =
+                new PositionIndexRetentionManager(zooKeeperClient, ioExecutor);
+        this.lakeTableHelper = new LakeTableHelper(zooKeeperClient, positionIndexRetentionManager);
     }
 
     public CoordinatorEventManager getCoordinatorEventManager() {
@@ -300,6 +375,284 @@ public class CoordinatorEventProcessor implements EventProcessor {
         return coordinatorContext;
     }
 
+    private BeginBulkLoadResponse processBeginBulkLoad(BeginBulkLoadEvent event) throws Exception {
+        long tableId = coordinatorContext.getTableIdByPath(event.tablePath);
+        TableInfo table = getActiveBulkLoadTable(tableId);
+        if (table == null) {
+            throw new TableNotExistException("Table " + event.tablePath + " does not exist.");
+        }
+        return bulkLoadManager.begin(
+                table,
+                event.bulkLoadId,
+                event.partitionNames,
+                bulkLoadMaxTargets,
+                name -> getBulkLoadPartitionTarget(table, name));
+    }
+
+    private @Nullable BulkLoadTarget getBulkLoadPartitionTarget(TableInfo table, String name) {
+        Long partitionId =
+                coordinatorContext
+                        .getPartitionId(PhysicalTablePath.of(table.getTablePath(), name))
+                        .orElse(null);
+        if (partitionId == null) {
+            return null;
+        }
+        TablePartition tablePartition = new TablePartition(table.getTableId(), partitionId);
+        Integer bucketCount = coordinatorContext.getPartitionBucketCount(tablePartition);
+        if (bucketCount == null
+                || coordinatorContext.isPartitionQueuedForDeletion(tablePartition)) {
+            return null;
+        }
+        PartitionInfo partition = coordinatorContext.getPartitionInfoById(partitionId);
+        return new BulkLoadTarget(
+                partitionId, name, bucketCount, partition.getRemoteDataDir(), false);
+    }
+
+    private CommitBulkLoadResponse processCommitBulkLoad(CommitBulkLoadEvent event)
+            throws Exception {
+        return new CommitBulkLoadResponse()
+                .setStatus(
+                        bulkLoadManager.finishTransaction(
+                                event.tableId,
+                                event.bulkLoadId,
+                                BulkLoadTransaction.COMMITTED,
+                                null,
+                                getActiveBulkLoadTable(event.tableId),
+                                this::isBulkLoadPartitionActive));
+    }
+
+    private AbortBulkLoadResponse processAbortBulkLoad(AbortBulkLoadEvent event) throws Exception {
+        return new AbortBulkLoadResponse()
+                .setStatus(
+                        bulkLoadManager.finishTransaction(
+                                event.tableId,
+                                event.bulkLoadId,
+                                BulkLoadTransaction.ABORTED,
+                                event.abortMessage,
+                                getActiveBulkLoadTable(event.tableId),
+                                this::isBulkLoadPartitionActive));
+    }
+
+    private void processReclaimTableBulkLoadMetadata(ReclaimTableBulkLoadMetadataEvent event) {
+        try {
+            bulkLoadManager.reclaimTableBulkLoadMetadata(
+                    event.tableId,
+                    event.retentionCutoff,
+                    getActiveBulkLoadTable(event.tableId) == null,
+                    coordinatorContext.hasPendingBulkLoadPublication(event.tableId));
+            event.getResultFuture().complete(null);
+        } catch (Exception e) {
+            event.getResultFuture().completeExceptionally(e);
+        }
+    }
+
+    private @Nullable TableInfo getActiveBulkLoadTable(long tableId) {
+        return coordinatorContext.isTableQueuedForDeletion(tableId)
+                ? null
+                : coordinatorContext.getTableInfoById(tableId);
+    }
+
+    private boolean isBulkLoadPartitionActive(TablePartition partition) {
+        return coordinatorContext.containsPartitionId(partition.getPartitionId())
+                && !coordinatorContext.isPartitionQueuedForDeletion(partition);
+    }
+
+    private void processCommitBulkLoadBucket(CommitBulkLoadBucketEvent event) {
+        CompletedSnapshot snapshot = event.snapshot;
+        TableBucket bucket = snapshot.getTableBucket();
+        try {
+            requireVerifiedBulkLoadRole(bucket);
+            Optional<LeaderAndIsr> published;
+            try {
+                published =
+                        zooKeeperClient.commitBulkLoadBucket(
+                                event.transaction,
+                                event.target,
+                                bucket,
+                                new BucketSnapshot(
+                                        snapshot.getSnapshotID(),
+                                        snapshot.getLogOffset(),
+                                        snapshot.getMetadataFilePath().toString()),
+                                event.tableVersion,
+                                event.partitionVersion,
+                                event.coordinatorEpochVersion);
+            } catch (NetworkException unconfirmed) {
+                coordinatorContext.setBulkLoadPublicationPending(bucket, true);
+                scheduleBulkLoadVerification(event);
+                throw unconfirmed;
+            }
+            if (!published.isPresent()) {
+                event.getResultFuture().complete(null);
+                return;
+            }
+            coordinatorContext.putBucketLeaderAndIsr(bucket, published.get());
+            notifyOnlineReplicas(bucket);
+        } catch (Throwable failure) {
+            event.getResultFuture().completeExceptionally(failure);
+            return;
+        }
+
+        try {
+            event.snapshotStore.registerImportedSnapshot(snapshot);
+            event.getResultFuture().complete(null);
+        } catch (Exception failure) {
+            event.getResultFuture()
+                    .completeExceptionally(
+                            new UnknownServerException(
+                                    "BulkLoad snapshot "
+                                            + snapshot.getSnapshotID()
+                                            + " for "
+                                            + bucket
+                                            + " was committed, but local registration failed.",
+                                    failure));
+        }
+    }
+
+    private void requireVerifiedBulkLoadRole(TableBucket bucket) {
+        if (coordinatorContext.isBulkLoadPublicationPending(bucket)) {
+            throw new NetworkException("Verifying BulkLoad publication for " + bucket);
+        }
+    }
+
+    private void scheduleBulkLoadVerification(CommitBulkLoadBucketEvent commit) {
+        scheduler.scheduleOnce(
+                "verify-bulk-load-publication",
+                () -> ioExecutor.execute(() -> verifyBulkLoadPublication(commit)),
+                zkRetryDelayMs);
+    }
+
+    private void verifyBulkLoadPublication(CommitBulkLoadBucketEvent commit) {
+        TableBucket bucket = commit.snapshot.getTableBucket();
+        BulkLoadVerificationResult verification;
+        try {
+            boolean committed =
+                    zooKeeperClient.checkBulkLoadBucketCommitted(commit.transaction.data(), bucket);
+            boolean importStillSelected =
+                    committed
+                            && zooKeeperClient
+                                    .getSelectedRecoverySnapshotId(bucket)
+                                    .filter(id -> id == commit.snapshot.getSnapshotID())
+                                    .isPresent();
+            verification =
+                    new BulkLoadVerificationResult(
+                            commit,
+                            committed,
+                            importStillSelected,
+                            zooKeeperClient.getLeaderAndIsr(bucket).orElse(null),
+                            null);
+        } catch (Exception failure) {
+            verification = BulkLoadVerificationResult.failed(commit, failure);
+        }
+        coordinatorEventManager.put(verification);
+    }
+
+    private void processBulkLoadVerification(BulkLoadVerificationResult verification) {
+        CommitBulkLoadBucketEvent commit = verification.commit;
+        TableBucket bucket = commit.snapshot.getTableBucket();
+        if (coordinatorContext.isToBeDeleted(bucket)
+                || coordinatorContext.getAssignment(bucket).isEmpty()) {
+            coordinatorContext.setBulkLoadPublicationPending(bucket, false);
+            return;
+        }
+        LeaderAndIsr role = verification.role;
+        if (verification.failure != null || role == null) {
+            LOG.debug(
+                    "BulkLoad publication for {} is still unconfirmed.",
+                    bucket,
+                    verification.failure);
+            scheduleBulkLoadVerification(commit);
+            return;
+        }
+        coordinatorContext.setBulkLoadPublicationPending(bucket, false);
+        coordinatorContext.putBucketLeaderAndIsr(bucket, role);
+        // Replica and bucket states retain offline transitions even while role writes are paused.
+        if (coordinatorContext.shuttingDownTabletServers().contains(role.leader())) {
+            tableBucketStateMachine.handleStateChange(
+                    Collections.singleton(bucket),
+                    OnlineBucket,
+                    new ControlledShutdownLeaderElection());
+        } else if (coordinatorContext.getBucketState(bucket) == OfflineBucket) {
+            tableBucketStateMachine.handleStateChange(Collections.singleton(bucket), OnlineBucket);
+            // Finish a deferred election before removing the offline leader from the ISR.
+            if (coordinatorContext.getBucketState(bucket) == OfflineBucket
+                    && coordinatorContext.getAssignment(bucket).stream()
+                            .anyMatch(id -> isTargetReplicaReadyToLead(bucket, role, id))) {
+                coordinatorContext.setBulkLoadPublicationPending(bucket, true);
+                scheduleBulkLoadVerification(commit);
+                return;
+            }
+        }
+        LeaderAndIsr beforeRemoval = coordinatorContext.getBucketLeaderAndIsr(bucket).get();
+        List<TableBucketReplica> offline =
+                beforeRemoval.isr().stream()
+                        .map(id -> new TableBucketReplica(bucket, id))
+                        .filter(
+                                replica ->
+                                        coordinatorContext.getReplicaState(replica)
+                                                == OfflineReplica)
+                        .collect(Collectors.toList());
+        if (!offline.isEmpty()) {
+            replicaStateMachine.handleStateChanges(offline, OfflineReplica);
+            if (coordinatorContext.getBucketLeaderAndIsr(bucket).get().bucketEpoch()
+                    == beforeRemoval.bucketEpoch()) {
+                // The state machine updates its cache only after the ISR write succeeds.
+                coordinatorContext.setBulkLoadPublicationPending(bucket, true);
+                scheduleBulkLoadVerification(commit);
+                return;
+            }
+        }
+        if (verification.importStillSelected) {
+            notifyOnlineReplicas(bucket);
+        }
+        if (verification.committed) {
+            try {
+                commit.snapshotStore.registerImportedSnapshot(commit.snapshot);
+            } catch (Exception failure) {
+                LOG.warn(
+                        "Failed to register committed BulkLoad snapshot {} for {}.",
+                        commit.snapshot.getSnapshotID(),
+                        bucket,
+                        failure);
+            }
+        }
+    }
+
+    private static final class BulkLoadVerificationResult implements CoordinatorEvent {
+        final CommitBulkLoadBucketEvent commit;
+        final boolean committed;
+        final boolean importStillSelected;
+        @Nullable final LeaderAndIsr role;
+        @Nullable final Exception failure;
+
+        private BulkLoadVerificationResult(
+                CommitBulkLoadBucketEvent commit,
+                boolean committed,
+                boolean importStillSelected,
+                @Nullable LeaderAndIsr role,
+                @Nullable Exception failure) {
+            this.commit = commit;
+            this.committed = committed;
+            this.importStillSelected = importStillSelected;
+            this.role = role;
+            this.failure = failure;
+        }
+
+        static BulkLoadVerificationResult failed(
+                CommitBulkLoadBucketEvent commit, Exception failure) {
+            return new BulkLoadVerificationResult(commit, false, false, null, failure);
+        }
+    }
+
+    private void notifyOnlineReplicas(TableBucket bucket) {
+        List<TableBucketReplica> replicas = new ArrayList<>();
+        for (int replica : coordinatorContext.getAssignment(bucket)) {
+            if (coordinatorContext.isReplicaOnline(replica, bucket)) {
+                replicas.add(new TableBucketReplica(bucket, replica));
+            }
+        }
+        replicaStateMachine.handleStateChanges(replicas, OnlineReplica);
+    }
+
     @VisibleForTesting
     TableLifecycleThrottler getLifecycleThrottler() {
         return lifecycleThrottler;
@@ -311,7 +664,14 @@ public class CoordinatorEventProcessor implements EventProcessor {
     }
 
     public void startup() {
-        coordinatorContext.setCoordinatorServerInfo(getCoordinatorServerInfo());
+        CoordinatorAddress coordinatorAddress = getCoordinatorLeaderAddress();
+        coordinatorContext.setCoordinatorServerId(coordinatorAddress.getId());
+        coordinatorContext.setCoordinatorServerInfo(
+                new ServerInfo(
+                        0,
+                        null, // For coordinatorServer, no rack info
+                        coordinatorAddress.getEndpoints(),
+                        ServerType.COORDINATOR));
         // start watchers first so that we won't miss node in zk;
         coordinatorChangeWatcher.start();
         tabletServerChangeWatcher.start();
@@ -333,30 +693,29 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
         // start rebalance manager.
         rebalanceManager.startup();
-        rebalanceManager.start();
+        bulkLoadManager.startMetadataReclamation(
+                scheduler, coordinatorEventManager, bulkLoadResultRetentionMs);
     }
 
     public void shutdown() {
+        bulkLoadManager.stopMetadataReclamation();
         clearOfflineLeaderRetryTask();
+        // Cancel periodic event producers before stopping the event loop.
+        rebalanceManager.stopTimeoutChecker();
         // close the event manager
         coordinatorEventManager.close();
+        clearPartitionTombstoneRetries();
         rebalanceManager.close();
         onShutdown();
+        assignmentPersistenceByBucket.clear();
         coordinatorContext.resetContext();
         updateObservedKvLeaderReplicaCount();
     }
 
-    private ServerInfo getCoordinatorServerInfo() {
+    private CoordinatorAddress getCoordinatorLeaderAddress() {
         try {
             return zooKeeperClient
                     .getCoordinatorLeaderAddress()
-                    .map(
-                            coordinatorAddress ->
-                                    new ServerInfo(
-                                            0,
-                                            null, // For coordinatorServer, no rack info
-                                            coordinatorAddress.getEndpoints(),
-                                            ServerType.COORDINATOR))
                     .orElseGet(
                             () -> {
                                 LOG.error("Coordinator server address is empty in zookeeper.");
@@ -372,11 +731,19 @@ public class CoordinatorEventProcessor implements EventProcessor {
         return coordinatorContext.getCoordinatorEpoch();
     }
 
+    /** The ZK version of the coordinator epoch znode, used for epoch fencing of ZK mutations. */
+    public int getCoordinatorZkVersion() {
+        return coordinatorContext.getCoordinatorZkVersion();
+    }
+
     private void initCoordinatorContext() throws Exception {
+        clearPartitionTombstoneRetries();
+        assignmentPersistenceByBucket.clear();
         long start = System.currentTimeMillis();
         // get all coordinator servers
         List<String> currentCoordinatorServers = zooKeeperClient.getCoordinatorServerList();
-        coordinatorContext.setLiveCoordinators(new HashSet<>(currentCoordinatorServers));
+        coordinatorContext.setLiveCoordinators(
+                zooKeeperClient.getCoordinatorServers(currentCoordinatorServers).values());
         LOG.info("Load coordinator servers success when initializing coordinator context.");
 
         // get all tablet server's
@@ -389,13 +756,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 zooKeeperClient.getTabletServers(currentServers);
         for (int server : currentServers) {
             TabletServerRegistration registration = tabletServerRegistrations.get(server);
-            ServerInfo serverInfo =
-                    new ServerInfo(
-                            server,
-                            registration.getRack(),
-                            registration.getEndpoints(),
-                            ServerType.TABLET_SERVER,
-                            registration.getResource());
+            ServerInfo serverInfo = registration.toServerInfo(server);
             // Get internal listener endpoint to send request to tablet server.
             Endpoint internalEndpoint = serverInfo.endpoint(internalListenerName);
             if (internalEndpoint == null) {
@@ -438,30 +799,87 @@ public class CoordinatorEventProcessor implements EventProcessor {
             }
         }
         Map<TablePath, TableInfo> tablePath2TableInfoMap = metadataManager.getTables(tablePathSet);
+        Map<TablePath, Schema> indexedTableSchemas =
+                tablePath2TableInfoMap.values().stream()
+                        .filter(info -> !info.getSchema().getIndexes().isEmpty())
+                        .collect(Collectors.toMap(TableInfo::getTablePath, TableInfo::getSchema));
+        Map<TablePath, Map<String, IndexRegistration>> registrations =
+                zooKeeperClient.getIndexRegistrationsForTables(indexedTableSchemas);
         List<TablePath> partitionedTablePathList =
                 tablePath2TableInfoMap.entrySet().stream()
                         .filter(entry -> entry.getValue().isPartitioned())
                         .map(Map.Entry::getKey)
                         .collect(Collectors.toList());
-        Map<TablePath, Map<String, Long>> tablePathMap =
-                zooKeeperClient.getPartitionNameAndIdsForTables(partitionedTablePathList);
+        Map<TablePath, Map<String, PartitionRegistration>> tablePathMap =
+                zooKeeperClient.getPartitionNameAndRegistrationsForTables(partitionedTablePathList);
         for (TablePath tablePath : tablePathSet) {
             TableInfo tableInfo = tablePath2TableInfoMap.get(tablePath);
-            coordinatorContext.putTablePath(tableInfo.getTableId(), tablePath);
-            coordinatorContext.putTableInfo(tableInfo);
+            coordinatorContext.registerTable(tableInfo);
+            Map<String, IndexRegistration> indexes =
+                    registrations.getOrDefault(tablePath, Collections.emptyMap());
+            for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                String name = index.getIndexName();
+                IndexRegistration registration = indexes.get(name);
+                if (registration == null) {
+                    throw new IllegalStateException(
+                            "Missing index registration for " + tablePath + ": " + name);
+                }
+                IndexTableInfo indexTableInfo =
+                        registration
+                                .toIndexTableInfo(tableInfo, name)
+                                .orElseThrow(
+                                        () ->
+                                                new IllegalStateException(
+                                                        "Index registration for "
+                                                                + tablePath
+                                                                + ": "
+                                                                + name
+                                                                + " belongs to table "
+                                                                + registration.getMainTableId()
+                                                                + " instead of "
+                                                                + tableInfo.getTableId()));
+                coordinatorContext.registerTable(indexTableInfo);
+            }
             if (tableInfo.getTableConfig().isDataLakeEnabled()) {
                 // always set to current time,
                 // todo: should get from the last lake snapshot
                 lakeTables.add(Tuple2.of(tableInfo, System.currentTimeMillis()));
             }
             if (tableInfo.isPartitioned()) {
-                Map<String, Long> partitions = tablePathMap.get(tablePath);
+                Map<String, PartitionRegistration> partitions = tablePathMap.get(tablePath);
                 if (partitions != null) {
-                    for (Map.Entry<String, Long> partition : partitions.entrySet()) {
+                    for (Map.Entry<String, PartitionRegistration> partition :
+                            partitions.entrySet()) {
+                        long partitionId = partition.getValue().getPartitionId();
                         // put partition info to coordinator context
+                        PartitionInfo partitionInfo =
+                                new PartitionInfo(
+                                        partitionId,
+                                        ResolvedPartitionSpec.fromPartitionName(
+                                                tableInfo.getPartitionKeys(), partition.getKey()),
+                                        partition.getValue().getRemoteDataDir(),
+                                        partition
+                                                .getValue()
+                                                .getBucketCountOrDefault(
+                                                        tableInfo.getNumBuckets(),
+                                                        tableInfo.getBucketCountEpoch()));
                         coordinatorContext.putPartition(
-                                partition.getValue(),
-                                PhysicalTablePath.of(tableInfo.getTablePath(), partition.getKey()));
+                                partitionId,
+                                PhysicalTablePath.of(tableInfo.getTablePath(), partition.getKey()),
+                                partitionInfo);
+                        // A path may be recreated between the table and partition reads. A legacy
+                        // count cannot be inferred from another table identity's default.
+                        if (partition.getValue().getBucketCount() == null
+                                && partition.getValue().getTableId() != tableInfo.getTableId()) {
+                            continue;
+                        }
+                        coordinatorContext.putPartitionBucketCount(
+                                partition.getValue().toTablePartition(),
+                                partition
+                                        .getValue()
+                                        .getBucketCountOrDefault(
+                                                tableInfo.getNumBuckets(),
+                                                tableInfo.getBucketCountEpoch()));
                     }
                 }
                 // if the table is auto partition, put the partitions info
@@ -594,11 +1012,11 @@ public class CoordinatorEventProcessor implements EventProcessor {
         }
 
         // register table/bucket metrics when initialing context.
-        TablePath tablePath = coordinatorContext.getTablePathById(tableId);
-        if (tablePath != null) {
+        TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
+        if (tableInfo != null && !tableInfo.isIndexTable()) {
             coordinatorMetricGroup.addTableBucketMetricGroup(
                     PhysicalTablePath.of(
-                            tablePath,
+                            tableInfo.getTablePath(),
                             partitionId == null
                                     ? null
                                     : coordinatorContext.getPartitionName(partitionId)),
@@ -648,7 +1066,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
         offlineLeaderRetryTask =
                 scheduler.scheduleOnce(
                         "offline-leader-retry",
-                        this::enqueueRetryOfflineLeaderEventSafely,
+                        () -> enqueueRetryEventSafely(new RetryOfflineLeaderEvent()),
                         offlineLeaderRetryDelayMs);
         LOG.info(
                 "Offline leader retry task scheduled after {} ms for {} replicas: {}.",
@@ -657,17 +1075,44 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 retryableOfflineReplicas);
     }
 
-    private void enqueueRetryOfflineLeaderEventSafely() {
+    private void enqueueRetryEventSafely(CoordinatorEvent event) {
         try {
-            coordinatorEventManager.put(new RetryOfflineLeaderEvent());
+            coordinatorEventManager.put(event);
         } catch (Throwable t) {
-            LOG.warn("Failed to enqueue retry offline leader event.", t);
+            LOG.warn("Failed to enqueue {}.", event.getClass().getSimpleName(), t);
         }
     }
 
     @Override
     public void process(CoordinatorEvent event) {
-        if (event instanceof CreateTableEvent) {
+        if (event instanceof RetryPartitionTombstones) {
+            retryPartitionTombstones();
+        } else if (event instanceof FailedPartitionTombstones) {
+            FailedPartitionTombstones failed = (FailedPartitionTombstones) event;
+            Set<Integer> recipient = Collections.singleton(failed.serverId);
+            failed.tableIds.forEach(id -> deferPartitionTombstone(id, recipient));
+        } else if (event instanceof BeginBulkLoadEvent) {
+            BeginBulkLoadEvent beginBulkLoadEvent = (BeginBulkLoadEvent) event;
+            completeFromCallable(
+                    beginBulkLoadEvent.getResultFuture(),
+                    () -> processBeginBulkLoad(beginBulkLoadEvent));
+        } else if (event instanceof CommitBulkLoadEvent) {
+            CommitBulkLoadEvent commitBulkLoadEvent = (CommitBulkLoadEvent) event;
+            completeFromCallable(
+                    commitBulkLoadEvent.getResultFuture(),
+                    () -> processCommitBulkLoad(commitBulkLoadEvent));
+        } else if (event instanceof AbortBulkLoadEvent) {
+            AbortBulkLoadEvent abortBulkLoadEvent = (AbortBulkLoadEvent) event;
+            completeFromCallable(
+                    abortBulkLoadEvent.getResultFuture(),
+                    () -> processAbortBulkLoad(abortBulkLoadEvent));
+        } else if (event instanceof ReclaimTableBulkLoadMetadataEvent) {
+            processReclaimTableBulkLoadMetadata((ReclaimTableBulkLoadMetadataEvent) event);
+        } else if (event instanceof CommitBulkLoadBucketEvent) {
+            processCommitBulkLoadBucket((CommitBulkLoadBucketEvent) event);
+        } else if (event instanceof BulkLoadVerificationResult) {
+            processBulkLoadVerification((BulkLoadVerificationResult) event);
+        } else if (event instanceof CreateTableEvent) {
             processCreateTable((CreateTableEvent) event);
         } else if (event instanceof CreatePartitionEvent) {
             processCreatePartition((CreatePartitionEvent) event);
@@ -734,27 +1179,63 @@ public class CoordinatorEventProcessor implements EventProcessor {
             completeFromCallable(
                     addServerTagEvent.getRespCallback(),
                     () -> processAddServerTag(addServerTagEvent));
+        } else if (event instanceof AddServerTagByRackEvent) {
+            AddServerTagByRackEvent addServerTagByRackEvent = (AddServerTagByRackEvent) event;
+            completeFromCallable(
+                    addServerTagByRackEvent.getRespCallback(),
+                    () -> processAddServerTagByRack(addServerTagByRackEvent));
         } else if (event instanceof RemoveServerTagEvent) {
             RemoveServerTagEvent removeServerTagEvent = (RemoveServerTagEvent) event;
             completeFromCallable(
                     removeServerTagEvent.getRespCallback(),
                     () -> processRemoveServerTag(removeServerTagEvent));
+        } else if (event instanceof RemoveServerTagByRackEvent) {
+            RemoveServerTagByRackEvent removeServerTagByRackEvent =
+                    (RemoveServerTagByRackEvent) event;
+            completeFromCallable(
+                    removeServerTagByRackEvent.getRespCallback(),
+                    () -> processRemoveServerTagByRack(removeServerTagByRackEvent));
         } else if (event instanceof RebalanceEvent) {
             RebalanceEvent rebalanceEvent = (RebalanceEvent) event;
             completeFromCallable(
                     rebalanceEvent.getRespCallback(), () -> processRebalance(rebalanceEvent));
+        } else if (event instanceof RecoverRebalanceEvent) {
+            RebalanceTask rebalanceTask = ((RecoverRebalanceEvent) event).getRebalanceTask();
+            assignmentPersistenceByBucket.clear();
+            rebalanceManager.recoverRebalance(rebalanceTask);
+            // The coordinator context was rebuilt from ZooKeeper before recovery was submitted,
+            // so its current assignments are already confirmed without another per-bucket read.
+            for (TableBucket tableBucket : rebalanceTask.getExecutePlan().keySet()) {
+                if (rebalanceManager.getRebalancePlanForBucket(tableBucket) != null
+                        && !coordinatorContext.getAssignment(tableBucket).isEmpty()) {
+                    assignmentPersistenceByBucket.put(
+                            tableBucket,
+                            new ArrayList<>(coordinatorContext.getAssignment(tableBucket)));
+                }
+            }
         } else if (event instanceof CancelRebalanceEvent) {
             CancelRebalanceEvent cancelRebalanceEvent = (CancelRebalanceEvent) event;
             completeFromCallable(
                     cancelRebalanceEvent.getRespCallback(),
                     () -> processCancelRebalance(cancelRebalanceEvent));
-        } else if (event instanceof RebalanceTaskTimeoutEvent) {
-            RebalanceTaskTimeoutEvent timeoutEvent = (RebalanceTaskTimeoutEvent) event;
-            LOG.warn(
-                    "Rebalance task for {} timed out. Treating as timeout.",
-                    timeoutEvent.getTableBucket());
-            rebalanceManager.finishRebalanceTask(
-                    timeoutEvent.getTableBucket(), RebalanceStatus.TIMEOUT);
+        } else if (event instanceof CheckRebalanceTimeoutEvent) {
+            rebalanceManager.checkTimeout();
+        } else if (event instanceof ReconcileRebalanceTaskEvent) {
+            ReconcileRebalanceTaskEvent reconcileEvent = (ReconcileRebalanceTaskEvent) event;
+            RebalancePlanForBucket plan =
+                    rebalanceManager.prepareReconciliation(reconcileEvent.getExecutionKey());
+            if (plan != null) {
+                ExecutionResult executionResult = tryToExecuteRebalanceTask(plan);
+                if (executionResult == ExecutionResult.COMPLETED) {
+                    rebalanceManager.finishRebalanceTask(
+                            reconcileEvent.getExecutionKey(), RebalanceStatus.COMPLETED);
+                    assignmentPersistenceByBucket.remove(
+                            reconcileEvent.getExecutionKey().getTableBucket());
+                }
+            } else {
+                assignmentPersistenceByBucket.remove(
+                        reconcileEvent.getExecutionKey().getTableBucket());
+            }
         } else if (event instanceof ResumeDropEvent) {
             // Resume-mode reconciliation queued by TableLifecycleThrottler: dispatch on the event
             // thread so the @NotThreadSafe CoordinatorContext / state machines are only mutated
@@ -845,7 +1326,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
         }
         TableInfo tableInfo = createTableEvent.getTableInfo();
         TablePath tablePath = tableInfo.getTablePath();
-        coordinatorContext.putTableInfo(tableInfo);
+        coordinatorContext.registerTable(tableInfo);
         TableAssignment tableAssignment = createTableEvent.getTableAssignment();
         tableManager.onCreateNewTable(tablePath, tableInfo.getTableId(), tableAssignment);
         if (createTableEvent.isAutoPartitionTable()) {
@@ -867,20 +1348,103 @@ public class CoordinatorEventProcessor implements EventProcessor {
                     null,
                     tableBuckets);
 
-            // register table metrics.
-            coordinatorMetricGroup.addTableBucketMetricGroup(
-                    PhysicalTablePath.of(tablePath),
-                    tableId,
-                    null,
-                    tableAssignment.getBucketAssignments().keySet());
+            if (!tableInfo.isIndexTable()) {
+                coordinatorMetricGroup.addTableBucketMetricGroup(
+                        PhysicalTablePath.of(tableInfo.getTablePath()),
+                        tableId,
+                        null,
+                        tableAssignment.getBucketAssignments().keySet());
+            }
 
         } else {
-            updateTabletServerMetadataCache(
-                    new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
-                    tableId,
-                    null,
-                    Collections.emptySet());
+            updateTabletServerPartitionTombstone(tableId, null);
         }
+    }
+
+    @Nullable
+    private TablePath activeTombstoneTablePath(Long id) {
+        TableInfo table = coordinatorContext.getTableInfoById(id);
+        if (table != null
+                && !coordinatorContext.isTableQueuedForDeletion(id)
+                && id.equals(coordinatorContext.getTableIdByPath(table.getTablePath()))
+                && MetadataManager.maintainsPartitionTombstone(table)) {
+            return table.getTablePath();
+        }
+        return null;
+    }
+
+    private void deferPartitionTombstone(long tableId, Set<Integer> recipients) {
+        Set<Integer> live =
+                intersection(recipients, coordinatorContext.getLiveTabletServers().keySet());
+        if (live.isEmpty() || activeTombstoneTablePath(tableId) == null) {
+            return;
+        }
+        pendingTombstoneRetries.computeIfAbsent(tableId, id -> new HashSet<>()).addAll(live);
+        if (tombstoneRetryTask == null) {
+            tombstoneRetryTask =
+                    scheduler.scheduleOnce(
+                            "partition-tombstone-retry",
+                            () -> enqueueRetryEventSafely(new RetryPartitionTombstones()),
+                            zkRetryDelayMs);
+        }
+    }
+
+    private void clearPartitionTombstoneRetries() {
+        if (tombstoneRetryTask != null) {
+            tombstoneRetryTask.cancel(false);
+            tombstoneRetryTask = null;
+        }
+        pendingTombstoneRetries.clear();
+    }
+
+    private void retryPartitionTombstones() {
+        tombstoneRetryTask = null;
+        if (pendingTombstoneRetries.isEmpty()) {
+            return;
+        }
+        Map<Long, Set<Integer>> retries = new HashMap<>(pendingTombstoneRetries);
+        pendingTombstoneRetries.clear();
+        coordinatorRequestBatch.newBatch();
+        addPartitionTombstones(retries);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
+    }
+
+    private Map<Long, Set<Integer>> addIndexedPartitionedTableMetadata(Set<Integer> recipients) {
+        Map<Long, Set<Integer>> targets = new HashMap<>();
+        for (long id : coordinatorContext.allTables().keySet()) {
+            if (activeTombstoneTablePath(id) != null) {
+                coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                        recipients, id, null, Collections.emptySet());
+                targets.put(id, recipients);
+            }
+        }
+        return targets;
+    }
+
+    private void addPartitionTombstones(Map<Long, Set<Integer>> targets) {
+        Map<Long, TablePath> tables = new HashMap<>();
+        Set<Integer> recipients = new HashSet<>();
+        Set<Integer> liveServers = coordinatorContext.getLiveTabletServers().keySet();
+        for (long id : targets.keySet()) {
+            TablePath path = activeTombstoneTablePath(id);
+            Set<Integer> live = intersection(targets.get(id), liveServers);
+            if (path != null && !live.isEmpty()) {
+                tables.put(id, path);
+                recipients.addAll(live);
+            }
+        }
+        Map<Long, PartitionTombstone> tombstones = zooKeeperClient.getPartitionTombstones(tables);
+        tables.keySet().removeAll(tombstones.keySet());
+        for (long id : tables.keySet()) {
+            deferPartitionTombstone(id, targets.get(id));
+        }
+        if (!tombstones.isEmpty()) {
+            coordinatorRequestBatch.addPartitionTombstones(recipients, tombstones);
+        }
+    }
+
+    private void onPartitionTombstoneSendFailure(int serverId, Set<Long> tableIds) {
+        coordinatorEventManager.put(new FailedPartitionTombstones(serverId, tableIds));
     }
 
     private void processSchemaChange(SchemaChangeEvent schemaChangeEvent) {
@@ -905,7 +1469,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
             return;
         }
 
-        coordinatorContext.putTableInfo(
+        coordinatorContext.updateTableInfo(
                 new TableInfo(
                         tablePath,
                         tableId,
@@ -919,7 +1483,8 @@ public class CoordinatorEventProcessor implements EventProcessor {
                         oldTableInfo.getRemoteDataDir(),
                         oldTableInfo.getComment().orElse(null),
                         oldTableInfo.getCreatedTime(),
-                        System.currentTimeMillis()));
+                        System.currentTimeMillis(),
+                        oldTableInfo.getBucketCountEpoch()));
 
         updateTabletServerMetadataCache(
                 new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
@@ -947,7 +1512,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
         TableInfo newTableInfo =
                 event.getNewTableRegistration()
                         .toTableInfo(tablePath, oldTableInfo.getSchemaInfo());
-        coordinatorContext.putTableInfo(newTableInfo);
+        coordinatorContext.updateTableInfo(newTableInfo);
         postAlterTableProperties(oldTableInfo, newTableInfo);
 
         // Notify tablet servers about the metadata change
@@ -997,6 +1562,19 @@ public class CoordinatorEventProcessor implements EventProcessor {
                     newAutoPartitionStrategy);
             autoPartitionManager.handleAutoPartitionStrategyChange(
                     newTableInfo, oldAutoPartitionStrategy, newAutoPartitionStrategy);
+        } else if (newAutoPartitionStrategy.isAutoPartitionEnabled()
+                && oldTableInfo.getNumBuckets() != newTableInfo.getNumBuckets()) {
+            // bucket.num changed (e.g. via ALTER TABLE) without any auto-partition strategy
+            // change. Refresh the cached TableInfo so that newly auto-created partitions use
+            // the updated table-level bucket count as their per-partition bucket count.
+            LOG.info(
+                    "Updating auto-partition metadata for table {} (tableId={}) after "
+                            + "bucket.num changed from {} to {}.",
+                    newTableInfo.getTablePath(),
+                    newTableInfo.getTableId(),
+                    oldTableInfo.getNumBuckets(),
+                    newTableInfo.getNumBuckets());
+            autoPartitionManager.updateAutoPartitionTables(newTableInfo);
         }
 
         // If standby replica config changed, trigger re-election for all online buckets
@@ -1037,12 +1615,15 @@ public class CoordinatorEventProcessor implements EventProcessor {
         TablePath tablePath = createPartitionEvent.getTablePath();
         String partitionName = createPartitionEvent.getPartitionName();
         PartitionAssignment partitionAssignment = createPartitionEvent.getPartitionAssignment();
-        tableManager.onCreateNewPartition(
-                tablePath,
-                tableId,
-                createPartitionEvent.getPartitionId(),
-                partitionName,
-                partitionAssignment);
+        TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
+        PartitionInfo partitionInfo =
+                new PartitionInfo(
+                        partitionId,
+                        ResolvedPartitionSpec.fromPartitionName(
+                                tableInfo.getPartitionKeys(), partitionName),
+                        createPartitionEvent.getRemoteDataDir(),
+                        partitionAssignment.getBucketAssignments().size());
+        tableManager.onCreateNewPartition(tablePath, tableId, partitionInfo, partitionAssignment);
         autoPartitionManager.addPartition(tableId, partitionName);
 
         Set<TableBucket> tableBuckets = new HashSet<>();
@@ -1068,9 +1649,15 @@ public class CoordinatorEventProcessor implements EventProcessor {
     }
 
     private void processDropTable(DropTableEvent dropTableEvent) {
-        // If this is a primary key table, drop the kv snapshot store.
         long tableId = dropTableEvent.getTableId();
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
+
+        // Remove table metrics before dropping their backing snapshot stores.
+        if (!dropTableInfo.isIndexTable()) {
+            coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
+        }
+
+        // If this is a primary key table, drop the kv snapshot store.
         if (dropTableInfo.hasPrimaryKey()) {
             Set<TableBucket> deleteTableBuckets = coordinatorContext.getAllBucketsForTable(tableId);
             completedSnapshotStoreManager.removeCompletedSnapshotStoreByTableBuckets(
@@ -1084,6 +1671,13 @@ public class CoordinatorEventProcessor implements EventProcessor {
         }
         if (dropTableEvent.isDataLakeEnabled()) {
             lakeTableTieringManager.removeLakeTable(tableId);
+            positionIndexRetentionManager.removeTable(tableId);
+        }
+
+        // for partitioned table, if all the partitions of this table have been deleted,
+        // there's no event to trigger resumeTableDeletions, so we need to trigger here
+        if (dropTableInfo.isPartitioned()) {
+            tableManager.resumeTableDeletions();
         }
 
         // send update metadata request.
@@ -1092,9 +1686,6 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 tableId,
                 null,
                 Collections.emptySet());
-
-        // remove table metrics.
-        coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
 
         // For partitioned tables, the dropped table has no table-level replicas
         // (all buckets live under partitionAssignments), so getAllReplicasForTable
@@ -1106,6 +1697,10 @@ public class CoordinatorEventProcessor implements EventProcessor {
         if (dropTableInfo.isPartitioned()) {
             tableManager.resumeDeletions();
         }
+        if (dropTableInfo.hasPrimaryKey()) {
+            bulkLoadManager.onTableDropped(
+                    tableId, bulkLoadResultRetentionMs, coordinatorEventManager);
+        }
     }
 
     private void processDropPartition(DropPartitionEvent dropPartitionEvent) {
@@ -1115,6 +1710,11 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
         // If this is a primary key table partition, drop the kv snapshot store.
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
+
+        // Remove partition metrics before dropping their backing snapshot stores.
+        coordinatorMetricGroup.removeTablePartitionMetricsGroup(
+                dropTableInfo.getTablePath(), tableId, tablePartition.getPartitionId());
+
         if (dropTableInfo.hasPrimaryKey()) {
             Set<TableBucket> deleteTableBuckets =
                     coordinatorContext.getAllBucketsForPartition(
@@ -1128,15 +1728,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
         autoPartitionManager.removePartition(tableId, dropPartitionEvent.getPartitionName());
 
         // send update metadata request.
-        updateTabletServerMetadataCache(
-                new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
-                tableId,
-                tablePartition.getPartitionId(),
-                Collections.emptySet());
-
-        // remove partition metrics.
-        coordinatorMetricGroup.removeTablePartitionMetricsGroup(
-                dropTableInfo.getTablePath(), tableId, tablePartition.getPartitionId());
+        updateTabletServerPartitionTombstone(tableId, tablePartition.getPartitionId());
     }
 
     private void processDeleteReplicaResponseReceived(
@@ -1150,6 +1742,11 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 deleteReplicaResultForBuckets) {
             TableBucketReplica tableBucketReplica =
                     deleteReplicaResultForBucket.getTableBucketReplica();
+            // A server-down event may have made deletion ineligible, or a newer retry may
+            // already have completed it. Such responses must not retry or recreate replicas.
+            if (coordinatorContext.getReplicaState(tableBucketReplica) != ReplicaDeletionStarted) {
+                continue;
+            }
             if (deleteReplicaResultForBucket.succeeded()) {
                 successDeletedReplicas.add(tableBucketReplica);
             } else {
@@ -1184,25 +1781,30 @@ public class CoordinatorEventProcessor implements EventProcessor {
         // get the server that receives the response
         int serverId = notifyLeaderAndIsrResponseReceivedEvent.getResponseServerId();
         Set<TableBucketReplica> offlineReplicas = new HashSet<>();
-        List<TableBucket> succeededBuckets = new ArrayList<>();
         // get all the results for each bucket
         List<NotifyLeaderAndIsrResultForBucket> notifyLeaderAndIsrResultForBuckets =
                 notifyLeaderAndIsrResponseReceivedEvent.getNotifyLeaderAndIsrResultForBuckets();
         for (NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket :
                 notifyLeaderAndIsrResultForBuckets) {
-            // if the error code is not none, we will consider it as offline
-            if (notifyLeaderAndIsrResultForBucket.failed()) {
-                offlineReplicas.add(
-                        new TableBucketReplica(
-                                notifyLeaderAndIsrResultForBucket.getTableBucket(), serverId));
-            } else {
-                succeededBuckets.add(notifyLeaderAndIsrResultForBucket.getTableBucket());
+            TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
+            NotifyLeaderAndIsrRequestContext sent =
+                    notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(tableBucket);
+            LeaderAndIsr current =
+                    coordinatorContext.getBucketLeaderAndIsr(tableBucket).orElse(null);
+            if (sent != null && current != null && sent.getLeaderEpoch() < current.leaderEpoch()) {
+                continue;
             }
-        }
-        for (TableBucket tb : succeededBuckets) {
-            Optional<LeaderAndIsr> laiOpt = coordinatorContext.getBucketLeaderAndIsr(tb);
-            if (laiOpt.isPresent() && laiOpt.get().leader() == serverId) {
-                coordinatorContext.clearPendingLeaderActivation(tb);
+            // A bucket epoch change within the same leader epoch does not invalidate a failure.
+            if (notifyLeaderAndIsrResultForBucket.failed()) {
+                if (coordinatorContext.isToBeDeleted(tableBucket)
+                        || !coordinatorContext.getAssignment(tableBucket).contains(serverId)) {
+                    // A late activation failure must not reset a deletion state to OfflineReplica
+                    // or recreate a replica that has already been deleted or migrated away.
+                    continue;
+                }
+                offlineReplicas.add(new TableBucketReplica(tableBucket, serverId));
+            } else if (current != null && current.leader() == serverId) {
+                coordinatorContext.clearPendingLeaderActivation(tableBucket);
             }
         }
         if (!offlineReplicas.isEmpty()) {
@@ -1213,9 +1815,15 @@ public class CoordinatorEventProcessor implements EventProcessor {
         // Try to complete rebalance tasks for the buckets in the response.
         // This is essential for leader-only migrations to ensure they wait for the tablet
         // server to acknowledge the leader change before proceeding to the next migration.
+        // Only this part is gated on the response belonging to the current request, because only
+        // completing a rebalance task requires an acknowledgement of the state we last sent.
         for (NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket :
                 notifyLeaderAndIsrResultForBuckets) {
-            tryToCompleteRebalanceTask(notifyLeaderAndIsrResultForBucket, serverId);
+            tryToCompleteRebalanceTask(
+                    notifyLeaderAndIsrResultForBucket,
+                    serverId,
+                    notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
+                            notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
     }
 
@@ -1254,7 +1862,8 @@ public class CoordinatorEventProcessor implements EventProcessor {
     }
 
     private void processNewCoordinator(NewCoordinatorEvent newCoordinatorEvent) {
-        String coordinatorServerId = newCoordinatorEvent.getServerId();
+        CoordinatorAddress coordinatorAddress = newCoordinatorEvent.getCoordinatorAddress();
+        String coordinatorServerId = coordinatorAddress.getId();
         if (coordinatorContext.getLiveCoordinatorServers().contains(coordinatorServerId)) {
             return;
         }
@@ -1262,7 +1871,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
         // process new coordinator server
         LOG.info("New coordinator server callback for coordinator server {}", coordinatorServerId);
 
-        coordinatorContext.addLiveCoordinator(coordinatorServerId);
+        coordinatorContext.addLiveCoordinator(coordinatorAddress);
     }
 
     private void processDeadCoordinator(DeadCoordinatorEvent deadCoordinatorEvent) {
@@ -1322,12 +1931,18 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 null,
                 null,
                 Collections.emptySet());
-        // update table info for the new added table server.
-        updateTabletServerMetadataCache(
-                Collections.singleton(serverInfo),
+        coordinatorRequestBatch.newBatch();
+        coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                Collections.singleton(tabletServerId),
                 null,
                 null,
                 coordinatorContext.bucketLeaderAndIsr().keySet());
+        Map<Long, Set<Integer>> tombstoneTargets =
+                addIndexedPartitionedTableMetadata(Collections.singleton(tabletServerId));
+        addPartitionTombstones(tombstoneTargets);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
+
+        tableManager.resumeReplicaDeletion(tabletServerId);
 
         // when a new tablet server comes up, we need to get all replicas of the server
         // and transmit them to online
@@ -1364,6 +1979,8 @@ public class CoordinatorEventProcessor implements EventProcessor {
         coordinatorContext.removeLiveTabletServer(tabletServerId);
         coordinatorContext.shuttingDownTabletServers().remove(tabletServerId);
         coordinatorChannelManager.removeTabletServer(tabletServerId);
+
+        tableManager.failReplicaDeletion(tabletServerId);
 
         // Here, we will first update alive tabletServer info for all tabletServers and
         // coordinatorServer metadata. The purpose of this approach is to prevent the scenario where
@@ -1411,12 +2028,22 @@ public class CoordinatorEventProcessor implements EventProcessor {
     }
 
     private AddServerTagResponse processAddServerTag(AddServerTagEvent event) {
-        AddServerTagResponse addServerTagResponse = new AddServerTagResponse();
-        List<Integer> serverIds = event.getServerIds();
-        ServerTag serverTag = event.getServerTag();
+        addServerTags(event.getServerIds(), event.getServerTag());
+        return new AddServerTagResponse();
+    }
+
+    private AddServerTagByRackResponse processAddServerTagByRack(AddServerTagByRackEvent event) {
+        addServerTags(serverIdsInRacks(event.getRacks()), event.getServerTag());
+        return new AddServerTagByRackResponse();
+    }
+
+    private void addServerTags(List<Integer> serverIds, ServerTag serverTag) {
+        if (serverIds.isEmpty()) {
+            return;
+        }
 
         // Verify that dose serverTag exist for input serverIds. If any of them exists for one
-        // serverId and the server ta isg different, an ServerNotExistException error will be thrown
+        // serverId and the server tag is different, an ServerNotExistException error will be thrown
         // and none of them will be written to coordinatorContext and zk.
         Map<Integer, ServerInfo> liveTabletServers = coordinatorContext.getLiveTabletServers();
         for (Integer serverId : serverIds) {
@@ -1461,14 +2088,32 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 coordinatorContext.getCoordinatorServerInfo(),
                 new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
                 coordinatorContext.getServerTags());
-
-        return addServerTagResponse;
     }
 
     private RemoveServerTagResponse processRemoveServerTag(RemoveServerTagEvent event) {
-        RemoveServerTagResponse removeServerTagResponse = new RemoveServerTagResponse();
-        List<Integer> serverIds = event.getServerIds();
-        ServerTag serverTag = event.getServerTag();
+        removeServerTags(event.getServerIds(), event.getServerTag());
+        return new RemoveServerTagResponse();
+    }
+
+    private RemoveServerTagByRackResponse processRemoveServerTagByRack(
+            RemoveServerTagByRackEvent event) {
+        removeServerTags(serverIdsInRacks(event.getRacks()), event.getServerTag());
+        return new RemoveServerTagByRackResponse();
+    }
+
+    private List<Integer> serverIdsInRacks(List<String> requestedRacks) {
+        Set<String> racks = new HashSet<>(requestedRacks);
+        return coordinatorContext.getLiveTabletServers().values().stream()
+                .filter(serverInfo -> racks.contains(serverInfo.rack()))
+                .map(ServerInfo::id)
+                .sorted()
+                .collect(Collectors.toList());
+    }
+
+    private void removeServerTags(List<Integer> serverIds, ServerTag serverTag) {
+        if (serverIds.isEmpty()) {
+            return;
+        }
 
         // Verify that does serverTag not exist for input serverIds. If the server tag does not
         // exist for any one of the tabletServers, throw an error and none of them will be removed
@@ -1514,11 +2159,12 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 coordinatorContext.getCoordinatorServerInfo(),
                 new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
                 coordinatorContext.getServerTags());
-
-        return removeServerTagResponse;
     }
 
     private RebalanceResponse processRebalance(RebalanceEvent rebalanceEvent) {
+        // Recovery may still be loading or queued behind this request. Persisting a new task before
+        // the recovered task is applied would let the delayed recovery overwrite the local state.
+        rebalanceManager.checkRecoveryComplete();
         if (rebalanceManager.hasInProgressRebalance()) {
             throw new RebalanceFailureException(
                     String.format(
@@ -1536,9 +2182,10 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
             // 2. execute rebalance plan.
             Map<TableBucket, RebalancePlanForBucket> executePlan = rebalanceTask.getExecutePlan();
-            zooKeeperClient.registerRebalanceTask(rebalanceTask);
+            rebalanceManager.persistRebalanceTask(rebalanceTask);
+            assignmentPersistenceByBucket.clear();
             rebalanceManager.registerRebalance(
-                    rebalanceTask.getRebalanceId(), executePlan, RebalanceStatus.NOT_STARTED);
+                    rebalanceTask.getRebalanceId(), executePlan, rebalanceTask.getStartedAtMs());
         } catch (Exception e) {
             throw new RebalanceFailureException(
                     String.format(
@@ -1556,6 +2203,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
     private CancelRebalanceResponse processCancelRebalance(
             CancelRebalanceEvent cancelRebalanceEvent) {
+        rebalanceManager.checkRecoveryComplete();
         CancelRebalanceResponse response = new CancelRebalanceResponse();
         rebalanceManager.cancelRebalance(cancelRebalanceEvent.getRabalanceId());
         return response;
@@ -1563,6 +2211,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
     private ListRebalanceProgressResponse processListRebalanceProgress(
             ListRebalanceProgressEvent event) {
+        rebalanceManager.checkRecoveryComplete();
         RebalanceProgress rebalanceProgress =
                 rebalanceManager.listRebalanceProgress(event.getRabalanceId());
         return makeListRebalanceProgressResponse(rebalanceProgress);
@@ -1577,89 +2226,172 @@ public class CoordinatorEventProcessor implements EventProcessor {
      *       Zookeeper.
      * </ul>
      */
-    public void tryToExecuteRebalanceTask(RebalancePlanForBucket planForBucket) {
-        Set<TableBucket> allBuckets = coordinatorContext.getAllBuckets();
+    public ExecutionResult tryToExecuteRebalanceTask(RebalancePlanForBucket planForBucket) {
         TableBucket tableBucket = planForBucket.getTableBucket();
-        if (!allBuckets.contains(tableBucket)) {
-            LOG.warn(
-                    "Skipping rebalance task of tableBucket {} since it doesn't exist.",
+        if (isRebalanceTaskDeleted(tableBucket)) {
+            LOG.info(
+                    "Complete rebalance task {} because its table bucket was deleted or is being "
+                            + "deleted.",
                     tableBucket);
-            rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.FAILED);
-            return;
-        }
-
-        if (coordinatorContext.isTableQueuedForDeletion(tableBucket.getTableId())) {
-            LOG.warn(
-                    "Skipping rebalance task of tableBucket {} since the respective "
-                            + "tables are being deleted.",
-                    tableBucket);
-            rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.FAILED);
-            return;
+            assignmentPersistenceByBucket.remove(tableBucket);
+            return ExecutionResult.COMPLETED;
         }
 
         List<Integer> newReplicas = planForBucket.getNewReplicas();
         ReplicaReassignment reassignment =
-                ReplicaReassignment.build(
-                        coordinatorContext.getAssignment(tableBucket), newReplicas);
+                ReplicaReassignment.build(planForBucket.getOriginReplicas(), newReplicas);
 
-        if (planForBucket.isLeaderChanged() && !reassignment.isBeingReassigned()) {
-            // buckets only need to change leader like leader replica rebalance.
-            // Don't finish the task immediately; wait for the NotifyLeaderAndIsr response
-            // from the tablet server to confirm the leader change has been applied.
-            // This ensures leader migrations are executed sequentially, avoiding excessive
-            // pressure on tablet servers (especially for KV tables).
-            LOG.info("trigger leader election for tableBucket {}.", tableBucket);
-            tableBucketStateMachine.handleStateChange(
-                    Collections.singleton(tableBucket),
-                    OnlineBucket,
-                    new ReassignmentLeaderElection(newReplicas));
-        } else {
-            try {
-                LOG.info(
-                        "Try to processing bucket reassignment for tableBucket {} with assignment: {}.",
-                        tableBucket,
-                        reassignment);
-                onBucketReassignment(tableBucket, reassignment, false);
-            } catch (Exception e) {
-                LOG.error("Error when processing bucket reassignment.", e);
-                rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.FAILED);
+        try {
+            if (reassignment.isBeingReassigned()) {
+                LeaderAndIsr leaderAndIsr = advanceReassignment(tableBucket, reassignment, true);
+                if (leaderAndIsr != null) {
+                    LOG.info(
+                            "Re-send final state for rebalance task of {} and wait for leader ack.",
+                            tableBucket);
+                    sendCurrentLeaderAndIsrRequest(
+                            tableBucket, reassignment.getTargetReplicas(), leaderAndIsr);
+                }
+            } else if (planForBucket.isLeaderChanged()) {
+                LeaderAndIsr leaderAndIsr = zooKeeperClient.getLeaderAndIsr(tableBucket).get();
+                int targetLeader = planForBucket.getNewLeader();
+                if (leaderAndIsr.leader() != targetLeader
+                        && isTargetReplicaReadyToLead(tableBucket, leaderAndIsr, targetLeader)) {
+                    tableBucketStateMachine.handleStateChange(
+                            Collections.singleton(tableBucket),
+                            OnlineBucket,
+                            new ReassignmentLeaderElection(newReplicas));
+                } else {
+                    // Recovery and retries must confirm the applied state without re-electing
+                    // the same leader or falling back while the target is unavailable.
+                    // A leader-only move does not reorder the assignment.
+                    sendCurrentLeaderAndIsrRequest(
+                            tableBucket,
+                            coordinatorContext.getAssignment(tableBucket),
+                            leaderAndIsr);
+                }
+            } else {
+                assignmentPersistenceByBucket.remove(tableBucket);
+                return ExecutionResult.COMPLETED;
             }
+        } catch (Exception e) {
+            LOG.warn(
+                    "Failed to process rebalance task for {}. It remains active for timeout "
+                            + "reconciliation.",
+                    tableBucket,
+                    e);
         }
+        return ExecutionResult.IN_PROGRESS;
     }
 
     /** try to finish rebalance tasks after receive notify leader and isr response. */
     private void tryToCompleteRebalanceTask(
             NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket,
-            int responseServerId) {
+            int responseServerId,
+            @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
         TableBucket tableBucket = notifyLeaderAndIsrResultForBucket.getTableBucket();
+        if (requestContext != null && !isCurrentRequestContext(tableBucket, requestContext)) {
+            LOG.debug(
+                    "Ignore stale NotifyLeaderAndIsr response for {} with context {}.",
+                    tableBucket,
+                    requestContext);
+            return;
+        }
         RebalancePlanForBucket planForBucket =
                 rebalanceManager.getRebalancePlanForBucket(tableBucket);
         if (planForBucket != null) {
+            if (requestContext != null
+                    && !Objects.equals(
+                            rebalanceManager.getExecutionKey(tableBucket),
+                            requestContext.getRebalanceExecutionKey())) {
+                LOG.debug(
+                        "Ignore NotifyLeaderAndIsr response from another rebalance attempt for {} "
+                                + "with context {}.",
+                        tableBucket,
+                        requestContext);
+                return;
+            }
             ReplicaReassignment reassignment =
                     ReplicaReassignment.build(
                             planForBucket.getOriginReplicas(), planForBucket.getNewReplicas());
             try {
                 if (planForBucket.isLeaderChanged() && !reassignment.isBeingReassigned()) {
-                    if (!isSuccessfulLeaderOnlyRebalanceResponseFromNewLeader(
-                            notifyLeaderAndIsrResultForBucket, responseServerId, planForBucket)) {
+                    if (notifyLeaderAndIsrResultForBucket.failed()
+                            || responseServerId != planForBucket.getNewLeader()) {
                         return;
                     }
                     LeaderAndIsr leaderAndIsr = zooKeeperClient.getLeaderAndIsr(tableBucket).get();
                     int currentLeader = leaderAndIsr.leader();
                     if (currentLeader == planForBucket.getNewLeader()) {
                         // leader action finish.
-                        rebalanceManager.finishRebalanceTask(
-                                tableBucket, RebalanceStatus.COMPLETED);
+                        finishRebalanceTask(tableBucket, RebalanceStatus.COMPLETED);
                     }
-                } else if (notifyLeaderAndIsrResultForBucket.succeeded()) {
-                    tryToCompleteReassignmentTask(tableBucket, reassignment);
+                } else if (notifyLeaderAndIsrResultForBucket.succeeded()
+                        && advanceReassignment(tableBucket, reassignment, false) != null
+                        && isSuccessfulReassignmentResponseFromLeader(
+                                responseServerId, requestContext)) {
+                    finishRebalanceTask(tableBucket, RebalanceStatus.COMPLETED);
                 }
             } catch (Exception e) {
-                LOG.error(
-                        "Failed to complete the reassignment for table bucket {}", tableBucket, e);
-                rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.FAILED);
+                LOG.warn(
+                        "Failed to inspect or complete the reassignment for table bucket {}. It "
+                                + "remains active for timeout reconciliation.",
+                        tableBucket,
+                        e);
             }
         }
+    }
+
+    private boolean isCurrentRequestContext(
+            TableBucket tableBucket, NotifyLeaderAndIsrRequestContext requestContext) {
+        Optional<LeaderAndIsr> leaderAndIsrOpt =
+                coordinatorContext.getBucketLeaderAndIsr(tableBucket);
+        if (!leaderAndIsrOpt.isPresent()) {
+            return false;
+        }
+        LeaderAndIsr leaderAndIsr = leaderAndIsrOpt.get();
+        return coordinatorContext.getCoordinatorEpoch() == requestContext.getCoordinatorEpoch()
+                && leaderAndIsr.leader() == requestContext.getLeader()
+                && leaderAndIsr.leaderEpoch() == requestContext.getLeaderEpoch()
+                && leaderAndIsr.bucketEpoch() == requestContext.getBucketEpoch();
+    }
+
+    /** Returns whether a persisted plan is still at its clean origin state. */
+    public boolean isRebalanceTaskAtOrigin(RebalancePlanForBucket planForBucket) {
+        TableBucket tableBucket = planForBucket.getTableBucket();
+        Optional<LeaderAndIsr> leaderAndIsrOpt =
+                coordinatorContext.getBucketLeaderAndIsr(tableBucket);
+        if (!leaderAndIsrOpt.isPresent()
+                || !coordinatorContext
+                        .getAssignment(tableBucket)
+                        .equals(planForBucket.getOriginReplicas())) {
+            return false;
+        }
+        LeaderAndIsr leaderAndIsr = leaderAndIsrOpt.get();
+        // Losing an original follower from ISR does not mean the migration has started. Only an
+        // ISR member outside the origin indicates leftover work that cancellation must drain.
+        if (!new HashSet<>(planForBucket.getOriginReplicas()).containsAll(leaderAndIsr.isr())) {
+            return false;
+        }
+        ReplicaReassignment reassignment =
+                ReplicaReassignment.build(
+                        planForBucket.getOriginReplicas(), planForBucket.getNewReplicas());
+        // An unrelated leader election is not evidence that a replica migration started. A
+        // leader-only plan has no intermediate state to drain either: only once its target leader
+        // is elected does it have an applied state that still needs the leader acknowledgement.
+        return reassignment.isBeingReassigned()
+                || leaderAndIsr.leader() != planForBucket.getNewLeader();
+    }
+
+    @Override
+    public boolean isRebalanceTaskDeleted(TableBucket tableBucket) {
+        return coordinatorContext.getAssignment(tableBucket).isEmpty()
+                || coordinatorContext.isTableQueuedForDeletion(tableBucket.getTableId())
+                || coordinatorContext.isToBeDeleted(tableBucket);
+    }
+
+    private void finishRebalanceTask(TableBucket tableBucket, RebalanceStatus status) {
+        rebalanceManager.finishRebalanceTask(tableBucket, status);
+        assignmentPersistenceByBucket.remove(tableBucket);
     }
 
     private void tryToCompleteRebalanceTaskOnLeaderAndIsrChange(TableBucket tableBucket) {
@@ -1673,34 +2405,78 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 return;
             }
             try {
-                tryToCompleteReassignmentTask(tableBucket, reassignment);
+                LeaderAndIsr leaderAndIsr = advanceReassignment(tableBucket, reassignment, false);
+                if (leaderAndIsr != null) {
+                    // ZK and ISR already reached the target, but completion still requires a
+                    // successful response to a current final-state request. Re-send without
+                    // changing bucket epoch.
+                    sendCurrentLeaderAndIsrRequest(
+                            tableBucket, reassignment.getTargetReplicas(), leaderAndIsr);
+                }
             } catch (Exception e) {
-                LOG.error(
-                        "Failed to complete the reassignment for table bucket {}", tableBucket, e);
-                rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.FAILED);
+                LOG.warn(
+                        "Failed to complete the reassignment for table bucket {}. It remains "
+                                + "active for timeout reconciliation.",
+                        tableBucket,
+                        e);
             }
         }
     }
 
-    private void tryToCompleteReassignmentTask(
-            TableBucket tableBucket, ReplicaReassignment reassignment) throws Exception {
-        boolean isReassignmentComplete = isReassignmentComplete(tableBucket, reassignment);
-        if (isReassignmentComplete) {
+    /**
+     * Moves a replica reassignment forward from its persisted state without replaying finished
+     * steps. Returns the current LeaderAndIsr, without sending anything, if the final state has
+     * already been reached; the caller decides whether to complete the task or re-send that state.
+     *
+     * <p>Only execution and timeout reconciliation ({@code reconcile}) (re)start phase A or probe a
+     * persisted phase B whose targets have not caught up. A successful Notify response alone must
+     * not start an immediate resend loop while a target is still offline; responses and leader/ISR
+     * changes only advance caught-up targets.
+     */
+    private @Nullable LeaderAndIsr advanceReassignment(
+            TableBucket tableBucket, ReplicaReassignment reassignment, boolean reconcile)
+            throws Exception {
+        if (coordinatorContext.isBulkLoadPublicationPending(tableBucket)) {
+            return null;
+        }
+        List<Integer> targetReplicas = reassignment.getTargetReplicas();
+        LeaderAndIsr leaderAndIsr = zooKeeperClient.getLeaderAndIsr(tableBucket).get();
+        boolean targetsCaughtUp = isReassignmentComplete(tableBucket, leaderAndIsr, targetReplicas);
+        if (isReplicaAssignmentAtTarget(tableBucket, targetReplicas)) {
+            if (targetsCaughtUp && isFinalReassignmentState(leaderAndIsr, targetReplicas)) {
+                return leaderAndIsr;
+            }
+            if (targetsCaughtUp) {
+                // Phase B persisted the target assignment before an acknowledgement was observed.
+                // Do not replay replica deletion. Repair any remaining ISR/leader transition
+                // directly and re-send the final state.
+                resumePersistedPhaseB(tableBucket, targetReplicas, leaderAndIsr);
+            } else if (reconcile) {
+                sendCurrentLeaderAndIsrRequest(tableBucket, targetReplicas, leaderAndIsr);
+            }
+        } else if (targetsCaughtUp) {
             LOG.info(
                     "Target replicas {} have all caught up with the leader for reassigning bucket {}",
-                    reassignment.getTargetReplicas(),
+                    targetReplicas,
                     tableBucket);
             onBucketReassignment(tableBucket, reassignment, true);
+        } else if (reconcile) {
+            if (coordinatorContext.getAssignment(tableBucket).equals(reassignment.replicas)) {
+                LOG.info(
+                        "Retry phase A for rebalance task of {} without advancing epoch.",
+                        tableBucket);
+                retryBucketReassignmentPhaseA(tableBucket, reassignment);
+            } else {
+                LOG.info("Start phase A for rebalance task of {}.", tableBucket);
+                onBucketReassignment(tableBucket, reassignment, false);
+            }
         }
+        return null;
     }
 
-    @VisibleForTesting
-    static boolean isSuccessfulLeaderOnlyRebalanceResponseFromNewLeader(
-            NotifyLeaderAndIsrResultForBucket notifyLeaderAndIsrResultForBucket,
-            int responseServerId,
-            RebalancePlanForBucket planForBucket) {
-        return notifyLeaderAndIsrResultForBucket.succeeded()
-                && responseServerId == planForBucket.getNewLeader();
+    private static boolean isSuccessfulReassignmentResponseFromLeader(
+            int responseServerId, @Nullable NotifyLeaderAndIsrRequestContext requestContext) {
+        return requestContext != null && responseServerId == requestContext.getLeader();
     }
 
     /**
@@ -1747,7 +2523,8 @@ public class CoordinatorEventProcessor implements EventProcessor {
      *   <li>B7. Update ZK with RS=TRS, AR=[], RR=[].
      *   <li>B8. After electing leader, the replicas and isr information changes. So resend the
      *       update metadata request to every tabletServer.
-     *   <li>B8. Mark the ongoing rebalance task to finish.
+     *   <li>B9. Wait for the current leader to acknowledge the final LeaderAndIsr state, then mark
+     *       the ongoing rebalance task as finished.
      * </ul>
      *
      * <p>In general, there are two goals we want to aim for:
@@ -1832,24 +2609,123 @@ public class CoordinatorEventProcessor implements EventProcessor {
                     null,
                     null,
                     Collections.singleton(tableBucket));
-            // B8. Mark the ongoing rebalance task to finish.
-            rebalanceManager.finishRebalanceTask(tableBucket, RebalanceStatus.COMPLETED);
+            // Completion is intentionally deferred until the current leader acknowledges the
+            // final NotifyLeaderAndIsr state. This prevents a target tablet-server failure during
+            // phase B from being recorded as a successful rebalance.
         }
     }
 
-    private boolean isReassignmentComplete(
+    private void retryBucketReassignmentPhaseA(
             TableBucket tableBucket, ReplicaReassignment reassignment) throws Exception {
-        LeaderAndIsr leaderAndIsr = zooKeeperClient.getLeaderAndIsr(tableBucket).get();
-        List<Integer> isr = leaderAndIsr.isr();
-        List<Integer> targetReplicas = reassignment.getTargetReplicas();
-        return targetReplicas.isEmpty() || new HashSet<>(isr).containsAll(targetReplicas);
+        // Persist the idempotent union assignment again in case the previous attempt updated
+        // memory but failed before its ZK write. Re-sending the current LeaderAndIsr must not bump
+        // bucket epoch: otherwise a slow AdjustIsr response can be fenced forever by retries.
+        coordinatorContext.updateBucketReplicaAssignment(tableBucket, reassignment.replicas);
+        updateReplicaAssignmentForBucket(tableBucket, reassignment.replicas);
+        for (Integer replica : reassignment.addingReplicas) {
+            TableBucketReplica tableBucketReplica = new TableBucketReplica(tableBucket, replica);
+            if (coordinatorContext.getReplicaState(tableBucketReplica) == null
+                    || coordinatorContext.getReplicaState(tableBucketReplica)
+                            == NonExistentReplica) {
+                replicaStateMachine.handleStateChanges(
+                        Collections.singleton(tableBucketReplica), NewReplica);
+            }
+        }
+        sendCurrentLeaderAndIsrRequest(tableBucket, reassignment.replicas);
+    }
+
+    private void resumePersistedPhaseB(
+            TableBucket tableBucket, List<Integer> targetReplicas, LeaderAndIsr currentLeaderAndIsr)
+            throws Exception {
+        LeaderAndIsr leaderAndIsr = currentLeaderAndIsr;
+        if (leaderAndIsr.leader() != targetReplicas.get(0)) {
+            tableBucketStateMachine.handleStateChange(
+                    Collections.singleton(tableBucket),
+                    OnlineBucket,
+                    new ReassignmentLeaderElection(targetReplicas));
+            leaderAndIsr = zooKeeperClient.getLeaderAndIsr(tableBucket).get();
+        }
+
+        Set<Integer> targetReplicaSet = new HashSet<>(targetReplicas);
+        if (!new HashSet<>(leaderAndIsr.isr()).equals(targetReplicaSet)) {
+            List<Integer> targetIsr =
+                    leaderAndIsr.isr().stream()
+                            .filter(targetReplicaSet::contains)
+                            .collect(Collectors.toList());
+            LeaderAndIsr newLeaderAndIsr = leaderAndIsr.newLeaderAndIsr(targetIsr);
+            zooKeeperClient.updateLeaderAndIsr(
+                    tableBucket, newLeaderAndIsr, coordinatorContext.getCoordinatorZkVersion());
+            coordinatorContext.putBucketLeaderAndIsr(tableBucket, newLeaderAndIsr);
+            leaderAndIsr = newLeaderAndIsr;
+        }
+        sendCurrentLeaderAndIsrRequest(tableBucket, targetReplicas, leaderAndIsr);
+    }
+
+    private boolean isReassignmentComplete(
+            TableBucket tableBucket, LeaderAndIsr leaderAndIsr, List<Integer> targetReplicas) {
+        return !targetReplicas.isEmpty()
+                && isTargetReplicaReadyToLead(tableBucket, leaderAndIsr, targetReplicas.get(0))
+                && coordinatorContext.liveTabletServerSet().containsAll(targetReplicas)
+                && new HashSet<>(leaderAndIsr.isr()).containsAll(targetReplicas);
+    }
+
+    private boolean isTargetReplicaReadyToLead(
+            TableBucket tableBucket, LeaderAndIsr leaderAndIsr, int targetLeader) {
+        // A live server may still have this bucket marked offline. Falling back to another
+        // replica would repeatedly bump epochs without applying the planned leader move.
+        return coordinatorContext.isReplicaOnline(targetLeader, tableBucket)
+                && leaderAndIsr.isr().contains(targetLeader);
+    }
+
+    private static boolean isFinalReassignmentState(
+            LeaderAndIsr leaderAndIsr, List<Integer> targetReplicas) {
+        return !targetReplicas.isEmpty()
+                && leaderAndIsr.leader() == targetReplicas.get(0)
+                && new HashSet<>(leaderAndIsr.isr()).equals(new HashSet<>(targetReplicas));
+    }
+
+    private boolean isReplicaAssignmentAtTarget(
+            TableBucket tableBucket, List<Integer> targetReplicas) throws Exception {
+        return coordinatorContext.getAssignment(tableBucket).equals(targetReplicas)
+                && isReplicaAssignmentPersisted(tableBucket, targetReplicas);
+    }
+
+    private boolean isReplicaAssignmentPersisted(
+            TableBucket tableBucket, List<Integer> expectedReplicas) throws Exception {
+        List<Integer> persistedAssignment = assignmentPersistenceByBucket.get(tableBucket);
+        if (persistedAssignment != null) {
+            return persistedAssignment.equals(expectedReplicas);
+        }
+
+        BucketAssignment bucketAssignment;
+        if (tableBucket.getPartitionId() == null) {
+            Optional<TableAssignment> assignment =
+                    zooKeeperClient.getTableAssignment(tableBucket.getTableId());
+            bucketAssignment =
+                    assignment.isPresent()
+                            ? assignment.get().getBucketAssignment(tableBucket.getBucket())
+                            : null;
+        } else {
+            Optional<PartitionAssignment> assignment =
+                    zooKeeperClient.getPartitionAssignment(tableBucket.getPartitionId());
+            bucketAssignment =
+                    assignment.isPresent()
+                            ? assignment.get().getBucketAssignment(tableBucket.getBucket())
+                            : null;
+        }
+        if (bucketAssignment == null) {
+            return false;
+        }
+        persistedAssignment = new ArrayList<>(bucketAssignment.getReplicas());
+        assignmentPersistenceByBucket.put(tableBucket, persistedAssignment);
+        return persistedAssignment.equals(expectedReplicas);
     }
 
     private void maybeReassignedBucketLeaderIfRequired(
             TableBucket tableBucket, List<Integer> targetReplicas) throws Exception {
         LeaderAndIsr leaderAndIsr = coordinatorContext.getBucketLeaderAndIsr(tableBucket).get();
         int currentLeader = leaderAndIsr.leader();
-        if (!targetReplicas.contains(currentLeader)) {
+        if (currentLeader != targetReplicas.get(0)) {
             LOG.info(
                     "Leader {} for tableBucket {} being reassigned. Re-electing leader to {}",
                     currentLeader,
@@ -1891,6 +2767,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
 
     private void updateReplicaAssignmentForBucket(
             TableBucket tableBucket, List<Integer> targetReplicas) throws Exception {
+        assignmentPersistenceByBucket.remove(tableBucket);
         long tableId = tableBucket.getTableId();
         @Nullable Long partitionId = tableBucket.getPartitionId();
         if (partitionId == null) {
@@ -1919,6 +2796,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
                     new PartitionAssignment(tableId, newPartitionAssignment),
                     coordinatorContext.getCoordinatorZkVersion());
         }
+        assignmentPersistenceByBucket.put(tableBucket, new ArrayList<>(targetReplicas));
     }
 
     private List<AdjustIsrResultForBucket> tryProcessAdjustIsr(
@@ -1926,12 +2804,13 @@ public class CoordinatorEventProcessor implements EventProcessor {
         // TODO verify leader epoch.
 
         List<AdjustIsrResultForBucket> result = new ArrayList<>();
-        Map<TableBucket, LeaderAndIsr> newLeaderAndIsrList = new HashMap<>();
+        Map<TableBucket, LeaderAndIsr> proposedChanges = new HashMap<>();
         for (Map.Entry<TableBucket, LeaderAndIsr> entry : leaderAndIsrList.entrySet()) {
             TableBucket tableBucket = entry.getKey();
             LeaderAndIsr tryAdjustLeaderAndIsr = entry.getValue();
 
             try {
+                requireVerifiedBulkLoadRole(tableBucket);
                 validateLeaderAndIsr(tableBucket, tryAdjustLeaderAndIsr);
             } catch (Exception e) {
                 result.add(new AdjustIsrResultForBucket(tableBucket, ApiError.fromThrowable(e)));
@@ -1960,19 +2839,22 @@ public class CoordinatorEventProcessor implements EventProcessor {
                             tryAdjustLeaderAndIsr.standbyReplicas(),
                             coordinatorContext.getCoordinatorEpoch(),
                             currentLeaderAndIsr.bucketEpoch() + 1);
-            newLeaderAndIsrList.put(tableBucket, newLeaderAndIsr);
+            proposedChanges.put(tableBucket, newLeaderAndIsr);
         }
 
+        Map<TableBucket, LeaderAndIsr> committedChanges = new HashMap<>();
         try {
             zooKeeperClient.batchUpdateLeaderAndIsr(
-                    newLeaderAndIsrList, coordinatorContext.getCoordinatorZkVersion());
-            newLeaderAndIsrList.forEach(
-                    (tableBucket, newLeaderAndIsr) ->
-                            result.add(new AdjustIsrResultForBucket(tableBucket, newLeaderAndIsr)));
+                    proposedChanges, coordinatorContext.getCoordinatorZkVersion());
+            proposedChanges.forEach(
+                    (tableBucket, newLeaderAndIsr) -> {
+                        committedChanges.put(tableBucket, newLeaderAndIsr);
+                        result.add(new AdjustIsrResultForBucket(tableBucket, newLeaderAndIsr));
+                    });
         } catch (Exception batchException) {
             LOG.error("Error when batch update leader and isr. Try one by one.", batchException);
 
-            for (Map.Entry<TableBucket, LeaderAndIsr> entry : newLeaderAndIsrList.entrySet()) {
+            for (Map.Entry<TableBucket, LeaderAndIsr> entry : proposedChanges.entrySet()) {
                 TableBucket tableBucket = entry.getKey();
                 LeaderAndIsr newLeaderAndIsr = entry.getValue();
                 try {
@@ -1980,21 +2862,21 @@ public class CoordinatorEventProcessor implements EventProcessor {
                             tableBucket,
                             newLeaderAndIsr,
                             coordinatorContext.getCoordinatorZkVersion());
+                    committedChanges.put(tableBucket, newLeaderAndIsr);
+                    result.add(new AdjustIsrResultForBucket(tableBucket, newLeaderAndIsr));
                 } catch (Exception e) {
                     LOG.error("Error when register leader and isr.", e);
                     result.add(
                             new AdjustIsrResultForBucket(tableBucket, ApiError.fromThrowable(e)));
                 }
-                // Successful return.
-                result.add(new AdjustIsrResultForBucket(tableBucket, newLeaderAndIsr));
             }
         }
 
         // update coordinator leader and isr cache.
-        newLeaderAndIsrList.forEach(coordinatorContext::putBucketLeaderAndIsr);
+        committedChanges.forEach(coordinatorContext::putBucketLeaderAndIsr);
 
         // First, try to judge whether the bucket is in rebalance task when isr change.
-        newLeaderAndIsrList.keySet().forEach(this::tryToCompleteRebalanceTaskOnLeaderAndIsrChange);
+        committedChanges.keySet().forEach(this::tryToCompleteRebalanceTaskOnLeaderAndIsrChange);
 
         // TODO update metadata for all alive tablet servers.
 
@@ -2095,6 +2977,9 @@ public class CoordinatorEventProcessor implements EventProcessor {
         // commit the kv snapshot asynchronously
         TableBucket tb = event.getTableBucket();
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
+        TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
+        boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
+        boolean sync = tableInfo.getSchema().hasSyncIndex();
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2103,13 +2988,38 @@ public class CoordinatorEventProcessor implements EventProcessor {
                         // add completed snapshot
                         CompletedSnapshotStore completedSnapshotStore =
                                 completedSnapshotStoreManager.getOrCreateCompletedSnapshotStore(
-                                        tablePath, tb);
+                                        tablePath,
+                                        tb,
+                                        tableInfo != null && tableInfo.isIndexTable());
                         // this involves IO operation (ZK), so we do it in ioExecutor
-                        completedSnapshotStore.add(completedSnapshot);
-                        coordinatorEventManager.put(
-                                new NotifyKvSnapshotOffsetEvent(
-                                        tb, completedSnapshot.getLogOffset()));
-                        callback.complete(new CommitKvSnapshotResponse());
+                        Long previousRecoverySnapshotId =
+                                event.getAddCompletedSnapshotData().getPreviousRecoverySnapshotId();
+                        if (sync) {
+                            Long progress =
+                                    event.getAddCompletedSnapshotData().getSyncIndexAckedOffset();
+                            long retainOffset =
+                                    completedSnapshotStore.addSyncIndexSnapshot(
+                                            completedSnapshot,
+                                            previousRecoverySnapshotId,
+                                            event.getBucketLeaderEpoch(),
+                                            progress == null ? -1L : progress);
+                            callback.complete(
+                                    new CommitKvSnapshotResponse()
+                                            .setMinRetainedSnapshotLogOffset(retainOffset));
+                        } else {
+                            completedSnapshotStore.add(
+                                    completedSnapshot,
+                                    previousRecoverySnapshotId,
+                                    event.getBucketLeaderEpoch());
+                            // Index replication may lag behind the snapshot. Followers of indexed
+                            // tables receive the safe retention boundary through FetchLog.
+                            if (!hasIndexes) {
+                                coordinatorEventManager.put(
+                                        new NotifyKvSnapshotOffsetEvent(
+                                                tb, completedSnapshot.getLogOffset()));
+                            }
+                            callback.complete(new CommitKvSnapshotResponse());
+                        }
                     } catch (Exception e) {
                         callback.completeExceptionally(e);
                     }
@@ -2145,7 +3055,17 @@ public class CoordinatorEventProcessor implements EventProcessor {
             Map<TableBucket, Long> tableBucketMaxTieredTimestamps =
                     tableMaxTieredTimestamps.getOrDefault(
                             lakeTableSnapshotEntry.getKey(), Collections.emptyMap());
-            for (TableBucket tb : lakeTableSnapshot.getBucketLogEndOffset().keySet()) {
+            long tableId = lakeTableSnapshotEntry.getKey();
+            TableInfo table = coordinatorContext.getTableInfoById(tableId);
+            Set<TableBucket> bucketsWithOffsets =
+                    lakeTableSnapshot.getBucketLogEndOffset().keySet();
+            // Idle buckets on DV tables still need the registered snapshot ID for position
+            // index checkpoints, even when the commit reports no offset for them.
+            Set<TableBucket> bucketsToNotify =
+                    table != null && table.getTableConfig().isDeletionVectorsEnabled()
+                            ? coordinatorContext.getAssignedBuckets(tableId)
+                            : bucketsWithOffsets;
+            for (TableBucket tb : bucketsToNotify) {
                 coordinatorContext
                         .getBucketLeaderAndIsr(tb)
                         .ifPresent(
@@ -2232,13 +3152,11 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 commitLakeTableSnapshotEvent.getCommitLakeTableSnapshotsData();
         Map<Long, LakeTableSnapshot> lakeTableSnapshots =
                 commitLakeTableSnapshotsData.getLakeTableSnapshot();
-        Map<Long, TablePath> tablePathById = new HashMap<>();
-        for (Map.Entry<Long, LakeTableSnapshot> lakeTableSnapshotEntry :
-                lakeTableSnapshots.entrySet()) {
-            Long tableId = lakeTableSnapshotEntry.getKey();
-            TablePath tablePath = coordinatorContext.getTablePathById(tableId);
-            if (tablePath != null) {
-                tablePathById.put(tableId, tablePath);
+        Map<Long, TableInfo> tableInfos = new HashMap<>();
+        for (Long tableId : lakeTableSnapshots.keySet()) {
+            TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
+            if (tableInfo != null) {
+                tableInfos.put(tableId, tableInfo);
             }
         }
 
@@ -2257,17 +3175,22 @@ public class CoordinatorEventProcessor implements EventProcessor {
                             tableResp.setTableId(tableId);
 
                             try {
-                                TablePath tablePath = tablePathById.get(tableId);
-                                if (tablePath == null) {
+                                TableInfo tableInfo = tableInfos.get(tableId);
+                                if (tableInfo == null) {
                                     throw new TableNotExistException(
                                             "Table "
                                                     + tableId
                                                     + " not found in coordinator context.");
                                 }
 
+                                if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+                                    throw missingPositionIndexManifestException(tableId);
+                                }
                                 // this involves IO operation (ZK), so we do it in ioExecutor
-                                lakeTableHelper.registerLakeTableSnapshotV1(
-                                        tableId, lakeTableSnapshotEntry.getValue());
+                                LakeTableHelper.registerLakeTableSnapshotV1(
+                                        zooKeeperClient,
+                                        tableId,
+                                        lakeTableSnapshotEntry.getValue());
                             } catch (Exception e) {
                                 failedTableIds.add(tableId);
                                 ApiError error = ApiError.fromThrowable(e);
@@ -2308,10 +3231,15 @@ public class CoordinatorEventProcessor implements EventProcessor {
                 commitLakeTableSnapshotByTableId =
                         commitLakeTableSnapshotsData.getCommitLakeTableSnapshotByTableId();
         Set<Long> unavailableTableIds = new HashSet<>();
+        Map<Long, TableInfo> tableInfos = new HashMap<>();
         for (Long tableId : commitLakeTableSnapshotByTableId.keySet()) {
+            TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
             if (coordinatorContext.getTablePathById(tableId) == null
+                    || tableInfo == null
                     || coordinatorContext.isTableQueuedForDeletion(tableId)) {
                 unavailableTableIds.add(tableId);
+            } else {
+                tableInfos.put(tableId, tableInfo);
             }
         }
         ioExecutor.execute(
@@ -2320,6 +3248,8 @@ public class CoordinatorEventProcessor implements EventProcessor {
                         CommitLakeTableSnapshotResponse response =
                                 new CommitLakeTableSnapshotResponse();
                         Set<Long> failedTableIds = new HashSet<>();
+                        Map<Long, LakeTableSnapshot> snapshotsToNotify =
+                                commitLakeTableSnapshotsData.getLakeTableSnapshot();
                         for (Map.Entry<Long, CommitLakeTableSnapshotsData.CommitLakeTableSnapshot>
                                 entry : commitLakeTableSnapshotByTableId.entrySet()) {
                             PbCommitLakeTableSnapshotRespForTable tableResp =
@@ -2339,10 +3269,37 @@ public class CoordinatorEventProcessor implements EventProcessor {
                                                     + tableId
                                                     + " not found or queued for deletion in coordinator context.");
                                 }
-                                lakeTableHelper.registerLakeTableSnapshotV2(
-                                        tableId,
-                                        snapshot.getLakeSnapshotMetadata(),
-                                        snapshot.getEarliestSnapshotIDToKeep());
+                                TableInfo tableInfo = tableInfos.get(tableId);
+                                String deltaManifest = snapshot.getPositionIndexDeltaManifestPath();
+                                // a manifest is registered regardless of the table's options,
+                                // so a registration is never dropped
+                                if (deltaManifest != null) {
+                                    lakeTableHelper.registerLakeTableSnapshotV2(
+                                            tableInfo,
+                                            snapshot.getLakeSnapshotMetadata(),
+                                            snapshot.getEarliestSnapshotIDToKeep(),
+                                            new FlussPositionIndexStore(
+                                                    FlussPaths.remoteLakeTableSnapshotDir(
+                                                            tableInfo, conf)),
+                                            deltaManifest);
+                                    // A rewrite can advance the position index without new offsets.
+                                    // DV buckets still need the registered snapshot ID.
+                                    if (!snapshotsToNotify.containsKey(tableId)) {
+                                        long snapshotId =
+                                                snapshot.getLakeSnapshotMetadata().getSnapshotId();
+                                        snapshotsToNotify.put(
+                                                tableId,
+                                                new LakeTableSnapshot(
+                                                        snapshotId, Collections.emptyMap()));
+                                    }
+                                } else if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+                                    throw missingPositionIndexManifestException(tableId);
+                                } else {
+                                    lakeTableHelper.registerLakeTableSnapshotV2(
+                                            tableId,
+                                            snapshot.getLakeSnapshotMetadata(),
+                                            snapshot.getEarliestSnapshotIDToKeep());
+                                }
                             } catch (Exception e) {
                                 failedTableIds.add(tableId);
                                 ApiError error = ApiError.fromThrowable(e);
@@ -2350,7 +3307,7 @@ public class CoordinatorEventProcessor implements EventProcessor {
                             }
                         }
                         notifyLakeTableOffsets(
-                                commitLakeTableSnapshotsData.getLakeTableSnapshot(),
+                                snapshotsToNotify,
                                 commitLakeTableSnapshotsData.getTableMaxTieredTimestamps(),
                                 failedTableIds);
                         callback.complete(response);
@@ -2358,6 +3315,21 @@ public class CoordinatorEventProcessor implements EventProcessor {
                         callback.completeExceptionally(e);
                     }
                 });
+    }
+
+    /**
+     * The error for a lake snapshot commit without a position index delta manifest on a table with
+     * deletion vectors. Only tiering services that predate deletion vectors omit it, and they
+     * commit a round's rows without deleting the old versions of its keys.
+     */
+    private static UnsupportedVersionException missingPositionIndexManifestException(long tableId) {
+        return new UnsupportedVersionException(
+                String.format(
+                        "Table %d has '%s' enabled, but the commit of its lake snapshot carries no"
+                                + " position index delta manifest. It comes from a tiering service"
+                                + " that does not support deletion vectors, which would leave the"
+                                + " old rows of changed keys live in the lake.",
+                        tableId, ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
     }
 
     private ControlledShutdownResponse tryProcessControlledShutdown(
@@ -2526,8 +3498,9 @@ public class CoordinatorEventProcessor implements EventProcessor {
                         });
         coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
                 serverIds, null, null, tableBuckets);
-
-        coordinatorRequestBatch.sendUpdateMetadataRequest();
+        Map<Long, Set<Integer>> tombstoneTargets = addIndexedPartitionedTableMetadata(serverIds);
+        addPartitionTombstones(tombstoneTargets);
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }
 
     /** Update metadata cache for all remote tablet servers. */
@@ -2544,6 +3517,15 @@ public class CoordinatorEventProcessor implements EventProcessor {
         coordinatorRequestBatch.sendUpdateMetadataRequest();
     }
 
+    private void updateTabletServerPartitionTombstone(long tableId, @Nullable Long partitionId) {
+        coordinatorRequestBatch.newBatch();
+        Set<Integer> serverIds = coordinatorContext.getLiveTabletServers().keySet();
+        coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                serverIds, tableId, partitionId, Collections.emptySet());
+        addPartitionTombstones(Collections.singletonMap(tableId, serverIds));
+        coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
+    }
+
     private void updateBucketEpochAndSendRequest(TableBucket tableBucket, List<Integer> newReplicas)
             throws Exception {
         Optional<LeaderAndIsr> leaderAndIsrOpt = zooKeeperClient.getLeaderAndIsr(tableBucket);
@@ -2552,6 +3534,35 @@ public class CoordinatorEventProcessor implements EventProcessor {
         }
         LeaderAndIsr leaderAndIsr = leaderAndIsrOpt.get();
 
+        // pass the original isr not include the new replicas.
+        LeaderAndIsr newLeaderAndIsr = leaderAndIsr.newLeaderAndIsr(leaderAndIsr.isr());
+
+        // TODO: Keep CoordinatorContext consistent when a ZooKeeper write fails or has an
+        // uncertain outcome. See https://github.com/apache/fluss/issues/5108.
+        coordinatorContext.putBucketLeaderAndIsr(tableBucket, newLeaderAndIsr);
+        zooKeeperClient.updateLeaderAndIsr(
+                tableBucket, newLeaderAndIsr, coordinatorContext.getCoordinatorZkVersion());
+
+        sendLeaderAndIsrRequest(tableBucket, newReplicas, newLeaderAndIsr);
+    }
+
+    private void sendCurrentLeaderAndIsrRequest(TableBucket tableBucket, List<Integer> replicas)
+            throws Exception {
+        Optional<LeaderAndIsr> leaderAndIsrOpt = zooKeeperClient.getLeaderAndIsr(tableBucket);
+        if (!leaderAndIsrOpt.isPresent()) {
+            return;
+        }
+        sendCurrentLeaderAndIsrRequest(tableBucket, replicas, leaderAndIsrOpt.get());
+    }
+
+    private void sendCurrentLeaderAndIsrRequest(
+            TableBucket tableBucket, List<Integer> replicas, LeaderAndIsr leaderAndIsr) {
+        coordinatorContext.putBucketLeaderAndIsr(tableBucket, leaderAndIsr);
+        sendLeaderAndIsrRequest(tableBucket, replicas, leaderAndIsr);
+    }
+
+    private void sendLeaderAndIsrRequest(
+            TableBucket tableBucket, List<Integer> replicas, LeaderAndIsr leaderAndIsr) {
         String partitionName = null;
         if (tableBucket.getPartitionId() != null) {
             partitionName = coordinatorContext.getPartitionName(tableBucket.getPartitionId());
@@ -2561,28 +3572,25 @@ public class CoordinatorEventProcessor implements EventProcessor {
             }
         }
 
-        // pass the original isr not include the new replicas.
-        LeaderAndIsr newLeaderAndIsr = leaderAndIsr.newLeaderAndIsr(leaderAndIsr.isr());
-
-        coordinatorContext.putBucketLeaderAndIsr(tableBucket, newLeaderAndIsr);
-        zooKeeperClient.updateLeaderAndIsr(
-                tableBucket, newLeaderAndIsr, coordinatorContext.getCoordinatorZkVersion());
-
         coordinatorRequestBatch.newBatch();
         coordinatorRequestBatch.addNotifyLeaderRequestForTabletServers(
-                new HashSet<>(newReplicas),
+                new HashSet<>(replicas),
                 PhysicalTablePath.of(
                         coordinatorContext.getTablePathById(tableBucket.getTableId()),
                         partitionName),
                 tableBucket,
-                newReplicas,
-                newLeaderAndIsr);
+                replicas,
+                leaderAndIsr);
         coordinatorRequestBatch.sendRequestToTabletServers(
                 coordinatorContext.getCoordinatorEpoch());
     }
 
     CompletedSnapshotStoreManager completedSnapshotStoreManager() {
         return completedSnapshotStoreManager;
+    }
+
+    BulkLoadManager bulkLoadManager() {
+        return bulkLoadManager;
     }
 
     private static final class ReplicaReassignment {

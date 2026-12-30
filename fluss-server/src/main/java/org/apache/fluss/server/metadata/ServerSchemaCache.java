@@ -48,15 +48,22 @@ public class ServerSchemaCache {
 
     private final MetadataManager metadataManager;
     private final Map<Long, SchemaInfo> latestSchemaByTableId;
+
     // table_id -> subscriber count
     private final Map<Long, Integer> subscriberCounters;
     private final Cache<TableSchemaKey, Schema> schemaCache;
 
     public ServerSchemaCache(MetadataManager metadataManager) {
+        this(metadataManager, new ConcurrentHashMap<>());
+    }
+
+    @VisibleForTesting
+    ServerSchemaCache(
+            MetadataManager metadataManager, Map<Long, SchemaInfo> latestSchemaByTableId) {
         this.metadataManager = metadataManager;
         // thread safe is guaranteed by subscriberCounters.
         this.subscriberCounters = new ConcurrentHashMap<>();
-        this.latestSchemaByTableId = new ConcurrentHashMap<>();
+        this.latestSchemaByTableId = latestSchemaByTableId;
         this.schemaCache = CacheBuilder.newBuilder().maximumSize(100).build();
     }
 
@@ -104,7 +111,7 @@ public class ServerSchemaCache {
                 () -> {
                     SchemaInfo schemaInfo = latestSchemaByTableId.get(tableId);
                     if (schemaInfo != null && schemaInfo.getSchemaId() == schemaId) {
-                        return latestSchemaByTableId.get(tableId).getSchema();
+                        return schemaInfo.getSchema();
                     } else {
                         return metadataManager.getSchemaById(tablePath, schemaId).getSchema();
                     }
@@ -173,6 +180,21 @@ public class ServerSchemaCache {
         @Override
         public SchemaInfo getLatestSchemaInfo() {
             return latestSchemaByTableId.get(tableId);
+        }
+
+        @Override
+        public SchemaInfo refreshLatestSchemaInfo() {
+            // Keep metadata I/O outside ConcurrentHashMap's per-key lock so notifications and
+            // unsubscribe operations can proceed while a refresh is in flight.
+            SchemaInfo refreshed = metadataManager.getLatestSchema(tablePath);
+            subscriberCounters.computeIfPresent(
+                    tableId,
+                    (key, count) -> {
+                        updateSchema(tableId, refreshed.getSchemaId(), refreshed.getSchema());
+                        return count;
+                    });
+            SchemaInfo latest = latestSchemaByTableId.get(tableId);
+            return latest == null ? refreshed : latest;
         }
 
         @Override

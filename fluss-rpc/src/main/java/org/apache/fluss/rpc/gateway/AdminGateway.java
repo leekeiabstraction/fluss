@@ -17,28 +17,44 @@
 
 package org.apache.fluss.rpc.gateway;
 
+import org.apache.fluss.rpc.messages.AbortBulkLoadRequest;
+import org.apache.fluss.rpc.messages.AbortBulkLoadResponse;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseResponse;
+import org.apache.fluss.rpc.messages.AddServerTagByRackRequest;
+import org.apache.fluss.rpc.messages.AddServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.AddServerTagRequest;
 import org.apache.fluss.rpc.messages.AddServerTagResponse;
+import org.apache.fluss.rpc.messages.AllocateBulkLoadBucketSnapshotRequest;
+import org.apache.fluss.rpc.messages.AllocateBulkLoadBucketSnapshotResponse;
 import org.apache.fluss.rpc.messages.AlterClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.AlterClusterConfigsResponse;
 import org.apache.fluss.rpc.messages.AlterDatabaseRequest;
 import org.apache.fluss.rpc.messages.AlterDatabaseResponse;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.AlterTableResponse;
+import org.apache.fluss.rpc.messages.BeginBulkLoadRequest;
+import org.apache.fluss.rpc.messages.BeginBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CancelRebalanceRequest;
 import org.apache.fluss.rpc.messages.CancelRebalanceResponse;
+import org.apache.fluss.rpc.messages.CommitBulkLoadBucketSnapshotRequest;
+import org.apache.fluss.rpc.messages.CommitBulkLoadBucketSnapshotResponse;
+import org.apache.fluss.rpc.messages.CommitBulkLoadRequest;
+import org.apache.fluss.rpc.messages.CommitBulkLoadResponse;
 import org.apache.fluss.rpc.messages.CreateAclsRequest;
 import org.apache.fluss.rpc.messages.CreateAclsResponse;
 import org.apache.fluss.rpc.messages.CreateDatabaseRequest;
 import org.apache.fluss.rpc.messages.CreateDatabaseResponse;
 import org.apache.fluss.rpc.messages.CreatePartitionRequest;
 import org.apache.fluss.rpc.messages.CreatePartitionResponse;
+import org.apache.fluss.rpc.messages.CreateTableFromLakeRequest;
+import org.apache.fluss.rpc.messages.CreateTableFromLakeResponse;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.CreateTableResponse;
 import org.apache.fluss.rpc.messages.DeleteProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteProducerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DescribeClusterRequest;
+import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.DropAclsRequest;
 import org.apache.fluss.rpc.messages.DropAclsResponse;
 import org.apache.fluss.rpc.messages.DropDatabaseRequest;
@@ -49,10 +65,16 @@ import org.apache.fluss.rpc.messages.DropPartitionRequest;
 import org.apache.fluss.rpc.messages.DropPartitionResponse;
 import org.apache.fluss.rpc.messages.DropTableRequest;
 import org.apache.fluss.rpc.messages.DropTableResponse;
+import org.apache.fluss.rpc.messages.GetBulkLoadInfoRequest;
+import org.apache.fluss.rpc.messages.GetBulkLoadInfoResponse;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsRequest;
+import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
@@ -63,6 +85,8 @@ import org.apache.fluss.rpc.messages.RegisterProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.RegisterProducerOffsetsResponse;
 import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseResponse;
+import org.apache.fluss.rpc.messages.RemoveServerTagByRackRequest;
+import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.protocol.ApiKeys;
@@ -103,6 +127,15 @@ public interface AdminGateway extends AdminReadOnlyGateway {
      */
     @RPC(api = ApiKeys.CREATE_TABLE)
     CompletableFuture<CreateTableResponse> createTable(CreateTableRequest request);
+
+    /**
+     * Creates a Fluss table from an existing lake table.
+     *
+     * @param request the request to create a Fluss table from a lake table
+     */
+    @RPC(api = ApiKeys.CREATE_TABLE_FROM_LAKE)
+    CompletableFuture<CreateTableFromLakeResponse> createTableFromLake(
+            CreateTableFromLakeRequest request);
 
     /**
      * Alter a table.
@@ -162,6 +195,17 @@ public interface AdminGateway extends AdminReadOnlyGateway {
     @RPC(api = ApiKeys.REMOVE_SERVER_TAG)
     CompletableFuture<RemoveServerTagResponse> removeServerTag(RemoveServerTagRequest request);
 
+    @RPC(api = ApiKeys.ADD_SERVER_TAG_BY_RACK)
+    CompletableFuture<AddServerTagByRackResponse> addServerTagByRack(
+            AddServerTagByRackRequest request);
+
+    @RPC(api = ApiKeys.REMOVE_SERVER_TAG_BY_RACK)
+    CompletableFuture<RemoveServerTagByRackResponse> removeServerTagByRack(
+            RemoveServerTagByRackRequest request);
+
+    @RPC(api = ApiKeys.DESCRIBE_CLUSTER)
+    CompletableFuture<DescribeClusterResponse> describeCluster(DescribeClusterRequest request);
+
     @RPC(api = ApiKeys.REBALANCE)
     CompletableFuture<RebalanceResponse> rebalance(RebalanceRequest request);
 
@@ -218,6 +262,16 @@ public interface AdminGateway extends AdminReadOnlyGateway {
     CompletableFuture<DropKvSnapshotLeaseResponse> dropKvSnapshotLease(
             DropKvSnapshotLeaseRequest request);
 
+    /** Allocates a bucket snapshot or returns its original allocation and current state. */
+    @RPC(api = ApiKeys.ALLOCATE_BULK_LOAD_BUCKET_SNAPSHOT)
+    CompletableFuture<AllocateBulkLoadBucketSnapshotResponse> allocateBulkLoadBucketSnapshot(
+            AllocateBulkLoadBucketSnapshotRequest request);
+
+    /** Publishes the bucket snapshot durably. TabletServer recovery proceeds asynchronously. */
+    @RPC(api = ApiKeys.COMMIT_BULK_LOAD_BUCKET_SNAPSHOT)
+    CompletableFuture<CommitBulkLoadBucketSnapshotResponse> commitBulkLoadBucketSnapshot(
+            CommitBulkLoadBucketSnapshotRequest request);
+
     // todo: rename table & alter table
 
     // ==================================================================================
@@ -245,4 +299,30 @@ public interface AdminGateway extends AdminReadOnlyGateway {
      */
     @RPC(api = ApiKeys.LIST_KV_SNAPSHOTS)
     CompletableFuture<ListKvSnapshotsResponse> listKvSnapshots(ListKvSnapshotsRequest request);
+
+    /** Lists position index delta manifests for one lake snapshot or all retained snapshots. */
+    @RPC(api = ApiKeys.LIST_POSITION_INDEX_DELTA_MANIFESTS)
+    CompletableFuture<ListPositionIndexDeltaManifestsResponse> listPositionIndexDeltaManifests(
+            ListPositionIndexDeltaManifestsRequest request);
+
+    /** Starts a bulk load or returns the retained transaction for the same ID. */
+    @RPC(api = ApiKeys.BEGIN_BULK_LOAD)
+    CompletableFuture<BeginBulkLoadResponse> beginBulkLoad(BeginBulkLoadRequest request);
+
+    /** Completes a bulk load once its effective targets have committed. */
+    @RPC(api = ApiKeys.COMMIT_BULK_LOAD)
+    CompletableFuture<CommitBulkLoadResponse> commitBulkLoad(CommitBulkLoadRequest request);
+
+    /** Ends a bulk load while preserving its committed buckets. */
+    @RPC(api = ApiKeys.ABORT_BULK_LOAD)
+    CompletableFuture<AbortBulkLoadResponse> abortBulkLoad(AbortBulkLoadRequest request);
+
+    /** Returns retained progress for a BulkLoad transaction. */
+    @RPC(api = ApiKeys.GET_BULK_LOAD_INFO)
+    CompletableFuture<GetBulkLoadInfoResponse> getBulkLoadInfo(GetBulkLoadInfoRequest request);
+
+    /** Lists RUNNING transactions matching the selected physical targets. */
+    @RPC(api = ApiKeys.LIST_IN_PROGRESS_BULK_LOADS)
+    CompletableFuture<ListInProgressBulkLoadsResponse> listInProgressBulkLoads(
+            ListInProgressBulkLoadsRequest request);
 }

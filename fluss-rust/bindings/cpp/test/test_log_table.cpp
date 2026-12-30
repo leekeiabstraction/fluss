@@ -24,8 +24,10 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 #include "test_utils.h"
 
@@ -555,6 +557,10 @@ TEST_F(LogTableTest, LimitScan) {
     for (const auto& b : first) {
         EXPECT_EQ(b->GetTableId(), table_id);
         EXPECT_EQ(b->GetBucketId(), 0);
+        // A limit scan merges every log batch it read into one Arrow batch, so
+        // there is no single commit timestamp to report.
+        EXPECT_EQ(b->GetCommitTimestamp(), fluss::ArrowRecordBatch::NO_COMMIT_TIMESTAMP);
+        EXPECT_EQ(b->GetSchemaId(), fluss::ArrowRecordBatch::NO_SCHEMA_ID);
         rows += b->NumRows();
     }
     // The server may return fewer rows than the limit, but never more.
@@ -622,10 +628,16 @@ TEST_F(LogTableTest, LimitScanProjection) {
 
     fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
 
-    // Projecting [c1, c3] skips the middle c2 string column.
+    fluss::RecordBatchLogScanner log_scanner;
+    EXPECT_FALSE(table.NewScan().ProjectByIndex({}).CreateRecordBatchLogScanner(log_scanner).Ok());
+
+    auto scan = table.NewScan();
+    scan.Limit(10);
     fluss::BatchScanner scanner;
-    ASSERT_OK(
-        table.NewScan().ProjectByIndex({0, 2}).Limit(10).CreateBucketBatchScanner(bucket, scanner));
+    EXPECT_FALSE(scan.ProjectByName({}).CreateBucketBatchScanner(bucket, scanner).Ok());
+
+    // Projecting [c1, c3] skips the middle c2 string column.
+    ASSERT_OK(scan.ProjectByIndex({0, 2}).CreateBucketBatchScanner(bucket, scanner));
     fluss::ArrowRecordBatches all;
     ASSERT_OK(scanner.CollectAllBatches(all));
     ASSERT_EQ(all.Size(), 1u);
@@ -1037,6 +1049,57 @@ TEST_F(LogTableTest, TestPollBatches) {
         ASSERT_FALSE(proj_batches.Empty());
         EXPECT_EQ(proj_batches[0]->GetArrowRecordBatch()->num_columns(), 1)
             << "Projected batch should have 1 column (id), not 2";
+    }
+
+    // Test 6: the record and batch paths read the same commit timestamp off the
+    // same log batch header, so they must agree for every offset a batch
+    // covers. This is exact and clock-independent, unlike a "looks like a
+    // recent timestamp" bound, and it also catches a batch that was handed some
+    // other log batch's timestamp.
+    {
+        fluss::Table record_table;
+        ASSERT_OK(conn.GetTable(table_path, record_table));
+        auto record_scan = record_table.NewScan();
+        fluss::LogScanner record_scanner;
+        ASSERT_OK(record_scan.CreateLogScanner(record_scanner));
+        ASSERT_OK(record_scanner.Subscribe(0, 0));
+
+        std::vector<std::pair<int64_t, int64_t>> record_stamps;
+        fluss_test::PollRecords(
+            record_scanner, 8,
+            [](const fluss::ScanRecord& rec) { return std::make_pair(rec.offset, rec.timestamp); },
+            record_stamps);
+        ASSERT_FALSE(record_stamps.empty());
+        const std::unordered_map<int64_t, int64_t> timestamp_by_offset(record_stamps.begin(),
+                                                                      record_stamps.end());
+
+        fluss::Table batch_table;
+        ASSERT_OK(conn.GetTable(table_path, batch_table));
+        auto batch_scan = batch_table.NewScan();
+        fluss::RecordBatchLogScanner batch_scanner;
+        ASSERT_OK(batch_scan.CreateRecordBatchLogScanner(batch_scanner));
+        ASSERT_OK(batch_scanner.Subscribe(0, 0));
+
+        fluss::ArrowRecordBatches parity_batches;
+        ASSERT_OK(batch_scanner.Poll(10000, parity_batches));
+        ASSERT_FALSE(parity_batches.Empty());
+
+        int checked = 0;
+        for (const auto& batch : parity_batches) {
+            EXPECT_EQ(batch->GetSchemaId(), batch_table.GetTableInfo().schema_id);
+            for (int64_t offset = batch->GetBaseOffset(); offset <= batch->GetLastOffset();
+                 ++offset) {
+                auto found = timestamp_by_offset.find(offset);
+                ASSERT_TRUE(found != timestamp_by_offset.end())
+                    << "the record path never reported offset " << offset;
+                EXPECT_EQ(batch->GetCommitTimestamp(), found->second)
+                    << "batch at offset " << batch->GetBaseOffset() << " reports "
+                    << batch->GetCommitTimestamp() << ", record at offset " << offset
+                    << " reports " << found->second;
+                ++checked;
+            }
+        }
+        EXPECT_GT(checked, 0) << "no batch offsets were checked";
     }
 
     ASSERT_OK(adm.DropTable(table_path, false));
@@ -1943,6 +2006,97 @@ TEST_F(LogTableTest, ProjectionWithCompoundTypes) {
     ASSERT_OK(adm.DropTable(table_path, false));
 }
 
+TEST(VariantViewTest, DistinguishesInvalidInputFromMissingField) {
+    fluss::VariantView empty{};
+    EXPECT_THROW(empty.GetField("missing"), std::exception);
+    const fluss::VariantView valid{std::string_view("\x11\0\0", 3),
+                                   std::string_view("\x02\0\0", 3)};
+    EXPECT_FALSE(valid.GetField("missing"));
+}
+
+TEST(VariantViewTest, ChildOutlivesParentAndPreservesJsonNull) {
+    std::optional<fluss::Variant> items;
+    {
+        // {"x":[null]} with a one-entry dictionary.
+        const fluss::Variant parent{std::string("\x11\x01\0\x01x", 5),
+                                    std::string("\x02\x01\0\0\x05\x03\x01\0\x01\0", 10)};
+        items = parent.View().GetField("x");
+    }
+    ASSERT_TRUE(items);
+    const auto child = items->View().GetElement(0);
+    ASSERT_TRUE(child);
+    EXPECT_EQ(child->ToJson(), "null");
+    EXPECT_FALSE(items->View().GetElement(1));
+}
+
+TEST_F(LogTableTest, ExplicitFieldProjection) {
+    using fluss::ScanProjection;
+    fluss::TablePath path("fluss", "test_variant_scanner_fields");
+    auto schema = fluss::Schema::NewBuilder()
+                      .AddColumn("v", DataType::Variant())
+                      .AddColumn("v:x", DataType::Int())
+                      .Build();
+    auto descriptor = fluss::TableDescriptor::NewBuilder()
+                          .SetSchema(schema)
+                          .SetBucketCount(1)
+                          .SetProperty("table.replication.factor", "1")
+                          .Build();
+    fluss_test::CreateTable(admin(), path, descriptor);
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    auto scan = table.NewScan();
+    fluss::LogScanner scanner;
+    EXPECT_FALSE(scan.ProjectFields({}).CreateLogScanner(scanner).Ok());
+    scan.ProjectByIndex({1}).ProjectFields(
+        {ScanProjection::Column("v:x"), ScanProjection::VariantField("v", "x")});
+    ASSERT_OK(scan.CreateLogScanner(fluss::ConsumerGroupOptions{"variant-fields"}, scanner));
+
+    // Reusing the builder retains the field projection until it is replaced.
+    fluss::RecordBatchLogScanner batch;
+    EXPECT_FALSE(scan.CreateRecordBatchLogScanner(batch).Ok());
+#ifdef FLUSS_ENABLE_UNION_READ
+    fluss::UnionReadReader reader;
+    auto result = scan.CreateBoundedUnionReader({}, reader);
+    EXPECT_NE(result.error_message.find("VARIANT"), std::string::npos);
+#endif
+    ASSERT_OK(scan.ProjectByName({"v:x"}).CreateRecordBatchLogScanner(batch));
+
+    fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
+    fluss::BatchScanner limited;
+    scan.Limit(1).ProjectFields({ScanProjection::VariantField("v", "x")});
+    EXPECT_FALSE(scan.CreateBucketBatchScanner(bucket, limited).Ok());
+    ASSERT_OK(scan.ProjectFields({ScanProjection::Column("v:x")})
+                  .CreateBucketBatchScanner(bucket, limited));
+    ASSERT_OK(admin().DropTable(path, false));
+}
+
+TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
+    fluss::TablePath path("fluss", "test_nested_variant_read_only");
+    auto schema = fluss::Schema::NewBuilder()
+                      .AddColumn("items", DataType::Array(DataType::Variant()))
+                      .Build();
+    auto descriptor = fluss::TableDescriptor::NewBuilder()
+                          .SetSchema(schema)
+                          .SetBucketCount(1)
+                          .SetProperty("table.replication.factor", "1")
+                          .Build();
+    fluss_test::CreateTable(admin(), path, descriptor);
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    fluss::TableInfo info;
+    ASSERT_OK(admin().GetTableInfo(path, info));
+    const auto& items = info.schema.columns.at(0).data_type;
+    ASSERT_NE(items.element_type(), nullptr);
+    EXPECT_EQ(items.element_type()->id(), fluss::TypeId::Variant);
+    fluss::LogScanner scanner;
+    ASSERT_OK(table.NewScan().CreateLogScanner(scanner));
+    fluss::AppendWriter writer;
+    auto result = table.NewAppend().CreateWriter(writer);
+    EXPECT_FALSE(result.Ok());
+    EXPECT_NE(result.error_message.find("VARIANT"), std::string::npos);
+    ASSERT_OK(admin().DropTable(path, false));
+}
+
 TEST_F(LogTableTest, AppendAndScanWithNestedArray) {
     auto& adm = admin();
     auto& conn = connection();
@@ -2605,4 +2759,74 @@ TEST_F(LogTableTest, ScalarTypeMetadataPreservedInTableInfo) {
     EXPECT_EQ(info.schema.columns[5].data_type.precision(), 9);
 
     ASSERT_OK(adm.DropTable(table_path, false));
+}
+
+TEST_F(LogTableTest, RestoreExplicitOffset) {
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fluss::TablePath path{"fluss", "restore_" + suffix};
+    const auto schema = fluss::Schema::NewBuilder().AddColumn("id", DataType::Int()).Build();
+    fluss_test::CreateTable(admin(), path, fluss::TableDescriptor::NewBuilder()
+        .SetSchema(schema).SetBucketCount(1).SetProperty("table.replication.factor", "1").Build());
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    fluss::AppendWriter writer;
+    ASSERT_OK(table.NewAppend().CreateWriter(writer));
+    arrow::Int32Builder values;
+    ASSERT_TRUE(values.AppendValues({10, 20}).ok());
+    ASSERT_OK(writer.AppendArrowBatch(arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("id", arrow::int32())}), 2, {values.Finish().ValueOrDie()})));
+    ASSERT_OK(writer.Flush());
+
+    const fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
+    const fluss::ConsumerGroupOptions group{"cpp-" + suffix};
+    fluss::RecordBatchLogScanner batch;
+    ASSERT_OK(table.NewScan().CreateRecordBatchLogScanner(group, batch));
+    ASSERT_TRUE(batch.CommitSync({{bucket, {1, std::string("checkpoint")}}}).Ok());
+    ASSERT_OK(batch.Close());
+
+    fluss::LogScanner scanner;
+    ASSERT_OK(table.NewScan().CreateLogScanner(group, scanner));
+    ASSERT_OK(scanner.SubscribeFromCommitted({bucket}));
+    fluss::ScanRecords records;
+    ASSERT_OK(scanner.Poll(10000, records));
+    ASSERT_EQ(records.Count(), 1);
+    EXPECT_EQ(records.Records(bucket)[0].row.GetInt32(0), 20);
+    bool acknowledged = false;
+    ASSERT_OK(scanner.CommitAsync([&](const auto& r) { acknowledged = r.Ok(); }));
+    ASSERT_OK(scanner.Close());
+    EXPECT_TRUE(acknowledged);
+    std::vector<fluss::CommittedOffset> saved;
+    ASSERT_OK(admin().GetConsumerOffsets(group.group_id, {bucket}, saved));
+    ASSERT_EQ(saved.size(), 1);
+    ASSERT_TRUE(saved[0].value);
+    EXPECT_EQ(saved[0].value->offset, 2);
+    fluss::ConsumerOffsetOptions options;
+    options.auto_offset_reset = "EaRliEst";
+    options.auto_commit_enabled = true;
+    options.auto_commit_interval_ms = 1;
+    fluss::Admin offset_admin;
+    ASSERT_OK(connection().GetAdmin(10000, offset_admin));
+    ASSERT_TRUE(
+        offset_admin.AlterConsumerGroupOffsets(group.group_id, {{bucket, {0, std::nullopt}}}).Ok());
+    fluss::LogScanner periodic;
+    ASSERT_OK(table.NewScan().CreateLogScanner(group, options, periodic));
+    ASSERT_OK(periodic.SubscribeFromCommitted({bucket}));
+    ASSERT_OK(periodic.Poll(10000, records));
+    ASSERT_EQ(records.Count(), 2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        ASSERT_OK(periodic.Poll(50, records));
+        ASSERT_OK(offset_admin.ListConsumerGroupOffsets(group.group_id, saved));
+    } while ((saved.empty() || !saved[0].value || saved[0].value->offset != 2) &&
+             std::chrono::steady_clock::now() < deadline);
+    ASSERT_EQ(saved.size(), 1);
+    ASSERT_TRUE(saved[0].value);
+    ASSERT_EQ(saved[0].value->offset, 2);
+    ASSERT_OK(periodic.Close());
+    ASSERT_TRUE(offset_admin.DeleteConsumerGroupOffsets(group.group_id, {bucket}).Ok());
+    std::vector<fluss::ConsumerGroupDeleteResult> deleted;
+    ASSERT_OK(offset_admin.DeleteConsumerGroups({group.group_id}, deleted));
+    ASSERT_EQ(deleted.size(), 1);
+    ASSERT_TRUE(deleted[0].result.Ok());
+    ASSERT_OK(admin().DropTable(path, false));
 }

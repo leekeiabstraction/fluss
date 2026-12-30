@@ -22,7 +22,8 @@
 //! more columns.
 //!
 //! When projection is active, the schema is pinned at scanner creation time
-//! and all batches use the initial ReadContext regardless of schema_id.
+//! for output. Server-projected batches contain only the selected fields that
+//! existed at write time, while remote batches contain the full write schema.
 //!
 //! When fixed-schema mode is active, batches are still decoded with their
 //! write-time schema and then aligned to the scanner creation schema.
@@ -38,6 +39,7 @@ use std::sync::Arc;
 
 /// Resolves `ReadContext` per schema version to support schema evolution.
 pub(crate) struct ReadContextResolver {
+    pub(super) variant_projection: Option<crate::record::VariantProjection>,
     /// Schema ID at scanner creation time.
     initial_schema_id: i16,
     /// ReadContexts keyed by schema_id. Contains both local and remote contexts.
@@ -51,6 +53,8 @@ pub(crate) struct ReadContextResolver {
     /// older batches decode with their write-time schema and then align to
     /// this target by stable Fluss column ID.
     fixed_target: Option<FixedSchemaTarget>,
+    /// Whether fetched batches are checked against their CRC (`scanner_log_check_crc`).
+    check_crc: bool,
 }
 
 /// A pair of ReadContexts for local and remote reads.
@@ -85,9 +89,35 @@ impl ReadContextResolver {
             initial_schema_id,
             contexts: RwLock::new(map),
             projected_fields,
+            variant_projection: None,
             schema_getter: None,
             fixed_target: None,
+            check_crc: true,
         }
+    }
+
+    pub fn with_check_crc(mut self, check_crc: bool) -> Self {
+        self.check_crc = check_crc;
+        self
+    }
+
+    /// Whether a fetched batch is checked against its CRC. The server rewrites a local
+    /// batch fetched with a projection without updating its CRC, so that one is skipped.
+    pub fn checks_crc(&self, is_remote: bool) -> bool {
+        self.check_crc && !self.is_server_projected(is_remote)
+    }
+
+    pub(crate) fn may_prune_remote_file(&self, schema_id: i16) -> bool {
+        if self.fixed_target.is_none() && self.projected_fields.is_none() {
+            return false;
+        }
+        // An uncached write schema may omit or add source columns during alignment.
+        self.resolve(schema_id, true)
+            .is_none_or(|context| context.can_prune_file())
+    }
+
+    fn is_server_projected(&self, is_remote: bool) -> bool {
+        !is_remote && self.projected_fields.is_some()
     }
 
     pub fn with_schema_getter(mut self, schema_getter: Arc<ClientSchemaGetter>) -> Self {
@@ -96,9 +126,6 @@ impl ReadContextResolver {
     }
 
     pub fn with_fixed_schema(mut self, target_fluss_schema: &Schema) -> Self {
-        if self.projected_fields.is_some() {
-            return self;
-        }
         self.fixed_target = {
             let guard = self.contexts.read();
             guard
@@ -113,12 +140,12 @@ impl ReadContextResolver {
     }
 
     /// Resolve the ReadContext for the given schema_id.
-    /// Returns the initial context if projection is active (schema pinned).
-    /// Returns None if the schema_id is not yet cached.
+    /// Returns None when the batch requires a schema that is not yet cached.
     pub fn resolve(&self, schema_id: i16, is_remote: bool) -> Option<Arc<ReadContext>> {
-        // If projection is active, always return the initial context
-        let effective_id = if self.projected_fields.is_some() {
-            self.initial_schema_id
+        // New nullable columns are appended at the end. A server projection still has
+        // the initial layout even if the full schema now contains an unknown type.
+        let effective_id = if self.is_server_projected(is_remote) {
+            schema_id.min(self.initial_schema_id)
         } else {
             schema_id
         };
@@ -139,7 +166,7 @@ impl ReadContextResolver {
     /// whose schema is absent. This keeps remote log files streaming: no scan
     /// of the remaining segment is needed to discover all schema IDs up front.
     pub async fn fetch_and_register(&self, schema_id: i16) -> Result<()> {
-        if self.projected_fields.is_some() || self.contexts.read().contains_key(&schema_id) {
+        if self.contexts.read().contains_key(&schema_id) {
             return Ok(());
         }
 
@@ -157,12 +184,8 @@ impl ReadContextResolver {
     }
 
     /// Register a new schema by its ID. Builds ReadContexts from the Schema.
-    /// No-op if already cached or if projection is active.
+    /// No-op if already cached.
     pub fn register_schema(&self, schema_id: i16, schema: &Schema) -> Result<()> {
-        if self.projected_fields.is_some() {
-            // Projection pins the schema, no need to register new ones
-            return Ok(());
-        }
         if self.contexts.read().contains_key(&schema_id) {
             return Ok(());
         }
@@ -175,6 +198,10 @@ impl ReadContextResolver {
             .as_ref()
             .map(|target| {
                 index_mapping(schema, &target.fluss_schema).map(|mapping| {
+                    let mapping = match &self.projected_fields {
+                        Some(fields) => fields.iter().map(|&field| mapping[field]).collect(),
+                        None => mapping,
+                    };
                     (
                         target.arrow_schema.clone(),
                         target.row_type.clone(),
@@ -196,10 +223,20 @@ impl ReadContextResolver {
                 .with_fluss_row_type(output_row_type);
 
         if let Some((target_schema, _, schema_alignment)) = fixed_target {
-            local_context = local_context
-                .with_target_schema_alignment(target_schema.clone(), Arc::clone(&schema_alignment));
+            local_context = match &self.projected_fields {
+                Some(fields) => local_context.with_server_projection(
+                    target_schema.clone(),
+                    fields,
+                    &schema_alignment,
+                )?,
+                None => local_context.with_target_schema_alignment(
+                    target_schema.clone(),
+                    Arc::clone(&schema_alignment),
+                    false,
+                ),
+            };
             remote_context =
-                remote_context.with_target_schema_alignment(target_schema, schema_alignment);
+                remote_context.with_target_schema_alignment(target_schema, schema_alignment, true);
         }
 
         let local_context = Arc::new(local_context);
@@ -235,8 +272,8 @@ mod tests {
     use crate::record::{ReadContext, to_arrow_schema};
     use std::sync::Arc;
 
-    #[test]
-    fn fixed_schema_does_not_capture_target_with_projection() -> Result<()> {
+    #[tokio::test]
+    async fn fixed_schema_captures_projected_target() -> Result<()> {
         let schema = Schema::builder()
             .column("id", DataTypes::int())
             .column("name", DataTypes::string())
@@ -261,7 +298,90 @@ mod tests {
             ReadContextResolver::new(1, local_context, remote_context, Some(projected_fields))
                 .with_fixed_schema(&schema);
 
-        assert!(resolver.fixed_target.is_none());
+        assert!(resolver.fixed_target.is_some());
+        assert!(resolver.resolve(2, false).is_some());
+        assert!(resolver.resolve(2, true).is_none());
+        assert!(resolver.resolve(0, false).is_none());
+        assert!(resolver.resolve(0, true).is_none());
+        // A failed lookup must not install a context or prevent a later retry.
+        assert!(resolver.fetch_and_register(0).await.is_err());
+        assert!(resolver.resolve(0, true).is_none());
+        let historical = Schema::builder().column("id", DataTypes::int()).build()?;
+        resolver.register_schema(0, &historical)?;
+        let remote = resolver.resolve(0, true).unwrap();
+        assert_eq!(
+            remote.target_schema(),
+            resolver.resolve(1, true).unwrap().target_schema()
+        );
+        resolver.fetch_and_register(0).await?;
+        assert!(Arc::ptr_eq(&remote, &resolver.resolve(0, true).unwrap()));
+        assert_eq!(
+            resolver.resolve(0, false).unwrap().target_schema(),
+            remote.target_schema()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unprojected_fixed_scan_can_prune_columns_of_another_write_schema() -> Result<()> {
+        let target = Schema::builder().column("id", DataTypes::int()).build()?;
+        let context = Arc::new(ReadContext::new(
+            to_arrow_schema(target.row_type())?,
+            Arc::new(target.row_type().clone()),
+            true,
+        ));
+        let resolver = ReadContextResolver::new(2, context.clone(), context, None);
+        assert!(!resolver.may_prune_remote_file(1));
+        let resolver = resolver.with_fixed_schema(&target);
+        assert!(!resolver.may_prune_remote_file(2));
+        assert!(resolver.may_prune_remote_file(1));
+        let source = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("removed", DataTypes::string())
+            .build()?;
+        resolver.register_schema(1, &source)?;
+        assert!(resolver.may_prune_remote_file(1));
+        Ok(())
+    }
+
+    #[test]
+    fn crc_is_not_checked_for_server_projected_batches() -> Result<()> {
+        let schema = Schema::builder().column("id", DataTypes::int()).build()?;
+        let arrow_schema = to_arrow_schema(schema.row_type())?;
+        let row_type = Arc::new(schema.row_type().clone());
+        let resolver = |projected_fields: Option<Vec<usize>>| -> Result<ReadContextResolver> {
+            let context = |is_remote| match &projected_fields {
+                None => Ok(ReadContext::new(
+                    arrow_schema.clone(),
+                    Arc::clone(&row_type),
+                    is_remote,
+                )),
+                Some(fields) => ReadContext::with_projection_pushdown(
+                    arrow_schema.clone(),
+                    Arc::clone(&row_type),
+                    fields.clone(),
+                    is_remote,
+                ),
+            };
+            Ok(ReadContextResolver::new(
+                1,
+                Arc::new(context(false)?),
+                Arc::new(context(true)?),
+                projected_fields,
+            ))
+        };
+
+        let unprojected = resolver(None)?;
+        assert!(unprojected.checks_crc(false));
+        assert!(unprojected.checks_crc(true));
+
+        let projected = resolver(Some(vec![0]))?;
+        assert!(!projected.checks_crc(false));
+        assert!(projected.checks_crc(true));
+
+        let disabled = resolver(None)?.with_check_crc(false);
+        assert!(!disabled.checks_crc(false));
+        assert!(!disabled.checks_crc(true));
         Ok(())
     }
 }

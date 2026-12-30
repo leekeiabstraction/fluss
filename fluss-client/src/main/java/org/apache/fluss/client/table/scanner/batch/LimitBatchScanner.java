@@ -18,11 +18,15 @@
 package org.apache.fluss.client.table.scanner.batch;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
@@ -79,7 +83,9 @@ public class LimitBatchScanner implements BatchScanner {
 
     private boolean endOfInput;
 
+    /** Creates a limited scanner using the client's Arrow memory allocation mode. */
     public LimitBatchScanner(
+            Configuration conf,
             TableInfo tableInfo,
             TableBucket tableBucket,
             SchemaGetter schemaGetter,
@@ -94,7 +100,9 @@ public class LimitBatchScanner implements BatchScanner {
         RowType rowType = tableInfo.getRowType();
         this.fieldGetters = new InternalRow.FieldGetter[rowType.getFieldCount()];
         for (int i = 0; i < rowType.getFieldCount(); i++) {
-            this.fieldGetters[i] = InternalRow.createDeepFieldGetter(rowType.getTypeAt(i), i);
+            // getRecords() returns a heap copy, so rows don't reference the released buffer.
+            this.fieldGetters[i] =
+                    InternalRow.createDeepFieldGetter(rowType.getTypeAt(i), i, false);
         }
 
         LimitScanRequest limitScanRequest =
@@ -103,12 +111,7 @@ public class LimitBatchScanner implements BatchScanner {
                         .setBucketId(tableBucket.getBucket())
                         .setLimit(limit);
 
-        if (tableBucket.getPartitionId() != null) {
-            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
-            metadataUpdater.checkAndUpdateMetadata(tableInfo.getTablePath(), tableBucket);
-        }
-
-        // because that rocksdb is not suitable to projection, thus do it in client.
+        metadataUpdater.checkAndUpdateMetadata(tableInfo.getTablePath(), tableBucket);
         int leader = metadataUpdater.leaderFor(tableInfo.getTablePath(), tableBucket);
         TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(leader);
         if (gateway == null) {
@@ -116,11 +119,20 @@ public class LimitBatchScanner implements BatchScanner {
             throw new LeaderNotAvailableException(
                     "Server " + leader + " is not found in metadata cache.");
         }
+        Cluster cluster = metadataUpdater.getCluster();
+        if (tableBucket.getPartitionId() != null) {
+            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
+        }
+        cluster.getBucketCount(
+                        TableOrPartition.of(tableBucket.getTableId(), tableBucket.getPartitionId()))
+                .ifPresent(limitScanRequest::setRoutingBucketCount);
         this.scanFuture = gateway.limitScan(limitScanRequest);
 
         this.kvFormat = tableInfo.getTableConfig().getKvFormat();
         this.endOfInput = false;
-        this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
     }
 
     @Nullable

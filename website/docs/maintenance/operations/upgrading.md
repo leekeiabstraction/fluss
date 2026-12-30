@@ -18,7 +18,7 @@ This section outlines the general process for upgrading Fluss across versions. F
 the rolling upgrade method. Specifically, upgrade the `TabletServers` one-by-one first, and then upgrade the `CoordinatorServer`.
 
 :::note
-1. During the server upgrade process, read and write operations in the cluster will not be affected.
+1. During a rolling upgrade, read and write availability depends on replica health and leader readiness; leader changes may briefly interrupt requests. Before stopping a TabletServer, ensure each affected bucket will retain enough in-sync replicas to satisfy its effective minISR for `client.writer.acks=all` writes. See [Replication and minimum ISR](production-readiness.md#replication-and-minimum-isr) for configuration guidance.
 2. With a single `CoordinatorServer`, admin operations such as table creation are unavailable while it is being upgraded. To avoid this, deploy multiple `CoordinatorServer` instances (see [CoordinatorServer HA](docs/install-deploy/deploying-distributed-cluster.md#fluss-coordinatorserver-high-availability-ha-setup)) and upgrade them one-by-one.
 :::
 
@@ -35,7 +35,7 @@ cd fluss-$FLUSS_VERSION$/
 ```
 
 2. If you want to enable [Lakehouse Storage](../tiered-storage/lakehouse-storage.md), you need to prepare the required JAR files for the datalake first. For more details,
-   see [Deploying Streaming Lakehouse](../../install-deploy/deploying-streaming-lakehouse.md).
+   see [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md).
 
 3. Next, copy the configuration options from 0.6 (`fluss-0.6/conf/server.yaml`) to the new configuration
 file (`fluss-$FLUSS_VERSION$/conf/server.yaml`). Adding any new options introduced in version $FLUSS_VERSION$ as

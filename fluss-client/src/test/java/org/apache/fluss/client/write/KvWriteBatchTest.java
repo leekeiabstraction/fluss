@@ -209,7 +209,8 @@ class KvWriteBatchTest {
                 key,
                 key,
                 WriteFormat.COMPACTED_KV,
-                null);
+                null,
+                MergeMode.DEFAULT);
     }
 
     private KvWriteBatch createKvWriteBatch(TableBucket tb) throws Exception {
@@ -223,6 +224,7 @@ class KvWriteBatchTest {
         return new KvWriteBatch(
                 tb.getTableId(),
                 tb.getBucket(),
+                DATA1_TABLE_INFO_PK.getNumBuckets(),
                 PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
                 DATA1_TABLE_INFO_PK.getSchemaId(),
                 KvFormat.COMPACTED,
@@ -230,6 +232,8 @@ class KvWriteBatchTest {
                 outputView,
                 null,
                 MergeMode.DEFAULT,
+                false,
+                false,
                 System.currentTimeMillis());
     }
 
@@ -319,6 +323,7 @@ class KvWriteBatchTest {
         return new KvWriteBatch(
                 tb.getTableId(),
                 tb.getBucket(),
+                DATA1_TABLE_INFO_PK.getNumBuckets(),
                 PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
                 DATA1_TABLE_INFO_PK.getSchemaId(),
                 KvFormat.COMPACTED,
@@ -326,6 +331,8 @@ class KvWriteBatchTest {
                 outputView,
                 null,
                 mergeMode,
+                false,
+                false,
                 System.currentTimeMillis());
     }
 

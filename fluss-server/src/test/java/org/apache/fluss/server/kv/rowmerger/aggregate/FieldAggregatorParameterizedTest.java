@@ -29,15 +29,26 @@ import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.server.kv.rowmerger.AggregateRowMerger;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldHllSketchAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldKllDoubleSketchAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastNonNullValueAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldLastValueAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldProductAgg;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldSumAgg;
 import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeChecks;
 import org.apache.fluss.types.DataTypes;
 
+import org.apache.datasketches.hll.HllSketch;
+import org.apache.datasketches.kll.KllDoublesSketch;
+import org.apache.datasketches.memory.Memory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
@@ -52,6 +63,8 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /** Parameterized tests for all aggregation functions with different data types. */
 class FieldAggregatorParameterizedTest {
@@ -190,6 +203,60 @@ class FieldAggregatorParameterizedTest {
                         Decimal.fromBigDecimal(new BigDecimal("2.50"), 10, 2),
                         Decimal.fromBigDecimal(new BigDecimal("4.00"), 10, 2),
                         Decimal.fromBigDecimal(new BigDecimal("10.00"), 10, 2)));
+    }
+
+    // ===================================================================================
+    // Product Retraction Tests
+    // ===================================================================================
+
+    @ParameterizedTest
+    @MethodSource("productRetractData")
+    void testProductRetract(DataType type, Object accumulator, Object input, Object expected) {
+        assertRetractResult(new FieldProductAgg(type).retract(accumulator, input), expected);
+    }
+
+    static Stream<Arguments> productRetractData() {
+        return Stream.of(
+                Arguments.of(DataTypes.TINYINT(), (byte) 12, (byte) 3, (byte) 4),
+                Arguments.of(DataTypes.SMALLINT(), (short) 120, (short) 3, (short) 40),
+                Arguments.of(DataTypes.INT(), 13, 3, 4),
+                Arguments.of(DataTypes.BIGINT(), -13L, 3L, -4L),
+                Arguments.of(DataTypes.FLOAT(), 10.0f, 4.0f, 2.5f),
+                Arguments.of(DataTypes.DOUBLE(), 10.0, 4.0, 2.5),
+                Arguments.of(
+                        DataTypes.DECIMAL(10, 2),
+                        decimal("10.00"),
+                        decimal("4.00"),
+                        decimal("2.50")),
+                Arguments.of(
+                        DataTypes.DECIMAL(3, 1),
+                        Decimal.fromBigDecimal(new BigDecimal("99.9"), 3, 1),
+                        Decimal.fromBigDecimal(new BigDecimal("0.1"), 3, 1),
+                        null),
+                Arguments.of(DataTypes.INT(), null, 0, null),
+                Arguments.of(DataTypes.INT(), 12, null, 12),
+                Arguments.of(DataTypes.TINYINT(), Byte.MIN_VALUE, (byte) -1, Byte.MIN_VALUE),
+                Arguments.of(DataTypes.SMALLINT(), Short.MIN_VALUE, (short) -1, Short.MIN_VALUE),
+                Arguments.of(DataTypes.INT(), Integer.MIN_VALUE, -1, Integer.MIN_VALUE),
+                Arguments.of(DataTypes.BIGINT(), Long.MIN_VALUE, -1L, Long.MIN_VALUE),
+                Arguments.of(DataTypes.FLOAT(), 1.0f, 0.0f, Float.POSITIVE_INFINITY),
+                Arguments.of(DataTypes.DOUBLE(), 0.0, 0.0, Double.NaN));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"3.00", "0.00"})
+    void testProductRetractDecimalDivisionFailures(String divisor) {
+        assertThatThrownBy(
+                        () ->
+                                new FieldProductAgg(DataTypes.DECIMAL(10, 2))
+                                        .retract(decimal("1.00"), decimal(divisor)))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    void testProductRetractIntegerDivisionByZero() {
+        assertThatThrownBy(() -> new FieldProductAgg(DataTypes.INT()).retract(12, 0))
+                .isInstanceOf(ArithmeticException.class);
     }
 
     // ===================================================================================
@@ -786,6 +853,228 @@ class FieldAggregatorParameterizedTest {
         assertThat(merged.row.getBinary(1, expectedBytes.length)).isEqualTo(expectedBytes);
     }
 
+    @Test
+    void testHllSketchAggregation() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.BYTES(), AggFunctions.HLL_SKETCH())
+                        .primaryKey("id")
+                        .build();
+
+        TableConfig tableConfig = new TableConfig(new Configuration());
+        AggregateRowMerger merger = createMerger(schema, tableConfig);
+
+        HllSketch sketch1 = new HllSketch(12);
+        sketch1.update(1L);
+        sketch1.update(2L);
+        HllSketch sketch2 = new HllSketch(12);
+        sketch2.update(2L);
+        sketch2.update(3L);
+
+        BinaryRow row1 =
+                compactedRow(schema.getRowType(), new Object[] {1, sketch1.toCompactByteArray()});
+        BinaryRow row2 =
+                compactedRow(schema.getRowType(), new Object[] {1, sketch2.toCompactByteArray()});
+
+        BinaryValue merged = merger.merge(toBinaryValue(row1), toBinaryValue(row2));
+
+        HllSketch mergedSketch = HllSketch.heapify(merged.row.getBytes(1));
+        assertThat(mergedSketch.getEstimate()).isCloseTo(3.0, within(0.01));
+    }
+
+    @Test
+    void testHllSketchAggregationWithNull() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.BYTES(), AggFunctions.HLL_SKETCH())
+                        .primaryKey("id")
+                        .build();
+
+        TableConfig tableConfig = new TableConfig(new Configuration());
+        AggregateRowMerger merger = createMerger(schema, tableConfig);
+
+        HllSketch sketch = new HllSketch(12);
+        sketch.update(42L);
+        byte[] sketchBytes = sketch.toCompactByteArray();
+
+        BinaryRow row1 = compactedRow(schema.getRowType(), new Object[] {1, sketchBytes});
+        BinaryRow row2 = compactedRow(schema.getRowType(), new Object[] {1, null});
+
+        BinaryValue merged = merger.merge(toBinaryValue(row1), toBinaryValue(row2));
+
+        assertThat(merged.row.getBytes(1)).isEqualTo(sketchBytes);
+    }
+
+    @Test
+    void testHllSketchAggregationWithInvalidPayload() {
+        FieldHllSketchAgg aggregator = new FieldHllSketchAgg(DataTypes.BYTES());
+
+        HllSketch sketch = new HllSketch(12);
+        sketch.update(1L);
+
+        assertThatThrownBy(() -> aggregator.agg(sketch.toCompactByteArray(), new byte[] {1, 2, 3}))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Unable to deserialize or merge HLL sketch bytes");
+    }
+
+    @Test
+    void testKllDoubleSketchAggregation() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.BYTES(), AggFunctions.KLL_DOUBLE_SKETCH())
+                        .primaryKey("id")
+                        .build();
+
+        TableConfig tableConfig = new TableConfig(new Configuration());
+        AggregateRowMerger merger = createMerger(schema, tableConfig);
+
+        KllDoublesSketch sketch1 = KllDoublesSketch.newHeapInstance();
+        sketch1.update(1.0);
+        sketch1.update(2.0);
+        KllDoublesSketch sketch2 = KllDoublesSketch.newHeapInstance();
+        sketch2.update(3.0);
+        sketch2.update(4.0);
+
+        BinaryRow row1 = compactedRow(schema.getRowType(), new Object[] {1, sketch1.toByteArray()});
+        BinaryRow row2 = compactedRow(schema.getRowType(), new Object[] {1, sketch2.toByteArray()});
+
+        BinaryValue merged = merger.merge(toBinaryValue(row1), toBinaryValue(row2));
+
+        KllDoublesSketch mergedSketch =
+                KllDoublesSketch.heapify(Memory.wrap(merged.row.getBytes(1)));
+        assertThat(mergedSketch.getN()).isEqualTo(4);
+        assertThat(mergedSketch.getMinItem()).isEqualTo(1.0);
+        assertThat(mergedSketch.getMaxItem()).isEqualTo(4.0);
+        assertThat(mergedSketch.getQuantile(0.5)).isBetween(2.0, 3.0);
+    }
+
+    @Test
+    void testKllDoubleSketchAggregationWithNull() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("value", DataTypes.BYTES(), AggFunctions.KLL_DOUBLE_SKETCH())
+                        .primaryKey("id")
+                        .build();
+
+        TableConfig tableConfig = new TableConfig(new Configuration());
+        AggregateRowMerger merger = createMerger(schema, tableConfig);
+
+        KllDoublesSketch sketch = KllDoublesSketch.newHeapInstance();
+        sketch.update(42.0);
+        byte[] sketchBytes = sketch.toByteArray();
+
+        BinaryRow row1 = compactedRow(schema.getRowType(), new Object[] {1, sketchBytes});
+        BinaryRow row2 = compactedRow(schema.getRowType(), new Object[] {1, null});
+
+        BinaryValue merged = merger.merge(toBinaryValue(row1), toBinaryValue(row2));
+
+        assertThat(merged.row.getBytes(1)).isEqualTo(sketchBytes);
+    }
+
+    @Test
+    void testKllDoubleSketchAggregationWithInvalidPayload() {
+        FieldKllDoubleSketchAgg aggregator = new FieldKllDoubleSketchAgg(DataTypes.BYTES());
+
+        KllDoublesSketch sketch = KllDoublesSketch.newHeapInstance();
+        sketch.update(1.0);
+
+        assertThatThrownBy(() -> aggregator.agg(sketch.toByteArray(), new byte[] {1, 2, 3}))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Unable to deserialize or merge KLL double sketch bytes");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 10000})
+    void testKllDoubleSketchReadOnlyInput(int inputSize) {
+        FieldKllDoubleSketchAgg aggregator = new FieldKllDoubleSketchAgg(DataTypes.BYTES());
+        KllDoublesSketch accumulator = KllDoublesSketch.newHeapInstance(200);
+        accumulator.update(-1.0);
+        KllDoublesSketch input = KllDoublesSketch.newHeapInstance(100);
+        for (int i = 0; i < inputSize; i++) {
+            input.update((double) i);
+        }
+        byte[] accumulatorBytes = accumulator.toByteArray();
+        byte[] inputBytes = input.toByteArray();
+        byte[] originalAccumulator = accumulatorBytes.clone();
+        byte[] originalInput = inputBytes.clone();
+
+        byte[] resultBytes = (byte[]) aggregator.agg(accumulatorBytes, inputBytes);
+        KllDoublesSketch result = KllDoublesSketch.heapify(Memory.wrap(resultBytes));
+
+        assertThat(result.getN()).isEqualTo(inputSize + 1L);
+        assertThat(result.getMinItem()).isEqualTo(-1.0);
+        assertThat(result.getMaxItem()).isEqualTo(inputSize == 0 ? -1.0 : inputSize - 1.0);
+        assertThat(accumulatorBytes).isEqualTo(originalAccumulator);
+        assertThat(inputBytes).isEqualTo(originalInput);
+    }
+
+    @ParameterizedTest
+    @MethodSource("sumRetractions")
+    void testSumRetract(DataType type, Object stored, Object contribution, Object expected) {
+        assertRetractResult(new FieldSumAgg(type).retract(stored, contribution), expected);
+    }
+
+    private static Stream<Arguments> sumRetractions() {
+        DataType decimal = DataTypes.DECIMAL(10, 2);
+        DataType compactDecimal = DataTypes.DECIMAL(5, 2);
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("999999999999999999.99"), 20, 2);
+        Decimal min = Decimal.fromBigDecimal(new BigDecimal("-999999999999999999.99"), 20, 2);
+        Decimal compactPos = Decimal.fromBigDecimal(new BigDecimal("950.00"), 5, 2);
+        Decimal compactNeg = Decimal.fromBigDecimal(new BigDecimal("-950.00"), 5, 2);
+        Decimal compactDeltaPos = Decimal.fromBigDecimal(new BigDecimal("100.00"), 5, 2);
+        Decimal compactDeltaNeg = Decimal.fromBigDecimal(new BigDecimal("-100.00"), 5, 2);
+        Decimal compactBoundaryAcc = Decimal.fromBigDecimal(new BigDecimal("900.00"), 5, 2);
+        Decimal compactBoundaryDelta = Decimal.fromBigDecimal(new BigDecimal("-99.99"), 5, 2);
+        Decimal compactBoundaryExpected = Decimal.fromBigDecimal(new BigDecimal("999.99"), 5, 2);
+        return Stream.of(
+                Arguments.of(DataTypes.TINYINT(), Byte.MIN_VALUE, (byte) 1, Byte.MAX_VALUE),
+                Arguments.of(DataTypes.SMALLINT(), Short.MAX_VALUE, (short) -1, Short.MIN_VALUE),
+                Arguments.of(DataTypes.INT(), Integer.MIN_VALUE, 1, Integer.MAX_VALUE),
+                Arguments.of(DataTypes.INT(), null, Integer.MIN_VALUE, Integer.MIN_VALUE),
+                Arguments.of(DataTypes.BIGINT(), Long.MAX_VALUE, -1L, Long.MIN_VALUE),
+                Arguments.of(
+                        DataTypes.FLOAT(),
+                        -Float.MAX_VALUE,
+                        Float.MAX_VALUE,
+                        Float.NEGATIVE_INFINITY),
+                Arguments.of(DataTypes.DOUBLE(), 10.5, 2.0, 8.5),
+                Arguments.of(decimal, decimal("301.25"), decimal("100.50"), decimal("200.75")),
+                Arguments.of(compactDecimal, compactPos, compactDeltaNeg, null),
+                Arguments.of(compactDecimal, compactNeg, compactDeltaPos, null),
+                Arguments.of(
+                        compactDecimal,
+                        compactBoundaryAcc,
+                        compactBoundaryDelta,
+                        compactBoundaryExpected),
+                Arguments.of(DataTypes.DECIMAL(20, 2), max, min, null),
+                Arguments.of(DataTypes.TINYINT(), null, (byte) 10, (byte) -10),
+                Arguments.of(DataTypes.SMALLINT(), null, (short) 10, (short) -10),
+                Arguments.of(DataTypes.FLOAT(), null, 10.0f, -10.0f),
+                Arguments.of(DataTypes.DOUBLE(), null, 10.0, -10.0),
+                Arguments.of(decimal, null, decimal("10.00"), decimal("-10.00")),
+                Arguments.of(DataTypes.BIGINT(), 10L, null, 10L),
+                Arguments.of(DataTypes.BIGINT(), null, null, null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLastValueRetractClearsExceptWhenIgnoringNull(boolean ignoreNull) {
+        FieldAggregator aggregator =
+                ignoreNull
+                        ? new FieldLastNonNullValueAgg(DataTypes.INT())
+                        : new FieldLastValueAgg(DataTypes.INT());
+        assertThat(aggregator.retract(10, 5)).isNull();
+        assertThat(aggregator.retract(10, null)).isEqualTo(ignoreNull ? 10 : null);
+    }
+
+    private static Decimal decimal(String number) {
+        return Decimal.fromBigDecimal(new BigDecimal(number), 10, 2);
+    }
+
     // ===================================================================================
     // Helper Methods
     // ===================================================================================
@@ -797,6 +1086,16 @@ class FieldAggregatorParameterizedTest {
                 new AggregateRowMerger(tableConfig, tableConfig.getKvFormat(), schemaGetter);
         merger.configureTargetColumns(null, (short) 1, schema);
         return merger;
+    }
+
+    private static void assertRetractResult(Object result, Object expected) {
+        if (expected instanceof Decimal) {
+            assertThat(result).isInstanceOf(Decimal.class);
+            assertThat(((Decimal) result).toBigDecimal())
+                    .isEqualByComparingTo(((Decimal) expected).toBigDecimal());
+        } else {
+            assertThat(result).isEqualTo(expected);
+        }
     }
 
     private void assertAggregatedValue(BinaryRow row, int pos, DataType dataType, Object expected) {

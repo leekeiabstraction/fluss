@@ -17,12 +17,19 @@
 
 package org.apache.fluss.flink.source.reader;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.write.HashBucketAssigner;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.source.metrics.FlinkSourceReaderMetrics;
 import org.apache.fluss.flink.source.split.HybridSnapshotLogSplit;
@@ -30,25 +37,39 @@ import org.apache.fluss.flink.source.split.KvBatchSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericArray;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
+import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.InstantiationUtils;
 
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsChange;
+import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.testutils.MetricListener;
+import org.apache.flink.runtime.metrics.MetricNames;
 import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
 import org.apache.flink.table.api.ValidationException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -56,21 +77,354 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
 import static org.apache.fluss.flink.source.testutils.RecordAndPosAssert.assertThatRecordAndPos;
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Unit tests for {@link FlinkSourceSplitReader}. */
 class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testVariantFieldProjection(boolean shredding) throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "variant_projection");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VARIANT())
+                        .build();
+        long tableId =
+                createTable(
+                        path, TableDescriptor.builder().schema(schema).distributedBy(1).build());
+        Configuration conf = new Configuration(clientConf);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, shredding);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 1);
+        List<Variant> values =
+                Arrays.asList(
+                        Variant.fromJson("{\"x\":1,\"unused\":10}"),
+                        Variant.fromJson("{\"x\":2,\"unused\":20}"),
+                        Variant.fromJson("{\"x\":null}"),
+                        Variant.fromJson("{}"),
+                        null,
+                        Variant.fromJson("[1]"),
+                        Variant.fromJson("{\"x\":\"changed\"}"));
+        try (Connection writerConnection = ConnectionFactory.createConnection(conf);
+                Table table = writerConnection.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int i = 0; i < values.size(); i++) {
+                writer.append(row(i, values.get(i)));
+                // Closing a batch makes the inferred layout available to the next one.
+                writer.flush();
+            }
+        }
+        ScanProjection[] selections = {
+            ScanProjection.variantField("payload", "x"), ScanProjection.column("id")
+        };
+        selections =
+                InstantiationUtils.deserializeObject(
+                        InstantiationUtils.serializeObject(selections),
+                        getClass().getClassLoader());
+        RowType outputType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("x_alias", DataTypes.VARIANT()),
+                        DataTypes.FIELD("id_alias", DataTypes.INT()));
+        LogSplit split = new LogSplit(new TableBucket(tableId, 0), null, 0L, (long) values.size());
+        List<String> actual = new ArrayList<>();
+        try (FlinkSourceSplitReader reader =
+                new FlinkSourceSplitReader(
+                        conf,
+                        path,
+                        ReadMode.HIGH_WATERMARK,
+                        outputType,
+                        null,
+                        selections,
+                        null,
+                        null,
+                        createMockSourceReaderMetrics())) {
+            reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        RecordsWithSplitIds<RecordAndPos> records = reader.fetch();
+                        try {
+                            while (records.nextSplit() != null) {
+                                RecordAndPos record;
+                                while ((record = records.nextRecordFromSplit()) != null) {
+                                    InternalRow value = record.record().getRow();
+                                    actual.add(
+                                            value.getInt(1)
+                                                    + ":"
+                                                    + (value.isNullAt(0)
+                                                            ? "SQL_NULL"
+                                                            : value.getVariant(0).toJson()));
+                                }
+                            }
+                            assertThat(records.finishedSplits()).contains(split.splitId());
+                        } finally {
+                            records.recycle();
+                        }
+                    });
+        }
+        assertThat(actual)
+                .containsExactly(
+                        "0:1",
+                        "1:2",
+                        "2:null",
+                        "3:SQL_NULL",
+                        "4:SQL_NULL",
+                        "5:SQL_NULL",
+                        "6:\"changed\"");
+    }
+
+    @Test
+    void testVariantProjectionSchemaValidation() {
+        ScanProjection[] selections = {
+            ScanProjection.variantField("payload", "x"), ScanProjection.column("id")
+        };
+        RowType output =
+                DataTypes.ROW(
+                        DataTypes.FIELD("x_alias", DataTypes.VARIANT()),
+                        DataTypes.FIELD("id_alias", DataTypes.INT()));
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("Missing projected column");
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("payload", DataTypes.STRING()),
+                                                DataTypes.FIELD("id", DataTypes.INT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("no longer VARIANT");
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("payload", DataTypes.VARIANT()),
+                                                DataTypes.FIELD("id", DataTypes.BIGINT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("type changed");
+    }
+
+    @Test
+    void testFilterUnchangedUpdates() {
+        List<ScanRecord> records =
+                Arrays.asList(
+                        new ScanRecord(0, 100, ChangeType.INSERT, row(1, "v1")),
+                        new ScanRecord(1, 100, ChangeType.UPDATE_BEFORE, row(1, "v1")),
+                        new ScanRecord(2, 100, ChangeType.UPDATE_AFTER, row(1, "v1")),
+                        new ScanRecord(3, 100, ChangeType.UPDATE_BEFORE, row(1, "v1")),
+                        new ScanRecord(4, 100, ChangeType.UPDATE_AFTER, row(1, null)),
+                        new ScanRecord(5, 100, ChangeType.DELETE, row(1, null)),
+                        new ScanRecord(6, 100, ChangeType.UPDATE_BEFORE, row(2, null)),
+                        new ScanRecord(7, 100, ChangeType.UPDATE_AFTER, row(2, null)));
+        List<RecordAndPos> actual = new ArrayList<>();
+        try (CloseableIterator<RecordAndPos> iterator =
+                FlinkSourceSplitReader.toRecordAndPos(
+                        records,
+                        Long.MAX_VALUE,
+                        ProjectedRowEquality.create(
+                                RowType.of(DataTypes.INT(), DataTypes.STRING())))) {
+            iterator.forEachRemaining(actual::add);
+        }
+        assertThat(actual)
+                .containsExactly(
+                        new RecordAndPos(records.get(0)),
+                        RecordAndPos.filteredUpdate(records.get(2)),
+                        new RecordAndPos(records.get(3)),
+                        new RecordAndPos(records.get(4)),
+                        new RecordAndPos(records.get(5)),
+                        RecordAndPos.filteredUpdate(records.get(7)));
+
+        actual.clear();
+        try (CloseableIterator<RecordAndPos> iterator =
+                FlinkSourceSplitReader.toRecordAndPos(records, Long.MAX_VALUE, null)) {
+            iterator.forEachRemaining(actual::add);
+        }
+        assertThat(actual).allMatch(record -> !record.skipEmission());
+        assertThat(actual).extracting(RecordAndPos::record).containsExactlyElementsOf(records);
+    }
+
+    @Test
+    void testDoNotFilterIncompleteUpdates() {
+        ScanRecord before = new ScanRecord(0, 100, ChangeType.UPDATE_BEFORE, row(1));
+        ScanRecord after = new ScanRecord(1, 100, ChangeType.UPDATE_AFTER, row(1));
+        ScanRecord nonConsecutiveAfter = new ScanRecord(2, 100, ChangeType.UPDATE_AFTER, row(1));
+        for (List<ScanRecord> records :
+                Arrays.asList(
+                        Collections.singletonList(before),
+                        Collections.singletonList(after),
+                        Arrays.asList(before, nonConsecutiveAfter))) {
+            List<RecordAndPos> actual = new ArrayList<>();
+            try (CloseableIterator<RecordAndPos> iterator =
+                    FlinkSourceSplitReader.toRecordAndPos(
+                            records,
+                            Long.MAX_VALUE,
+                            ProjectedRowEquality.create(RowType.of(DataTypes.INT())))) {
+                iterator.forEachRemaining(actual::add);
+            }
+            assertThat(actual).allMatch(record -> !record.skipEmission());
+            assertThat(actual).extracting(RecordAndPos::record).containsExactlyElementsOf(records);
+        }
+
+        TableBucket bucket = new TableBucket(1, 0);
+        FlinkRecordsWithSplitIds splitRecords =
+                new FlinkRecordsWithSplitIds(
+                        "split",
+                        bucket,
+                        FlinkSourceSplitReader.toRecordAndPos(
+                                Arrays.asList(before, after),
+                                1,
+                                ProjectedRowEquality.create(RowType.of(DataTypes.INT()))));
+        splitRecords.setTableBucketStoppingOffset(bucket, 1);
+        assertThat(splitRecords.nextSplit()).isEqualTo("split");
+        assertThat(splitRecords.nextRecordFromSplit()).isEqualTo(new RecordAndPos(before));
+        assertThat(splitRecords.nextRecordFromSplit()).isNull();
+        splitRecords.recycle();
+    }
+
+    @Test
+    void testFilterUnchangedNestedValues() {
+        RowType projectedType =
+                RowType.of(
+                        DataTypes.BYTES(),
+                        DataTypes.ARRAY(DataTypes.INT()),
+                        DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()),
+                        RowType.of(DataTypes.INT(), DataTypes.INT()));
+        List<ScanRecord> records =
+                Arrays.asList(
+                        new ScanRecord(
+                                0,
+                                100,
+                                ChangeType.UPDATE_BEFORE,
+                                row(
+                                        new byte[] {1, 2},
+                                        new GenericArray(new int[] {3, 4}),
+                                        GenericMap.of(
+                                                BinaryString.fromString("key"), new byte[] {5}),
+                                        row(6, null))),
+                        new ScanRecord(
+                                1,
+                                100,
+                                ChangeType.UPDATE_AFTER,
+                                row(
+                                        new byte[] {1, 2},
+                                        new GenericArray(new int[] {3, 4}),
+                                        GenericMap.of(
+                                                BinaryString.fromString("key"), new byte[] {5}),
+                                        row(6, null))));
+        try (CloseableIterator<RecordAndPos> iterator =
+                FlinkSourceSplitReader.toRecordAndPos(
+                        records, Long.MAX_VALUE, ProjectedRowEquality.create(projectedType))) {
+            assertThat(iterator.next()).isEqualTo(RecordAndPos.filteredUpdate(records.get(1)));
+            assertThat(iterator.hasNext()).isFalse();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 0", "false, 2", "false, 3", "true, 0", "true, 2", "true, 3"})
+    void testFilterUnchangedUpdatesFromConfiguration(boolean enabled, int projectedColumnCount)
+            throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "configured_projected_updates");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("age", DataTypes.INT())
+                        .primaryKey("id")
+                        .build();
+        long tableId =
+                createTable(
+                        tablePath,
+                        TableDescriptor.builder().schema(schema).distributedBy(1).build());
+        writeRows(
+                conn,
+                tablePath,
+                Arrays.asList(row(1, "v1", 10), row(1, "v1", 20), row(1, "v1", 20)),
+                false);
+        Configuration sourceConf = new Configuration(clientConf);
+        sourceConf.setBoolean(SCAN_FILTER_UNCHANGED_ROW_ENABLED.key(), enabled);
+        int[] projectedFields =
+                projectedColumnCount == 0
+                        ? null
+                        : Arrays.copyOf(new int[] {0, 1, 2}, projectedColumnCount);
+        RowType sourceOutputType =
+                projectedFields == null
+                        ? schema.getRowType()
+                        : schema.getRowType().project(projectedFields);
+        LogSplit split = new LogSplit(new TableBucket(tableId, 0), null, 0L, 5L);
+        List<RecordAndPos> actual = new ArrayList<>();
+        try (FlinkSourceSplitReader splitReader =
+                new FlinkSourceSplitReader(
+                        sourceConf,
+                        tablePath,
+                        ReadMode.HIGH_WATERMARK,
+                        sourceOutputType,
+                        projectedFields,
+                        null,
+                        null,
+                        null,
+                        createMockSourceReaderMetrics())) {
+            splitReader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        RecordsWithSplitIds<RecordAndPos> records = splitReader.fetch();
+                        try {
+                            while (records.nextSplit() != null) {
+                                RecordAndPos record;
+                                while ((record = records.nextRecordFromSplit()) != null) {
+                                    actual.add(record);
+                                }
+                            }
+                            assertThat(records.finishedSplits()).contains(split.splitId());
+                        } finally {
+                            records.recycle();
+                        }
+                    });
+        }
+        if (enabled && projectedColumnCount == 2) {
+            assertThat(actual)
+                    .extracting(RecordAndPos::skipEmission)
+                    .containsExactly(false, true, true);
+            assertThat(actual)
+                    .extracting(record -> record.record().logOffset())
+                    .containsExactly(0L, 2L, 4L);
+        } else if (enabled) {
+            assertThat(actual)
+                    .extracting(RecordAndPos::skipEmission)
+                    .containsExactly(false, false, false, true);
+            assertThat(actual)
+                    .extracting(record -> record.record().logOffset())
+                    .containsExactly(0L, 1L, 2L, 4L);
+        } else {
+            assertThat(actual).hasSize(5).allMatch(record -> !record.skipEmission());
+            assertThat(actual)
+                    .extracting(record -> record.record().logOffset())
+                    .containsExactly(0L, 1L, 2L, 3L, 4L);
+        }
+    }
+
     @Test
     void testSanityCheck() throws Exception {
-        TablePath tablePath1 = TablePath.of(DEFAULT_DB, "test1");
+        TablePath tablePath1 = tableNames.tablePath(DEFAULT_DB, "test1");
         Schema schema1 =
                 Schema.newBuilder()
                         .primaryKey("id")
@@ -86,11 +440,13 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                 new FlinkSourceSplitReader(
                                         clientConf,
                                         tablePath1,
+                                        ReadMode.HIGH_WATERMARK,
                                         DataTypes.ROW(
                                                 DataTypes.FIELD(
                                                         "id", DataTypes.BIGINT().copy(false)),
                                                 DataTypes.FIELD("name", DataTypes.STRING())),
                                         new int[] {1, 0},
+                                        null,
                                         null,
                                         null,
                                         createMockSourceReaderMetrics()))
@@ -105,9 +461,11 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                 new FlinkSourceSplitReader(
                                         clientConf,
                                         tablePath1,
+                                        ReadMode.HIGH_WATERMARK,
                                         DataTypes.ROW(
                                                 DataTypes.FIELD("name2", DataTypes.STRING()),
                                                 DataTypes.FIELD("id", DataTypes.BIGINT())),
+                                        null,
                                         null,
                                         null,
                                         null,
@@ -119,9 +477,11 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                 new FlinkSourceSplitReader(
                         clientConf,
                         tablePath1,
+                        ReadMode.HIGH_WATERMARK,
                         DataTypes.ROW(
                                 DataTypes.FIELD("name", DataTypes.STRING()),
                                 DataTypes.FIELD("id", DataTypes.BIGINT().copy(false))),
+                        null,
                         null,
                         null,
                         null,
@@ -131,7 +491,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     @Test
     void testHandleHybridSnapshotLogSplitChangesAndFetch() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-only-snapshot-table");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-only-snapshot-table");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         try (FlinkSourceSplitReader splitReader =
                 createSplitReader(tablePath, DEFAULT_PK_TABLE_SCHEMA.getRowType())) {
@@ -165,7 +525,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     @Test
     void testTableIdChange() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-only-snapshot-table");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-only-snapshot-table");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         try (FlinkSourceSplitReader splitReader =
                 createSplitReader(tablePath, DEFAULT_PK_TABLE_SCHEMA.getRowType())) {
@@ -179,7 +539,13 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                                                     null,
                                                                     0)))))
                     .hasMessageContaining(
-                            "Table ID mismatch: expected 0, but split contains 1 for table 'test-flink-db.test-only-snapshot-table'. "
+                            "Table ID mismatch: expected "
+                                    + tableId
+                                    + ", but split contains "
+                                    + (tableId + 1)
+                                    + " for table '"
+                                    + tablePath
+                                    + "'. "
                                     + "This usually happens when a table with the same name was dropped and recreated between job runs, "
                                     + "causing metadata inconsistency. To resolve this, please restart the job **without** using "
                                     + "the previous savepoint or checkpoint.");
@@ -213,7 +579,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
         final TableDescriptor tableDescriptor =
                 TableDescriptor.builder().schema(schema).distributedBy(1).build();
-        TablePath tablePath1 = TablePath.of(DEFAULT_DB, "test-only-log-table");
+        TablePath tablePath1 = tableNames.tablePath(DEFAULT_DB, "test-only-log-table");
         long tableId = createTable(tablePath1, tableDescriptor);
 
         try (FlinkSourceSplitReader splitReader =
@@ -246,8 +612,145 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
     }
 
     @Test
+    void testPendingRecordsMetric() throws Exception {
+        int recordsPerBucket = 5;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .build();
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-pending-records-metric");
+        long tableId =
+                createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(DEFAULT_BUCKET_NUM)
+                                .build());
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        // Keep each row in a separate log batch so each fetch leaves observable lag behind.
+        appendRowsInSeparateBatches(tablePath, recordsPerBucket * DEFAULT_BUCKET_NUM);
+
+        Configuration sourceConf = new Configuration(clientConf);
+        sourceConf.setInt(ConfigOptions.CLIENT_SCANNER_LOG_MAX_POLL_RECORDS, 1);
+        sourceConf.setString(
+                ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES_FOR_BUCKET.key(), "1b");
+        MetricListener metricListener = new MetricListener();
+        FlinkSourceReaderMetrics sourceReaderMetrics =
+                new FlinkSourceReaderMetrics(
+                        InternalSourceReaderMetricGroup.mock(metricListener.getMetricGroup()));
+
+        FlinkSourceSplitReader splitReader =
+                new FlinkSourceSplitReader(
+                        sourceConf,
+                        tablePath,
+                        ReadMode.HIGH_WATERMARK,
+                        schema.getRowType(),
+                        null,
+                        null,
+                        null,
+                        null,
+                        sourceReaderMetrics);
+        boolean splitReaderClosed = false;
+        try {
+            // the metric is registered when the split reader creates the log scanner, and reports
+            // 0 before anything is fetched
+            Optional<Gauge<Long>> pendingRecords =
+                    metricListener.getGauge(MetricNames.PENDING_RECORDS);
+            assertThat(pendingRecords).isPresent();
+            assertThat((long) pendingRecords.get().getValue()).isEqualTo(0L);
+
+            LogSplit firstStreamingSplit = new LogSplit(new TableBucket(tableId, 0), null, 0L);
+            LogSplit secondStreamingSplit = new LogSplit(new TableBucket(tableId, 1), null, 0L);
+            LogSplit boundedSplit = new LogSplit(new TableBucket(tableId, 2), null, 0L, 1L);
+            List<SourceSplitBase> logSplits =
+                    Arrays.asList(firstStreamingSplit, secondStreamingSplit, boundedSplit);
+            splitReader.handleSplitsChanges(new SplitsAddition<>(logSplits));
+            // Assigned buckets have no known high watermark until their first fetch completes.
+            assertThat((long) pendingRecords.get().getValue()).isEqualTo(0L);
+
+            Map<String, Integer> fetchedRowsBySplit = new HashMap<>();
+            Set<String> finishedSplits = new HashSet<>();
+            long startTimeNanos = System.nanoTime();
+            while (fetchedRowsBySplit.getOrDefault(firstStreamingSplit.splitId(), 0)
+                            < recordsPerBucket
+                    || fetchedRowsBySplit.getOrDefault(secondStreamingSplit.splitId(), 0)
+                            < recordsPerBucket
+                    || !finishedSplits.contains(boundedSplit.splitId())) {
+                assertThat(System.nanoTime() - startTimeNanos)
+                        .as(
+                                "Timed out consuming splits: fetched rows %s, finished splits %s",
+                                fetchedRowsBySplit, finishedSplits)
+                        .isLessThan(Duration.ofMinutes(1).toNanos());
+                RecordsWithSplitIds<RecordAndPos> records = splitReader.fetch();
+                int rowsInFetch = 0;
+                String splitId = records.nextSplit();
+                while (splitId != null) {
+                    while (records.nextRecordFromSplit() != null) {
+                        rowsInFetch++;
+                        fetchedRowsBySplit.put(
+                                splitId, fetchedRowsBySplit.getOrDefault(splitId, 0) + 1);
+                    }
+                    splitId = records.nextSplit();
+                }
+                finishedSplits.addAll(records.finishedSplits());
+                records.recycle();
+
+                if (rowsInFetch > 0) {
+                    int firstStreamingFetched =
+                            fetchedRowsBySplit.getOrDefault(firstStreamingSplit.splitId(), 0);
+                    int secondStreamingFetched =
+                            fetchedRowsBySplit.getOrDefault(secondStreamingSplit.splitId(), 0);
+
+                    // The aggregate gauge sums the lag of every subscribed scanner. A bucket only
+                    // contributes a non-zero lag once its high watermark has been observed, which
+                    // happens on the fetch that returns its first record. The two streaming
+                    // buckets are polled fairly and drained one record at a time (max poll records
+                    // is 1), so they are not guaranteed to be partially consumed at the same
+                    // time; only assert the aggregate once both have reported a record and thus
+                    // both high watermarks are known.
+                    if (firstStreamingFetched > 0 && secondStreamingFetched > 0) {
+                        assertThat(firstStreamingFetched).isLessThanOrEqualTo(recordsPerBucket);
+                        assertThat(secondStreamingFetched).isLessThanOrEqualTo(recordsPerBucket);
+                        assertThat((long) pendingRecords.get().getValue())
+                                .isEqualTo(
+                                        2L * recordsPerBucket
+                                                - firstStreamingFetched
+                                                - secondStreamingFetched);
+                    }
+                }
+            }
+
+            assertThat(fetchedRowsBySplit.get(boundedSplit.splitId())).isEqualTo(1);
+            assertThat(recordsPerBucket - fetchedRowsBySplit.get(boundedSplit.splitId()))
+                    .isPositive();
+            // The bounded bucket was unassigned with records still unread, so only the two fully
+            // consumed streaming buckets contribute to the final value.
+            assertThat((long) pendingRecords.get().getValue()).isEqualTo(0L);
+
+            // Closing a scanner with unread records must remove its gauge from the aggregate.
+            appendRowsInSeparateBatches(tablePath, recordsPerBucket * DEFAULT_BUCKET_NUM);
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        RecordsWithSplitIds<RecordAndPos> records = splitReader.fetch();
+                        records.recycle();
+                        assertThat((long) pendingRecords.get().getValue()).isPositive();
+                    });
+
+            splitReaderClosed = true;
+            splitReader.close();
+            assertThat((long) pendingRecords.get().getValue()).isZero();
+        } finally {
+            if (!splitReaderClosed) {
+                splitReader.close();
+            }
+        }
+    }
+
+    @Test
     void testHandleMixSnapshotLogSplitChangesAndFetch() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-mix-snapshot-log-table");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-mix-snapshot-log-table");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
 
         try (FlinkSourceSplitReader splitReader =
@@ -311,7 +814,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     @Test
     void testHandleKvBatchSplitChangesAndFetch() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-kv-batch-split-table");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-kv-batch-split-table");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         try (FlinkSourceSplitReader splitReader =
                 createSplitReader(tablePath, DEFAULT_PK_TABLE_SCHEMA.getRowType())) {
@@ -340,7 +843,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     @Test
     void testNoSubscribedBucket() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-no-subscribe-bucket-table");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-no-subscribe-bucket-table");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -360,7 +863,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     @Test
     void testSubscribeEmptySplits() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "test-subscribe-empty-splits");
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "test-subscribe-empty-splits");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -491,7 +994,15 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     private FlinkSourceSplitReader createSplitReader(TablePath tablePath, RowType rowType) {
         return new FlinkSourceSplitReader(
-                clientConf, tablePath, rowType, null, null, null, createMockSourceReaderMetrics());
+                clientConf,
+                tablePath,
+                ReadMode.HIGH_WATERMARK,
+                rowType,
+                null,
+                null,
+                null,
+                null,
+                createMockSourceReaderMetrics());
     }
 
     private FlinkSourceReaderMetrics createMockSourceReaderMetrics() {
@@ -531,6 +1042,29 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
         return internalRows;
     }
 
+    private void appendRowsInSeparateBatches(TablePath tablePath, int rows) throws Exception {
+        try (Table table = conn.getTable(tablePath)) {
+            MetadataUpdater metadataUpdater = ((FlussConnection) conn).getMetadataUpdater();
+            // Round-robin skips unknown leaders, so a partial layout would skew the row counts.
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
+                        assertThat(
+                                        metadataUpdater
+                                                .getCluster()
+                                                .getAvailableBucketsForPhysicalTablePath(
+                                                        PhysicalTablePath.of(tablePath)))
+                                .hasSize(DEFAULT_BUCKET_NUM);
+                    });
+            AppendWriter appendWriter = table.newAppend().createWriter();
+            for (int i = 0; i < rows; i++) {
+                appendWriter.append(row(i, "v" + i));
+                appendWriter.flush();
+            }
+        }
+    }
+
     private static String toLogSplitId(TableBucket tableBucket) {
         return new LogSplit(tableBucket, null, 0L).splitId();
     }
@@ -548,8 +1082,8 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                         DEFAULT_PK_TABLE_SCHEMA.getRowType(),
                         DEFAULT_PK_TABLE_SCHEMA.getPrimaryKeyIndexes());
         byte[] key = keyEncoder.encodeKey(row);
-        HashBucketAssigner hashBucketAssigner = new HashBucketAssigner(DEFAULT_BUCKET_NUM);
-        return hashBucketAssigner.assignBucket(key);
+        HashBucketAssigner hashBucketAssigner = new HashBucketAssigner();
+        return hashBucketAssigner.assignBucket(key, DEFAULT_BUCKET_NUM);
     }
 
     private List<SourceSplitBase> getHybridSnapshotLogSplits(TablePath tablePath) throws Exception {

@@ -27,6 +27,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.server.kv.rowmerger.aggregate.factory.FieldAggregatorFactory;
 import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldAggregator;
+import org.apache.fluss.server.kv.rowmerger.aggregate.functions.FieldIgnoreRetractAgg;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
@@ -52,6 +53,7 @@ public class AggregationContext {
     final FieldAggregator[] aggregators;
     final RowEncoder rowEncoder;
     final int fieldCount;
+    private final boolean requiresAggOnFirstWrite;
 
     /**
      * Mapping from column ID to field index in this schema. This is used for schema evolution to
@@ -77,6 +79,11 @@ public class AggregationContext {
         this.aggregators = aggregators;
         this.rowEncoder = rowEncoder;
         this.fieldCount = rowType.getFieldCount();
+        boolean aggOnFirstWrite = false;
+        for (FieldAggregator aggregator : aggregators) {
+            aggOnFirstWrite |= aggregator.requiresAggOnFirstWrite();
+        }
+        this.requiresAggOnFirstWrite = aggOnFirstWrite;
 
         // Build columnId to index mapping for schema evolution support
         this.columnIdToIndex = new HashMap<>();
@@ -90,6 +97,11 @@ public class AggregationContext {
         for (int pkIndex : schema.getPrimaryKeyIndexes()) {
             primaryKeyColsBitSet.set(pkIndex);
         }
+    }
+
+    /** Whether any field must be aggregated when the first row for a key is written. */
+    public boolean requiresAggOnFirstWrite() {
+        return requiresAggOnFirstWrite;
     }
 
     public Schema getSchema() {
@@ -261,6 +273,9 @@ public class AggregationContext {
                                 type));
             }
             aggregators[i] = factory.create(fieldType, aggFunc);
+            if (aggFunc.isIgnoreRetract()) {
+                aggregators[i] = new FieldIgnoreRetractAgg(aggregators[i]);
+            }
         }
 
         return aggregators;

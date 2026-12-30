@@ -49,7 +49,7 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.log.ColumnGroupLog;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.ClusterMetadata;
@@ -317,7 +317,7 @@ class ColumnGroupReplicationTest {
         // the true log start offset is still 0
         LogTablet leaderLog = replica(1).getLogTablet();
         replica(1).truncateFullyAndStartAt(50L);
-        leaderLog.updateRemoteLogStartOffset(0L);
+        leaderLog.updateRemoteLogOffsets(0L, -1L, -1L);
         assertThat(leaderLog.localLogStartOffset()).isEqualTo(50L);
         assertThat(leaderLog.logStartOffset()).isEqualTo(0L);
         appendBase(20);
@@ -719,10 +719,15 @@ class ColumnGroupReplicationTest {
         replicaManagers
                 .get(serverId)
                 .fetchLogRecords(
-                        new FetchParams(-1, Integer.MAX_VALUE),
+                        new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                         Collections.singletonMap(
                                 tb,
-                                new FetchReqInfo(TABLE_ID, offset, Integer.MAX_VALUE, projection)),
+                                new FetchReqInfo(
+                                        TABLE_ID,
+                                        offset,
+                                        Integer.MAX_VALUE,
+                                        projection,
+                                        Collections.emptyMap())),
                         null,
                         future::complete);
         FetchLogResultForBucket result = future.get(30, TimeUnit.SECONDS).get(tb);

@@ -18,6 +18,7 @@
 use crate::error::Error::IllegalArgument;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 
 /// Data type for Fluss table.
@@ -43,6 +44,7 @@ pub enum DataType {
     Array(ArrayType),
     Map(MapType),
     Row(RowType),
+    Variant(VariantType),
 }
 
 impl DataType {
@@ -67,6 +69,48 @@ impl DataType {
             DataType::Map(v) => v.nullable,
             DataType::Row(v) => v.nullable,
             DataType::Bytes(v) => v.nullable,
+            DataType::Variant(v) => v.nullable,
+        }
+    }
+
+    /// Validates the names of fields in every nested [`RowType`].
+    ///
+    /// Returns an error if a row contains a blank field name or duplicate field names.
+    pub fn validate_row_field_names(&self) -> Result<()> {
+        match self {
+            DataType::Array(array) => array.get_element_type().validate_row_field_names(),
+            DataType::Map(map) => {
+                map.key_type().validate_row_field_names()?;
+                map.value_type().validate_row_field_names()
+            }
+            DataType::Row(row) => {
+                let mut seen = HashSet::with_capacity(row.fields().len());
+                let mut duplicates = HashSet::new();
+                for field in row.fields() {
+                    if field.name().trim().is_empty() {
+                        return Err(IllegalArgument {
+                            message:
+                                "Field names must contain at least one non-whitespace character."
+                                    .to_string(),
+                        });
+                    }
+                    if !seen.insert(field.name()) {
+                        duplicates.insert(field.name());
+                    }
+                }
+                if !duplicates.is_empty() {
+                    return Err(IllegalArgument {
+                        message: format!(
+                            "Field names must be unique. Found duplicates: {duplicates:?}"
+                        ),
+                    });
+                }
+                for field in row.fields() {
+                    field.data_type().validate_row_field_names()?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -91,6 +135,7 @@ impl DataType {
             DataType::Map(v) => DataType::Map(v.as_non_nullable()),
             DataType::Row(v) => DataType::Row(v.as_non_nullable()),
             DataType::Bytes(v) => DataType::Bytes(v.as_non_nullable()),
+            DataType::Variant(v) => DataType::Variant(v.as_non_nullable()),
         }
     }
 
@@ -109,6 +154,7 @@ impl DataType {
             DataType::Date(_) => matches!(other, DataType::Date(_)),
             DataType::String(_) => matches!(other, DataType::String(_)),
             DataType::Bytes(_) => matches!(other, DataType::Bytes(_)),
+            DataType::Variant(_) => matches!(other, DataType::Variant(_)),
             DataType::Char(a) => {
                 matches!(other, DataType::Char(b) if a.length() == b.length())
             }
@@ -167,6 +213,7 @@ impl Display for DataType {
             DataType::Timestamp(v) => write!(f, "{v}"),
             DataType::TimestampLTz(v) => write!(f, "{v}"),
             DataType::Bytes(v) => write!(f, "{v}"),
+            DataType::Variant(v) => write!(f, "{v}"),
             DataType::Binary(v) => write!(f, "{v}"),
             DataType::Array(v) => write!(f, "{v}"),
             DataType::Map(v) => write!(f, "{v}"),
@@ -834,6 +881,42 @@ impl Display for BytesType {
     }
 }
 
+/// A semi-structured value encoded using the Parquet Variant binary format.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VariantType {
+    nullable: bool,
+}
+
+impl Default for VariantType {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VariantType {
+    pub const fn new() -> Self {
+        Self::with_nullable(true)
+    }
+
+    pub const fn with_nullable(nullable: bool) -> Self {
+        Self { nullable }
+    }
+
+    pub fn as_non_nullable(&self) -> Self {
+        Self::with_nullable(false)
+    }
+}
+
+impl Display for VariantType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VARIANT")?;
+        if !self.nullable {
+            write!(f, " NOT NULL")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BinaryType {
     nullable: bool,
@@ -1104,6 +1187,11 @@ pub struct DataTypes;
 impl DataTypes {
     pub fn binary(length: usize) -> DataType {
         DataType::Binary(BinaryType::new(length))
+    }
+
+    /// A nullable Parquet VARIANT value.
+    pub const fn variant() -> DataType {
+        DataType::Variant(VariantType::new())
     }
 
     pub const fn bytes() -> DataType {
@@ -1543,6 +1631,52 @@ fn test_row_display() {
     let fields_non_null = vec![DataTypes::field("age", DataTypes::bigint())];
     let row_type_non_null = RowType::with_nullable(false, fields_non_null);
     assert_eq!(row_type_non_null.to_string(), "ROW<age BIGINT> NOT NULL");
+}
+
+#[test]
+fn test_validate_row_field_names() {
+    DataTypes::row(vec![
+        DataTypes::field("id", DataTypes::int()),
+        DataTypes::field(
+            "payload",
+            DataTypes::array(DataTypes::row(vec![DataTypes::field(
+                "value",
+                DataTypes::string(),
+            )])),
+        ),
+    ])
+    .validate_row_field_names()
+    .expect("valid ROW field names");
+
+    for (data_type, expected_message) in [
+        (
+            DataTypes::row(vec![DataTypes::field(" \t", DataTypes::int())]),
+            "Field names must contain at least one non-whitespace character.",
+        ),
+        (
+            DataTypes::row(vec![
+                DataTypes::field("id", DataTypes::int()),
+                DataTypes::field("id", DataTypes::string()),
+            ]),
+            "Field names must be unique. Found duplicates:",
+        ),
+        (
+            DataTypes::array(DataTypes::map(
+                DataTypes::string(),
+                DataTypes::row(vec![
+                    DataTypes::field("value", DataTypes::int()),
+                    DataTypes::field("value", DataTypes::bigint()),
+                ]),
+            )),
+            "Field names must be unique. Found duplicates:",
+        ),
+    ] {
+        let err = data_type.validate_row_field_names().unwrap_err();
+        assert!(
+            err.to_string().contains(expected_message),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[test]

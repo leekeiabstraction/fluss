@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.lake;
 
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.flink.lake.state.DeletionVectorAwareSourceSplitState;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
 import org.apache.fluss.flink.lake.state.LakeSnapshotSplitState;
 import org.apache.fluss.flink.source.reader.RecordAndPos;
@@ -52,12 +53,10 @@ public class LakeRecordRecordEmitter<OUT> {
                 return;
             }
 
-            // set current split index
-            lakeSnapshotAndFlussLogSplitState.setCurrentLakeSplitIndex(
-                    recordAndPos.getCurrentSplitIndex());
-
-            // set records to skip to state
+            // record is from a lake split, set the read position within it to state
             if (recordAndPos.readRecordsCount() > 0) {
+                lakeSnapshotAndFlussLogSplitState.setCurrentLakeSplitIndex(
+                        recordAndPos.getCurrentSplitIndex());
                 lakeSnapshotAndFlussLogSplitState.setRecordsToSkip(recordAndPos.readRecordsCount());
             }
 
@@ -67,6 +66,12 @@ public class LakeRecordRecordEmitter<OUT> {
                 // update the log offset
                 lakeSnapshotAndFlussLogSplitState.setNextLogOffset(scanRecord.logOffset() + 1);
             }
+            if (!recordAndPos.skipEmission()) {
+                sourceOutputFunc.accept(recordAndPos.record(), sourceOutput);
+            }
+        } else if (splitState instanceof DeletionVectorAwareSourceSplitState) {
+            ((DeletionVectorAwareSourceSplitState) splitState)
+                    .setRecordsToSkip(recordAndPos.readRecordsCount());
             sourceOutputFunc.accept(recordAndPos.record(), sourceOutput);
         } else {
             throw new UnsupportedOperationException(

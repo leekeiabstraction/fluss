@@ -17,13 +17,15 @@
 
 package org.apache.fluss.flink.tiering.source.state;
 
-import org.apache.fluss.flink.tiering.source.split.TieringLogSplit;
-import org.apache.fluss.flink.tiering.source.split.TieringSnapshotSplit;
+import org.apache.fluss.client.tiering.TieringLogSplit;
+import org.apache.fluss.client.tiering.TieringSnapshotSplit;
+import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
 import org.junit.jupiter.api.Test;
 
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Unit tests for {@link TieringSplitState} . */
@@ -37,12 +39,22 @@ class TieringSplitStateTest {
         // verify conversion between TieringSnapshotSplitState and TieringSnapshotSplit
         TieringSnapshotSplit tieringSnapshotSplit =
                 new TieringSnapshotSplit(
-                        tablePath, tableBucket, "partition1", 0L, 200L, 10, 0, 1000L);
+                        tablePath,
+                        tableBucket,
+                        "partition1",
+                        0L,
+                        200L,
+                        10,
+                        false,
+                        0,
+                        1000L,
+                        NO_LAKE_SNAPSHOT_ID);
         tieringSnapshotSplit.skipCurrentRound();
-        TieringSplitState tieringSnapshotSplitState = new TieringSplitState(tieringSnapshotSplit);
-        TieringSnapshotSplit restoredSplit =
-                (TieringSnapshotSplit) tieringSnapshotSplitState.toSourceSplit();
-        assertThat(restoredSplit).isEqualTo(tieringSnapshotSplit);
+        FlinkTieringSplit flinkSplit = new FlinkTieringSplit(tieringSnapshotSplit);
+        TieringSplitState tieringSnapshotSplitState = new TieringSplitState(flinkSplit.unwrap());
+        FlinkTieringSplit restoredFlinkSplit = tieringSnapshotSplitState.toSourceSplit();
+        TieringSnapshotSplit restoredSplit = restoredFlinkSplit.unwrap().asTieringSnapshotSplit();
+        assertThat(restoredSplit).isEqualTo(tieringSnapshotSplit).isNotSameAs(tieringSnapshotSplit);
         assertThat(restoredSplit.shouldSkipCurrentRound()).isTrue();
         assertThat(restoredSplit.getSplitIndex()).isZero();
         assertThat(restoredSplit.getTieringRoundTimestamp()).isEqualTo(1000L);
@@ -55,11 +67,23 @@ class TieringSplitStateTest {
 
         // verify conversion between TieringLogSplitState and TieringLogSplit
         TieringLogSplit tieringLogSplit =
-                new TieringLogSplit(tablePath, tableBucket, "partition1", 100L, 200L, 20, 1, 2000L);
+                new TieringLogSplit(
+                        tablePath,
+                        tableBucket,
+                        "partition1",
+                        100L,
+                        200L,
+                        20,
+                        false,
+                        1,
+                        2000L,
+                        NO_LAKE_SNAPSHOT_ID);
         tieringLogSplit.skipCurrentRound();
-        TieringSplitState tieringLogSplitState = new TieringSplitState(tieringLogSplit);
-        TieringLogSplit restoredSplit = (TieringLogSplit) tieringLogSplitState.toSourceSplit();
-        assertThat(restoredSplit).isEqualTo(tieringLogSplit);
+        FlinkTieringSplit flinkSplit = new FlinkTieringSplit(tieringLogSplit);
+        TieringSplitState tieringLogSplitState = new TieringSplitState(flinkSplit.unwrap());
+        FlinkTieringSplit restoredFlinkSplit = tieringLogSplitState.toSourceSplit();
+        TieringLogSplit restoredSplit = restoredFlinkSplit.unwrap().asTieringLogSplit();
+        assertThat(restoredSplit).isEqualTo(tieringLogSplit).isNotSameAs(tieringLogSplit);
         assertThat(restoredSplit.shouldSkipCurrentRound()).isTrue();
         assertThat(restoredSplit.getSplitIndex()).isEqualTo(1);
         assertThat(restoredSplit.getTieringRoundTimestamp()).isEqualTo(2000L);

@@ -250,7 +250,7 @@ public class ColumnGroupStitchBenchmark {
         return new DefaultCompletedFetch(
                 bucket,
                 tablePath,
-                new FetchLogResultForBucket(bucket, flatRecords, ROWS),
+                FetchLogResultForBucket.records(bucket, flatRecords, ROWS, -1L, -1L),
                 flatContext,
                 status,
                 false,
@@ -262,7 +262,7 @@ public class ColumnGroupStitchBenchmark {
         return new DefaultCompletedFetch(
                 bucket,
                 tablePath,
-                new FetchLogResultForBucket(bucket, baseRecords, ROWS),
+                FetchLogResultForBucket.records(bucket, baseRecords, ROWS, -1L, -1L),
                 baseContext,
                 status,
                 false,
@@ -276,7 +276,7 @@ public class ColumnGroupStitchBenchmark {
         return new DefaultCompletedFetch(
                 bucket,
                 tablePath,
-                new FetchLogResultForBucket(bucket, baseRecords, ROWS),
+                FetchLogResultForBucket.records(bucket, baseRecords, ROWS, -1L, -1L),
                 baseContext,
                 status,
                 false,

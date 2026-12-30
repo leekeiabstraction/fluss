@@ -27,10 +27,11 @@ use crate::rpc::api_key::ApiKey;
 use crate::rpc::api_version::ApiVersion;
 use crate::rpc::error::RpcError;
 use crate::rpc::error::RpcError::ConnectionError;
-use crate::rpc::frame::{AsyncMessageRead, AsyncMessageWrite};
+use crate::rpc::fluss_api_error::{ApiError, FlussError};
+use crate::rpc::frame::{AsyncMessageRead, AsyncMessageWrite, ReadError, WriteError};
 use crate::rpc::message::{
-    ApiVersionsRequest, REQUEST_HEADER_LENGTH, ReadType, RequestBody, RequestHeader,
-    ResponseHeader, WriteType,
+    ApiVersionsRequest, AuthenticateRequest, REQUEST_HEADER_LENGTH, ReadType, RequestBody,
+    RequestHeader, ResponseFrame, ResponseHeader, WriteType,
 };
 use crate::rpc::transport::Transport;
 use futures::future::BoxFuture;
@@ -38,20 +39,40 @@ use log::warn;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor};
+use std::marker::PhantomData;
 use std::ops::DerefMut;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufStream, WriteHalf};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::oneshot::{Sender, channel};
+use tokio::sync::Notify;
+use tokio::sync::oneshot::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{self, ClientConfig};
 
 pub type MessengerTransport = ServerConnectionInner<BufStream<Transport>>;
 
 pub type ServerConnection = Arc<MessengerTransport>;
+
+/// Whether a failed request could have reached the server. A partial write is uncertain.
+#[derive(Debug)]
+pub(crate) enum RequestFailure {
+    NotSent(Error),
+    MaybeSent(Error),
+}
+
+impl RequestFailure {
+    fn into_error(self) -> Error {
+        match self {
+            Self::NotSent(error) | Self::MaybeSent(error) => error,
+        }
+    }
+}
 
 // Matches Java's ExponentialBackoff(100ms initial, 2x multiplier, 5000ms max, 0.2 jitter).
 const AUTH_INITIAL_BACKOFF_MS: f64 = 100.0;
@@ -63,15 +84,64 @@ const AUTH_JITTER: f64 = 0.2;
 pub struct SaslConfig {
     pub username: String,
     pub password: String,
+    pub authorization_id: Option<String>,
 }
 
 impl fmt::Debug for SaslConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SaslConfig")
-            .field("username", &self.username)
+            .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
+            .field("authorization_id", &"[REDACTED]")
             .finish()
     }
+}
+
+/// How a connection authenticates after the API version check.
+#[derive(Clone, Debug)]
+enum Authentication {
+    Sasl(SaslConfig),
+    /// The server takes the identity from the client certificate of the TLS handshake.
+    MutualTls,
+}
+
+/// Returns the TLS protocol error that failed `error`, if any. The handshake reports it as an
+/// `io::Error`. An alert received after the handshake, such as the server rejecting the client
+/// certificate in TLS 1.3, fails the first read and reaches the requests through the poisoned
+/// connection.
+fn tls_error(error: &RpcError) -> Option<&rustls::Error> {
+    let io_error = match error {
+        RpcError::Poisoned(cause) => return tls_error(cause),
+        RpcError::IO(e)
+        | RpcError::ReadMessageError(ReadError::IO(e))
+        | RpcError::WriteMessageError(WriteError::IO(e)) => e,
+        _ => return None,
+    };
+    io_error.get_ref()?.downcast_ref::<rustls::Error>()
+}
+
+/// Reports a TLS protocol error during connection setup as a non-retriable
+/// `AuthenticateException`, like a rejected SASL password. A new connection does not fix a
+/// certificate the server or client rejects.
+fn tls_error_to_authentication_failure(error: Error, url: &str) -> Error {
+    let tls = match &error {
+        Error::RpcError { source, .. } => tls_error(source),
+        _ => None,
+    };
+    let Some(tls) = tls else {
+        return error;
+    };
+    let hint = match tls {
+        rustls::Error::InvalidMessage(_) => {
+            " Check that the listener is listed in security.ssl.enabled.listeners."
+        }
+        _ => "",
+    };
+    ApiError {
+        code: FlussError::AuthenticateException.code(),
+        message: format!("TLS connection to {url} failed: {tls}.{hint}"),
+    }
+    .into()
 }
 
 /// Represents the negotiated API versions between the client and a server node.
@@ -84,18 +154,28 @@ pub struct ServerApiVersions {
 }
 
 impl ServerApiVersions {
-    /// Build from the server's advertised API version list.
-    pub(crate) fn new(server_versions: &[PbApiVersion]) -> Self {
+    /// Build from the server's advertised API version list, returning an error if a relevant
+    /// protocol value cannot be represented by the client's API version types.
+    pub(crate) fn new(server_versions: &[PbApiVersion]) -> Result<Self, Error> {
+        let to_i16 = |field_name: &str, value: i32| {
+            i16::try_from(value).map_err(|source| Error::UnexpectedError {
+                message: format!(
+                    "Server advertised {field_name} value {value}, which is outside the supported i16 range"
+                ),
+                source: Some(Box::new(source)),
+            })
+        };
+
         let mut versions = HashMap::new();
         for sv in server_versions {
-            let api_key = ApiKey::from(i16::try_from(sv.api_key).unwrap());
+            let api_key = ApiKey::from(to_i16("api_key", sv.api_key)?);
             // Skip unknown API keys — the client does not support them.
             let client_range = match api_key.supported_versions() {
                 Some(range) => range,
                 None => continue,
             };
-            let server_min = i16::try_from(sv.min_version).unwrap();
-            let server_max = i16::try_from(sv.max_version).unwrap();
+            let server_min = to_i16("min_version", sv.min_version)?;
+            let server_max = to_i16("max_version", sv.max_version)?;
             let min_version = client_range.min().0.max(server_min);
             let max_version = client_range.max().0.min(server_max);
             if min_version > max_version {
@@ -115,7 +195,7 @@ impl ServerApiVersions {
                 versions.insert(api_key, Ok(ApiVersion(max_version)));
             }
         }
-        Self { versions }
+        Ok(Self { versions })
     }
 
     /// Get the negotiated (highest usable) version for a given API key.
@@ -177,88 +257,338 @@ fn validate_server_type(
     })
 }
 
+/// Identifies a cached connection by server UID, host and port.
+///
+/// Connections to different endpoints of one server may coexist: `ServerNode` carries no epoch,
+/// so the client cannot tell which endpoint is newer while callers hold different metadata
+/// snapshots. Once a metadata refresh advertises a server at another endpoint,
+/// [`RpcClient::disconnect_superseded_endpoints`] drops the connections to its old endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ConnectionKey {
+    server_uid: String,
+    host: String,
+    port: u32,
+}
+
+impl From<&ServerNode> for ConnectionKey {
+    fn from(node: &ServerNode) -> Self {
+        ConnectionKey {
+            server_uid: node.uid().to_owned(),
+            host: node.host().to_owned(),
+            port: node.port(),
+        }
+    }
+}
+
+impl fmt::Display for ConnectionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}:{}", self.server_uid, self.host, self.port)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ConnectionCache {
+    connections: HashMap<ConnectionKey, ServerConnection>,
+    /// The endpoint of each server, by UID, in the metadata last passed to
+    /// [`RpcClient::disconnect_superseded_endpoints`].
+    advertised: HashMap<String, ConnectionKey>,
+}
+
+/// Returns the endpoint at which `advertised` lists the server of `key`, if it is another one.
+fn superseding_endpoint<'a>(
+    advertised: &'a HashMap<String, ConnectionKey>,
+    key: &ConnectionKey,
+) -> Option<&'a ConnectionKey> {
+    advertised
+        .get(&key.server_uid)
+        .filter(|endpoint| *endpoint != key)
+}
+
+/// Closes and evicts the cached connections without reads or writes for at least `max_idle_time`
+/// at `now`.
+///
+/// Returns when to evict next: `max_idle_time` after `now`, for the connections cached later, or
+/// when a kept connection becomes idle, if earlier, unless that is beyond the range of the clock.
+fn evict_idle_connections(
+    cache: &RwLock<ConnectionCache>,
+    now: Instant,
+    max_idle_time: Duration,
+) -> Option<Instant> {
+    let mut evicted = Vec::new();
+    let mut next_eviction = now.checked_add(max_idle_time);
+    cache.write().connections.retain(|key, connection| {
+        if let Some(idle_time) = connection.close_if_idle(now, max_idle_time) {
+            evicted.push((key.clone(), idle_time));
+            return false;
+        }
+        if let Some(idle_at) = connection.last_activity().checked_add(max_idle_time) {
+            next_eviction = Some(next_eviction.map_or(idle_at, |next| next.min(idle_at)));
+        }
+        true
+    });
+    for (key, idle_time) in evicted {
+        log::info!("Closed the connection to {key} after {idle_time:?} without reads or writes.");
+    }
+    next_eviction
+}
+
+/// Closes each cached connection once it becomes idle, until the cache is dropped.
+async fn evict_idle_connections_until_dropped(
+    cache: Weak<RwLock<ConnectionCache>>,
+    max_idle_time: Duration,
+) {
+    while let Some(deadline) = cache
+        .upgrade()
+        .and_then(|cache| evict_idle_connections(&cache, Instant::now(), max_idle_time))
+    {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RpcClient {
-    connections: RwLock<HashMap<String, ServerConnection>>,
+    cache: Arc<RwLock<ConnectionCache>>,
     client_id: Arc<str>,
     timeout: Option<Duration>,
+    max_idle_time: Option<Duration>,
+    /// Closes idle connections, started once a connection is made.
+    idle_eviction_task: OnceLock<JoinHandle<()>>,
     max_message_size: usize,
-    sasl_config: Option<SaslConfig>,
+    tls: Option<Arc<ClientConfig>>,
+    authentication: Option<Authentication>,
 }
 
 impl RpcClient {
     pub fn new() -> Self {
         RpcClient {
-            connections: Default::default(),
+            cache: Default::default(),
             client_id: Arc::from(""),
             timeout: None,
+            max_idle_time: None,
+            idle_eviction_task: OnceLock::new(),
             max_message_size: usize::MAX,
-            sasl_config: None,
+            tls: None,
+            authentication: None,
         }
     }
 
+    /// Bounds establishing a connection, including TCP connect, TLS handshake, API negotiation
+    /// and authentication.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
 
-    pub fn with_sasl(mut self, username: String, password: String) -> Self {
-        self.sasl_config = Some(SaslConfig { username, password });
+    /// Closes cached connections without reads or writes for `max_idle_time`, like Java's
+    /// `netty.connection.max-idle-time`. As in Java, the requests still waiting on a closed
+    /// connection for a response or to be written fail with a retriable error, and later requests
+    /// open a new connection. Zero, the default, disables closing idle connections.
+    pub fn with_max_idle_time(mut self, max_idle_time: Duration) -> Self {
+        self.max_idle_time = (!max_idle_time.is_zero()).then_some(max_idle_time);
         self
     }
 
-    pub(crate) fn disconnect(&self, server_uid: &str) {
-        self.connections.write().remove(server_uid);
+    /// Authenticate with SASL/PLAIN as the supplied user.
+    pub fn with_sasl(self, username: String, password: String) -> Self {
+        self.with_sasl_and_authorization_id(username, password, None)
+    }
+
+    /// Authenticate with SASL/PLAIN and optionally act as the given authorization ID.
+    pub fn with_sasl_and_authorization_id(
+        mut self,
+        username: String,
+        password: String,
+        authorization_id: Option<String>,
+    ) -> Self {
+        self.authentication = Some(Authentication::Sasl(SaslConfig {
+            username,
+            password,
+            authorization_id,
+        }));
+        self
+    }
+
+    /// Connects over TLS with these settings.
+    pub(crate) fn with_tls(mut self, tls: Arc<ClientConfig>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Authenticates with the client certificate of the TLS handshake (`mTLS`).
+    pub(crate) fn with_mutual_tls(mut self) -> Self {
+        self.authentication = Some(Authentication::MutualTls);
+        self
+    }
+
+    /// Drops the cached connection to the endpoint of `server_node`. Requests already sent on it
+    /// still complete, since they hold their own reference to the connection.
+    pub(crate) fn disconnect_endpoint(&self, server_node: &ServerNode) {
+        self.cache
+            .write()
+            .connections
+            .remove(&ConnectionKey::from(server_node));
+    }
+
+    /// Drops the cached connections of servers that `live_nodes` advertise at another endpoint.
+    ///
+    /// A server that moved may have left its old address to another server, so the connection to
+    /// the old address must not be reused. While the latest call advertises the server at another
+    /// endpoint, [`get_connection`](Self::get_connection) does not cache connections to the old
+    /// address either, including those whose handshake is in progress during this call.
+    /// Connections of servers missing from `live_nodes` are kept until they are idle for
+    /// [`with_max_idle_time`](Self::with_max_idle_time).
+    pub(crate) fn disconnect_superseded_endpoints(&self, live_nodes: &[ServerNode]) {
+        let advertised: HashMap<String, ConnectionKey> = live_nodes
+            .iter()
+            .map(|node| (node.uid().to_owned(), ConnectionKey::from(node)))
+            .collect();
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.cache.write();
+            let cache = &mut *guard;
+            cache.advertised = advertised;
+            cache.connections.retain(
+                |key, _| match superseding_endpoint(&cache.advertised, key) {
+                    Some(endpoint) => {
+                        dropped.push((key.clone(), endpoint.clone()));
+                        false
+                    }
+                    None => true,
+                },
+            );
+        }
+        for (key, endpoint) in dropped {
+            log::info!(
+                "Dropping the connection to {key}: the server moved to {}:{}.",
+                endpoint.host,
+                endpoint.port
+            );
+        }
     }
 
     pub(crate) async fn get_connection(
         &self,
         server_node: &ServerNode,
     ) -> Result<ServerConnection, Error> {
-        let server_id = server_node.uid();
+        let key = ConnectionKey::from(server_node);
         {
-            let connections = self.connections.read();
-            if let Some(conn) = connections.get(server_id).cloned() {
+            let cache = self.cache.read();
+            if let Some(conn) = cache.connections.get(&key).cloned() {
                 if !conn.is_poisoned() {
                     return Ok(conn);
                 }
             }
         }
         let new_server = self.connect(server_node).await?;
-        {
-            let mut connections = self.connections.write();
-            if let Some(race_conn) = connections.get(server_id) {
+        let superseded = {
+            let mut cache = self.cache.write();
+            if let Some(race_conn) = cache.connections.get(&key) {
                 if !race_conn.is_poisoned() {
                     return Ok(race_conn.clone());
                 }
             }
 
-            connections.insert(server_id.to_owned(), new_server.clone());
+            // A superseded endpoint means the request was routed with metadata older than the
+            // latest refresh, which may have run during the handshake. Caching the connection
+            // would keep it past that refresh.
+            match superseding_endpoint(&cache.advertised, &key).cloned() {
+                Some(endpoint) => Some((key, endpoint)),
+                None => {
+                    cache.connections.insert(key, new_server.clone());
+                    None
+                }
+            }
+        };
+        self.start_idle_eviction();
+        if let Some((key, endpoint)) = superseded {
+            // The caller still sends its request to the endpoint it was routed to; the
+            // connection closes once it is released.
+            log::info!(
+                "Not caching the connection to {key}: the server moved to {}:{}.",
+                endpoint.host,
+                endpoint.port
+            );
         }
         Ok(new_server)
     }
 
+    fn start_idle_eviction(&self) {
+        if let Some(max_idle_time) = self.max_idle_time {
+            self.idle_eviction_task.get_or_init(|| {
+                tokio::spawn(evict_idle_connections_until_dropped(
+                    Arc::downgrade(&self.cache),
+                    max_idle_time,
+                ))
+            });
+        }
+    }
+
     async fn connect(&self, server_node: &ServerNode) -> Result<ServerConnection, Error> {
         let url = server_node.url();
-        let transport = Transport::connect(&url, self.timeout)
-            .await
-            .map_err(|error| ConnectionError(error.to_string()))?;
+        let connecting = async {
+            // A host name that is not a valid TLS server name fails every attempt, so it is
+            // reported as an illegal argument, which is not retried.
+            let tls = match &self.tls {
+                Some(tls) => {
+                    let host = server_node.host();
+                    let name = ServerName::try_from(host.to_owned()).map_err(|e| {
+                        Error::IllegalArgument {
+                            message: format!("Invalid TLS server name '{host}': {e}"),
+                        }
+                    })?;
+                    Some((tls, name))
+                }
+                None => None,
+            };
+            let transport = Transport::connect(server_node.host(), server_node.port(), tls).await?;
 
-        let messenger = ServerConnectionInner::new(
-            BufStream::new(transport),
-            self.max_message_size,
-            self.client_id.clone(),
-        );
-        let connection = ServerConnection::new(messenger);
+            let messenger = ServerConnectionInner::new(
+                BufStream::new(transport),
+                self.max_message_size,
+                self.client_id.clone(),
+            );
+            let connection = ServerConnection::new(messenger);
 
-        // Negotiate API versions (must happen before authentication).
-        Self::check_api_versions(&connection, server_node.server_type()).await?;
+            // Negotiate API versions (must happen before authentication).
+            Self::check_api_versions(&connection, server_node.server_type()).await?;
 
-        if let Some(ref sasl) = self.sasl_config {
-            Self::authenticate(&connection, &sasl.username, &sasl.password).await?;
+            match &self.authentication {
+                Some(Authentication::Sasl(sasl)) => {
+                    Self::authenticate(
+                        &connection,
+                        AuthenticateRequest::new_plain_with_authorization_id(
+                            &sasl.username,
+                            &sasl.password,
+                            sasl.authorization_id.as_deref(),
+                        ),
+                    )
+                    .await?
+                }
+                Some(Authentication::MutualTls) => {
+                    Self::authenticate(&connection, AuthenticateRequest::new_mtls()).await?
+                }
+                None => {}
+            }
+
+            Ok(connection)
+        };
+        let connecting = async {
+            connecting
+                .await
+                .map_err(|e| tls_error_to_authentication_failure(e, &url))
+        };
+        match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, connecting)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RpcError::IO(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Connection to {url} did not complete within {timeout:?}"),
+                    ))
+                    .into())
+                }),
+            None => connecting.await,
         }
-
-        Ok(connection)
     }
 
     /// Send an `ApiVersionsRequest`, validate the advertised `server_type`, and
@@ -270,27 +600,23 @@ impl RpcClient {
         let request = ApiVersionsRequest::new("fluss-rust", env!("CARGO_PKG_VERSION"));
         let response = connection.request(request).await?;
         validate_server_type(expected_server_type, response.server_type)?;
-        let api_versions = ServerApiVersions::new(&response.api_versions);
+        let api_versions = ServerApiVersions::new(&response.api_versions)?;
         *connection.api_versions.lock() = Some(api_versions);
         Ok(())
     }
 
-    /// Perform SASL/PLAIN authentication handshake.
+    /// Sends `initial_request`, and answers a server challenge.
     ///
-    /// Retries on `RetriableAuthenticateException` with exponential backoff
-    /// (matching Java's unbounded retry behaviour). Non-retriable errors
+    /// Retries on `RetriableAuthenticateException` with exponential backoff until the configured
+    /// connection establishment deadline. Non-retriable errors
     /// (wrong password, unknown user) propagate immediately as
     /// `Error::FlussAPIError` with the original error code.
     async fn authenticate(
         connection: &ServerConnection,
-        username: &str,
-        password: &str,
+        initial_request: AuthenticateRequest,
     ) -> Result<(), Error> {
-        use crate::rpc::fluss_api_error::FlussError;
-        use crate::rpc::message::AuthenticateRequest;
         use rand::Rng;
 
-        let initial_request = AuthenticateRequest::new_plain(username, password);
         let mut retry_count: u32 = 0;
 
         loop {
@@ -303,7 +629,10 @@ impl RpcClient {
                     // PLAIN mechanism never sends a challenge, but we handle it
                     // for protocol correctness matching Java's handleAuthenticateResponse.
                     if let Some(challenge) = response.challenge {
-                        let challenge_req = AuthenticateRequest::from_challenge("PLAIN", challenge);
+                        let challenge_req = AuthenticateRequest::from_challenge(
+                            &initial_request.inner_request.protocol,
+                            challenge,
+                        );
                         connection.request(challenge_req).await?;
                     }
                     return Ok(());
@@ -323,7 +652,7 @@ impl RpcClient {
                         1.0 - AUTH_JITTER + rand::rng().random::<f64>() * (2.0 * AUTH_JITTER);
                     let backoff_ms = (term * jitter_factor) as u64;
                     log::warn!(
-                        "SASL authentication retriable failure (attempt {retry_count}), \
+                        "Authentication retriable failure (attempt {retry_count}), \
                          retrying in {backoff_ms}ms: {}",
                         api_error.message
                     );
@@ -334,6 +663,35 @@ impl RpcClient {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+impl Drop for RpcClient {
+    fn drop(&mut self) {
+        if let Some(idle_eviction_task) = self.idle_eviction_task.get() {
+            idle_eviction_task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl RpcClient {
+    /// Drops the cached connections to every endpoint of the server `server_uid`. Requests
+    /// already sent on them still complete, since they hold their own reference to the connection.
+    pub(crate) fn disconnect(&self, server_uid: &str) {
+        self.cache
+            .write()
+            .connections
+            .retain(|key, _| key.server_uid != server_uid);
+    }
+
+    pub(crate) fn cached_endpoints(&self) -> std::collections::HashSet<String> {
+        self.cache
+            .read()
+            .connections
+            .keys()
+            .map(ToString::to_string)
+            .collect()
     }
 }
 
@@ -438,6 +796,37 @@ impl ConnectionState {
     }
 }
 
+/// The time of the last read or write on a connection: when a whole response frame is read, or
+/// when a request frame starts being written and when it is flushed. As in Java, whose idle
+/// handler follows the frame decoder, partially received responses do not count, so a connection
+/// receiving one response for longer than the max idle time is closed and that request fails.
+#[derive(Debug)]
+struct LastActivity {
+    origin: Instant,
+    /// Nanoseconds from `origin` to the last read or write.
+    elapsed_nanos: AtomicU64,
+}
+
+impl LastActivity {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            elapsed_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self) {
+        let elapsed_nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // The read task and the writers record concurrently, so keep the latest.
+        self.elapsed_nanos
+            .fetch_max(elapsed_nanos, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.elapsed_nanos.load(Ordering::Relaxed))
+    }
+}
+
 #[derive(Debug)]
 pub struct ServerConnectionInner<RW> {
     /// The half of the stream that we use to send data TO the broker.
@@ -455,6 +844,11 @@ pub struct ServerConnectionInner<RW> {
     /// `None` until the ApiVersions handshake completes.
     api_versions: Mutex<Option<ServerApiVersions>>,
 
+    last_activity: Arc<LastActivity>,
+
+    /// Notified when the connection is closed or dropped, to abandon a write in progress.
+    closed: Arc<Notify>,
+
     join_handle: JoinHandle<()>,
 }
 
@@ -466,16 +860,25 @@ where
         let (stream_read, stream_write) = tokio::io::split(stream);
         let state = Arc::new(Mutex::new(ConnectionState::RequestMap(HashMap::default())));
         let state_captured = Arc::clone(&state);
+        let last_activity = Arc::new(LastActivity::new());
+        let last_activity_captured = Arc::clone(&last_activity);
 
         let join_handle = tokio::spawn(async move {
             let mut stream_read = stream_read;
             loop {
                 match stream_read.read_message(max_message_size).await {
                     Ok(msg) => {
+                        last_activity_captured.record();
                         // message was read, so all subsequent errors should not poison the whole stream
                         let mut cursor = Cursor::new(msg);
-                        let header = match ResponseHeader::read(&mut cursor) {
-                            Ok(header) => header,
+                        let header = match ResponseFrame::read(&mut cursor) {
+                            Ok(ResponseFrame::Response(header)) => header,
+                            Ok(ResponseFrame::ServerFailure(error)) => {
+                                state_captured
+                                    .lock()
+                                    .poison(RpcError::ServerFailure(ApiError::from(error)));
+                                return;
+                            }
                             Err(err) => {
                                 log::warn!("Cannot read message header, ignoring message: {err:?}");
                                 continue;
@@ -524,6 +927,8 @@ where
             request_id: AtomicI32::new(0),
             state,
             api_versions: Mutex::new(None),
+            last_activity,
+            closed: Arc::new(Notify::new()),
             join_handle,
         }
     }
@@ -538,12 +943,112 @@ where
         matches!(*guard, ConnectionState::Poison(_))
     }
 
+    /// The time of the last read or write, or of the connection's creation if there was none.
+    fn last_activity(&self) -> Instant {
+        self.last_activity.get()
+    }
+
+    /// Closes the connection if it has had no reads or writes for `max_idle_time` at `now`, and
+    /// returns for how long. As in Java, the requests waiting for a response or to be written fail
+    /// with a retriable error, and those not written yet are not sent.
+    fn close_if_idle(&self, now: Instant, max_idle_time: Duration) -> Option<Duration> {
+        let mut state = self.state.lock();
+        let idle_time = now.saturating_duration_since(self.last_activity());
+        if idle_time < max_idle_time {
+            return None;
+        }
+        state.poison(RpcError::IdleConnectionClosed(idle_time));
+        drop(state);
+        self.closed.notify_waiters();
+        // The socket closes once the requests that just failed release the connection.
+        self.join_handle.abort();
+        Some(idle_time)
+    }
+
     pub(crate) async fn request<R>(&self, msg: R) -> Result<R::ResponseBody, Error>
     where
         R: RequestBody + Send + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
-        let api_version = self.resolve_api_version(R::API_KEY)?;
+        self.dispatch_request(msg)
+            .await
+            .map_err(RequestFailure::into_error)?
+            .receive()
+            .await
+    }
+
+    pub(crate) async fn request_with_send_status<R>(
+        &self,
+        msg: R,
+        write_started: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<R::ResponseBody, RequestFailure>
+    where
+        R: RequestBody + Send + WriteType<Vec<u8>>,
+        R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
+    {
+        self.dispatch_with_send_status(msg, write_started, deadline)
+            .await?
+            .receive()
+            .await
+            .map_err(RequestFailure::MaybeSent)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn with_write_lock_for_test<F: Future>(&self, request: F) -> F::Output {
+        let _guard = self.stream_write.lock().await;
+        request.await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_before_write_for_test<F: Future>(&self, request: F) -> F::Output {
+        let write_guard = self.stream_write.lock().await;
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => panic!("request completed while writes were blocked"),
+            () = async {
+                while !matches!(&*self.state.lock(), ConnectionState::RequestMap(map) if !map.is_empty()) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        self.close_if_idle(Instant::now(), Duration::ZERO).unwrap();
+        drop(write_guard);
+        request.await
+    }
+
+    /// Writes the complete request frame without waiting for the response.
+    ///
+    /// Ordered callers must serialize this phase, including connection acquisition, rather
+    /// than racing multiple dispatch futures for the socket lock. The returned handle owns
+    /// response decoding, request registration and round-trip metrics. The caller must
+    /// retain the connection until the response completes, keeping its read task alive.
+    pub(crate) async fn dispatch_request<R>(
+        &self,
+        msg: R,
+    ) -> Result<PendingResponse<R::ResponseBody>, RequestFailure>
+    where
+        R: RequestBody + Send + WriteType<Vec<u8>>,
+        R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
+    {
+        self.dispatch_with_send_status(msg, &mut false, None).await
+    }
+
+    async fn dispatch_with_send_status<R>(
+        &self,
+        msg: R,
+        write_started: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<PendingResponse<R::ResponseBody>, RequestFailure>
+    where
+        R: RequestBody + Send + WriteType<Vec<u8>>,
+        R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
+    {
+        let api_version = self
+            .resolve_api_version(R::API_KEY)
+            .map_err(RequestFailure::NotSent)?;
+        msg.check_version(api_version)
+            .map_err(RequestFailure::NotSent)?;
         let request_id = self.request_id.fetch_add(1, Ordering::SeqCst) & 0x7FFFFFFF;
         let header = RequestHeader {
             request_api_key: R::API_KEY,
@@ -556,32 +1061,124 @@ where
         // write header
         header
             .write(&mut buf)
-            .map_err(RpcError::WriteMessageError)?;
+            .map_err(|e| RequestFailure::NotSent(RpcError::WriteMessageError(e).into()))?;
         // write message body
-        msg.write(&mut buf).map_err(RpcError::WriteMessageError)?;
+        msg.write_versioned(&mut buf, api_version)
+            .map_err(|e| RequestFailure::NotSent(RpcError::WriteMessageError(e).into()))?;
 
         let (tx, rx) = channel();
 
         // to prevent stale data in inner state, ensure that we would remove the request again if we are cancelled while
         // sending the request
-        let _cleanup_on_cancel =
-            CleanupRequestStateOnCancel::new(Arc::clone(&self.state), request_id);
+        let registration = CleanupRequestStateOnCancel::new(Arc::clone(&self.state), request_id);
 
         match self.state.lock().deref_mut() {
             ConnectionState::RequestMap(map) => {
                 map.insert(request_id, ActiveRequest { channel: tx });
             }
-            ConnectionState::Poison(e) => return Err(RpcError::Poisoned(Arc::clone(e)).into()),
+            ConnectionState::Poison(e) => {
+                return Err(RequestFailure::NotSent(
+                    RpcError::Poisoned(Arc::clone(e)).into(),
+                ));
+            }
         }
 
         // count only the API message body, excluding the protocol header.
         let request_body_bytes = buf.len().saturating_sub(REQUEST_HEADER_LENGTH) as u64;
         let mut request_metrics = RequestMetricsLifecycle::begin(R::API_KEY, request_body_bytes);
 
-        self.send_message(buf)
+        self.send_message(buf, write_started, deadline)
             .await
             .inspect_err(|_| request_metrics.complete(0))?;
-        _cleanup_on_cancel.message_sent();
+        Ok(PendingResponse {
+            rx,
+            request_metrics,
+            _registration: registration,
+            api_key: R::API_KEY,
+            api_version,
+            response_type: PhantomData,
+        })
+    }
+
+    async fn send_message(
+        &self,
+        msg: Vec<u8>,
+        write_started: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<(), RequestFailure> {
+        let mut stream_write = Arc::clone(&self.stream_write).lock_owned().await;
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(RequestFailure::NotSent(
+                crate::rpc::fluss_api_error::FlussError::RequestTimeOut
+                    .to_api_error(Some("Commit deadline expired before dispatch".into()))
+                    .into(),
+            ));
+        }
+        let state = Arc::clone(&self.state);
+        let last_activity = Arc::clone(&self.last_activity);
+        let closed = Arc::clone(&self.closed);
+
+        // Once the cancellation-safe writer starts, dropping the request cannot stop the frame.
+        *write_started = true;
+        // use a wrapper so that cancellation doesn't cancel the send operation and leaves half-send messages on the wire
+        let fut = CancellationSafeFuture::new(async move {
+            // Created before the state check, so that a close after the check wakes it.
+            let closed = closed.notified();
+            match &*state.lock() {
+                ConnectionState::Poison(error) => {
+                    return Err(RequestFailure::NotSent(
+                        RpcError::Poisoned(Arc::clone(error)).into(),
+                    ));
+                }
+                // Under the state lock, so that closing for idleness either sees this write and
+                // keeps the connection, or comes first and the write is not sent.
+                ConnectionState::RequestMap(_) => last_activity.record(),
+            }
+            let write = async {
+                stream_write.write_message(&msg).await?;
+                stream_write.flush().await?;
+                last_activity.record();
+                Ok(())
+            };
+            let result = tokio::select! {
+                // A write that completes at once does not register for the close.
+                biased;
+                result = write => result,
+                // Closing poisons the connection first, so `poison` below keeps its original error.
+                () = closed => Err(ConnectionError("closed while writing".to_string())),
+            };
+            // This must live inside the cancellation-safe future: if the caller is
+            // cancelled mid-frame, a failure of its background write still poisons
+            // the connection before the write lock is released to another request.
+            result.map_err(|error| {
+                RequestFailure::MaybeSent(RpcError::Poisoned(state.lock().poison(error)).into())
+            })
+        });
+
+        fut.await
+    }
+}
+
+/// An already-dispatched request whose response may be awaited independently of later writes.
+pub(crate) struct PendingResponse<T> {
+    rx: Receiver<Result<Response, RpcError>>,
+    request_metrics: RequestMetricsLifecycle,
+    _registration: CleanupRequestStateOnCancel,
+    api_key: ApiKey,
+    api_version: ApiVersion,
+    response_type: PhantomData<fn() -> T>,
+}
+
+impl<T: ReadType<Cursor<Vec<u8>>>> PendingResponse<T> {
+    pub(crate) async fn receive(self) -> Result<T, Error> {
+        let Self {
+            rx,
+            mut request_metrics,
+            _registration,
+            api_key,
+            api_version,
+            ..
+        } = self;
         let mut response = rx
             .await
             .map_err(|e| Error::UnexpectedError {
@@ -596,13 +1193,18 @@ where
             (response.data.get_ref().len() as u64).saturating_sub(response.data.position());
         request_metrics.complete(response_bytes);
 
-        if let Some(error_response) = response.header.error_response {
+        if let Some(mut error_response) = response.header.error_response {
+            if api_key == ApiKey::Authenticate {
+                // Server messages may echo credentials; discard them before errors reach logs.
+                error_response.error_message =
+                    Some("Authentication failed (details redacted)".to_string());
+            }
             return Err(Error::FlussAPIError {
                 api_error: crate::rpc::ApiError::from(error_response),
             });
         }
 
-        let body = R::ResponseBody::read(&mut response.data).map_err(RpcError::ReadMessageError)?;
+        let body = T::read(&mut response.data).map_err(RpcError::ReadMessageError)?;
 
         let read_bytes = response.data.position();
         let message_bytes = response.data.into_inner().len() as u64;
@@ -610,42 +1212,23 @@ where
             return Err(RpcError::TooMuchData {
                 message_size: message_bytes,
                 read: read_bytes,
-                api_key: R::API_KEY,
+                api_key,
                 api_version,
             }
             .into());
         }
         Ok(body)
     }
-
-    async fn send_message(&self, msg: Vec<u8>) -> Result<(), RpcError> {
-        match self.send_message_inner(msg).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // need to poison the stream because message framing might be out-of-sync
-                let mut state = self.state.lock();
-                Err(RpcError::Poisoned(state.poison(e)))
-            }
-        }
-    }
-
-    async fn send_message_inner(&self, msg: Vec<u8>) -> Result<(), RpcError> {
-        let mut stream_write = Arc::clone(&self.stream_write).lock_owned().await;
-
-        // use a wrapper so that cancellation doesn't cancel the send operation and leaves half-send messages on the wire
-        let fut = CancellationSafeFuture::new(async move {
-            stream_write.write_message(&msg).await?;
-            stream_write.flush().await?;
-            Ok(())
-        });
-
-        fut.await
-    }
 }
 
 impl<RW> Drop for ServerConnectionInner<RW> {
     fn drop(&mut self) {
-        // todo: should remove from server_connections map?
+        // A cancelled handshake may leave a write running on an uncached connection. No caller
+        // can reuse the connection now, so release its transport instead of finishing the frame.
+        self.state
+            .lock()
+            .poison(ConnectionError("connection dropped".to_string()));
+        self.closed.notify_waiters();
         self.join_handle.abort();
     }
 }
@@ -729,37 +1312,23 @@ where
     }
 }
 
-/// Helper that ensures that a request is removed when a request is cancelled before it was actually sent out.
+/// Unregisters a cancelled request, both during dispatch and while waiting for its response.
 struct CleanupRequestStateOnCancel {
     state: Arc<Mutex<ConnectionState>>,
     request_id: i32,
-    message_sent: bool,
 }
 
 impl CleanupRequestStateOnCancel {
     /// Create new helper.
-    ///
-    /// You must call [`message_sent`](Self::message_sent) when the request was sent.
     fn new(state: Arc<Mutex<ConnectionState>>, request_id: i32) -> Self {
-        Self {
-            state,
-            request_id,
-            message_sent: false,
-        }
-    }
-
-    /// Request was sent. Do NOT clean the state any longer.
-    fn message_sent(mut self) {
-        self.message_sent = true;
+        Self { state, request_id }
     }
 }
 
 impl Drop for CleanupRequestStateOnCancel {
     fn drop(&mut self) {
-        if !self.message_sent {
-            if let ConnectionState::RequestMap(map) = self.state.lock().deref_mut() {
-                map.remove(&self.request_id);
-            }
+        if let ConnectionState::RequestMap(map) = self.state.lock().deref_mut() {
+            map.remove(&self.request_id);
         }
     }
 }
@@ -772,12 +1341,13 @@ mod tests {
     use crate::rpc::api_version::ApiVersion;
     use crate::rpc::frame::{ReadError, WriteError};
     use crate::rpc::message::{ReadType, RequestBody, WriteType};
+    use futures::FutureExt;
     use metrics::{SharedString, Unit};
     use metrics_util::CompositeKey;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-    use std::sync::OnceLock;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream};
-    use tokio::sync::Mutex as AsyncMutex;
+    use std::collections::HashSet;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream};
+    use tokio::net::{TcpListener, TcpStream};
 
     // -- Test-only request/response types --------------------------------
 
@@ -856,7 +1426,10 @@ mod tests {
     }
 
     /// Reads framed requests and echoes back error responses (resp_type=1).
-    async fn mock_error_server(mut stream: tokio::io::DuplexStream) {
+    async fn mock_error_server(
+        mut stream: tokio::io::DuplexStream,
+        error: crate::proto::ErrorResponse,
+    ) {
         use prost::Message;
 
         loop {
@@ -873,12 +1446,8 @@ mod tests {
 
             let request_id = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
 
-            let err = crate::proto::ErrorResponse {
-                error_code: 1,
-                error_message: Some("test error".to_string()),
-            };
             let mut err_buf = Vec::new();
-            err.encode(&mut err_buf).expect("ErrorResponse encode");
+            error.encode(&mut err_buf).expect("ErrorResponse encode");
 
             let mut resp = Vec::with_capacity(5 + err_buf.len());
             resp.push(1u8); // ERROR_RESPONSE
@@ -897,23 +1466,11 @@ mod tests {
 
     // -- Recorder setup --------------------------------------------------
 
-    /// Shared test recorder (installed once per test binary).
-    static TEST_SNAPSHOTTER: OnceLock<metrics_util::debugging::Snapshotter> = OnceLock::new();
-    static TEST_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    // Each metrics test uses a local recorder on its current-thread Tokio runtime,
+    // so concurrent real-RPC tests cannot change or consume its metric samples.
 
-    fn test_snapshotter() -> &'static metrics_util::debugging::Snapshotter {
-        TEST_SNAPSHOTTER.get_or_init(|| {
-            let recorder = DebuggingRecorder::new();
-            let snapshotter = recorder.snapshotter();
-            recorder
-                .install()
-                .expect("debugging recorder install should succeed in this test binary");
-            snapshotter
-        })
-    }
-
-    fn test_lock() -> &'static AsyncMutex<()> {
-        TEST_LOCK.get_or_init(|| AsyncMutex::new(()))
+    fn server_api_versions(server_versions: &[PbApiVersion]) -> ServerApiVersions {
+        ServerApiVersions::new(server_versions).unwrap()
     }
 
     type SnapshotEntry = (CompositeKey, Option<Unit>, Option<SharedString>, DebugValue);
@@ -991,15 +1548,224 @@ mod tests {
     // -- Tests -----------------------------------------------------------
 
     #[tokio::test]
+    async fn request_failure_distinguishes_closed_connection_from_partial_write() {
+        let (conn, _server) = duplex_conn(4096);
+        conn.close_if_idle(Instant::now(), Duration::ZERO).unwrap();
+        assert!(matches!(
+            conn.request_with_send_status(TestProduceRequest, &mut false, None)
+                .await,
+            Err(RequestFailure::NotSent(_))
+        ));
+
+        // Once any part of the frame reached the peer, a disconnect cannot prove rejection.
+        let (conn, mut server) = duplex_conn(8);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut started = false;
+            tokio::join!(
+                conn.request_with_send_status(TestProduceRequest, &mut started, None),
+                async {
+                    server.read_u8().await.unwrap();
+                    drop(server);
+                }
+            )
+        })
+        .await
+        .expect("partial write did not fail after disconnect");
+        assert!(matches!(result, Err(RequestFailure::MaybeSent(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_cannot_start_writing_after_the_commit_deadline() {
+        use futures::FutureExt;
+        let (conn, _peer) = duplex_conn(4096);
+        let lock = conn.stream_write.lock().await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut started = false;
+        {
+            let send =
+                conn.dispatch_with_send_status(TestProduceRequest, &mut started, Some(deadline));
+            tokio::pin!(send);
+            assert!(send.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(lock);
+            assert!(
+                matches!(send.await, Err(RequestFailure::NotSent(e)) if e.api_error() == Some(crate::rpc::FlussError::RequestTimeOut))
+            );
+        }
+        assert!(!started);
+    }
+
+    /// ProduceLog-only version table, so `dispatch_request` skips the real handshake.
+    fn produce_api_versions() -> ServerApiVersions {
+        server_api_versions(&[PbApiVersion {
+            api_key: 1014,
+            min_version: 0,
+            max_version: 0,
+        }])
+    }
+
+    /// Connection over an in-memory duplex with ProduceLog already negotiated.
+    fn duplex_conn(
+        capacity: usize,
+    ) -> (ServerConnectionInner<BufStream<DuplexStream>>, DuplexStream) {
+        let (client, server) = tokio::io::duplex(capacity);
+        let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
+        *conn.api_versions.lock() = Some(produce_api_versions());
+        (conn, server)
+    }
+
+    /// Reads one request frame and returns its request id.
+    async fn read_request_id(server: &mut (impl AsyncRead + Unpin)) -> i32 {
+        let len = server.read_i32().await.unwrap();
+        let mut frame = vec![0; len as usize];
+        server.read_exact(&mut frame).await.unwrap();
+        i32::from_be_bytes(frame[4..8].try_into().unwrap())
+    }
+
+    async fn write_empty_response(server: &mut (impl AsyncWrite + Unpin), request_id: i32) {
+        server.write_i32(5).await.unwrap();
+        server.write_u8(0).await.unwrap();
+        server.write_i32(request_id).await.unwrap();
+    }
+
+    /// Metrics for the dispatched path are covered by the `request_` metrics tests below,
+    /// which now run through `dispatch_request` + `PendingResponse::receive` as well.
+    #[tokio::test]
+    async fn dispatched_response_keeps_registration_until_ack() {
+        let (conn, mut server) = duplex_conn(4096);
+        let pending = conn.dispatch_request(TestProduceRequest).await.unwrap();
+        assert!(matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.len() == 1));
+        let request_id = read_request_id(&mut server).await;
+        write_empty_response(&mut server, request_id).await;
+        pending.receive().await.unwrap();
+        assert!(matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.is_empty()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn complete_frames_update_last_activity() {
+        let (conn, mut server) = duplex_conn(1);
+        let created_at = conn.last_activity();
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (pending, request_id) = tokio::join!(
+            conn.dispatch_request(TestProduceRequest),
+            read_request_id(&mut server)
+        );
+        let pending = pending.unwrap();
+        assert_eq!(conn.last_activity(), created_at + Duration::from_secs(1));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        server.write_i32(5).await.unwrap();
+        server.write_u8(0).await.unwrap();
+        assert_eq!(conn.last_activity(), created_at + Duration::from_secs(1));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        server.write_i32(request_id).await.unwrap();
+        pending.receive().await.unwrap();
+        assert_eq!(conn.last_activity(), created_at + Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn cancelling_dispatched_response_unregisters_request() {
+        let (conn, _server) = duplex_conn(4096);
+        let pending = conn.dispatch_request(TestProduceRequest).await.unwrap();
+        assert!(matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.len() == 1));
+        drop(pending);
+        assert!(matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_dispatch_still_poisoned_on_write_failure() {
+        let (writer, server) = tokio::io::duplex(8);
+        // Keep the read side open on its own transport: otherwise dropping the write
+        // peer can poison through read EOF and mask a broken write-error path.
+        let (reader, _read_peer) = tokio::io::duplex(8);
+        let conn = ServerConnectionInner::new(
+            BufStream::new(tokio::io::join(reader, writer)),
+            usize::MAX,
+            Arc::from("t"),
+        );
+        *conn.api_versions.lock() = Some(produce_api_versions());
+        // A 12-byte frame cannot fit the 8-byte transport, so dropping this future leaves
+        // the cancellation-safe write running in the background.
+        assert!(
+            conn.dispatch_request(TestProduceRequest)
+                .now_or_never()
+                .is_none()
+        );
+        assert!(matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.is_empty()));
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !conn.is_poisoned() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled write did not poison the connection");
+        assert!(conn.dispatch_request(TestProduceRequest).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_connection_abandons_cancelled_partial_dispatch() {
+        let (conn, mut server) = duplex_conn(8);
+        let write_half = Arc::downgrade(&conn.stream_write);
+        assert!(
+            conn.dispatch_request(TestProduceRequest)
+                .now_or_never()
+                .is_none()
+        );
+        drop(conn);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while write_half.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancelled write must release the dropped connection's transport");
+
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_dispatch_finishes_before_next_frame() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (conn, mut server) = duplex_conn(8);
+            assert!(
+                conn.dispatch_request(TestProduceRequest)
+                    .now_or_never()
+                    .is_none()
+            );
+            let (pending, ()) = tokio::join!(conn.dispatch_request(TestProduceRequest), async {
+                // Cancellation must finish the first frame before the successor writes.
+                for expected_id in 0..2 {
+                    assert_eq!(read_request_id(&mut server).await, expected_id);
+                }
+                write_empty_response(&mut server, 1).await;
+            });
+            pending.unwrap().receive().await.unwrap();
+            assert!(!conn.is_poisoned());
+            assert!(
+                matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.is_empty())
+            );
+        })
+        .await
+        .expect("cancelled partial write blocked its successor");
+    }
+
+    #[tokio::test]
     async fn request_records_metrics_for_reportable_api_key() {
-        let _test_guard = test_lock().lock().await;
-        let snapshotter = test_snapshotter();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
 
         let (client, server) = tokio::io::duplex(4096);
         tokio::spawn(mock_echo_server(server));
 
         let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
-        *conn.api_versions.lock() = Some(ServerApiVersions::new(&[PbApiVersion {
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
             api_key: 1014,
             min_version: 0,
             max_version: 0,
@@ -1037,14 +1803,15 @@ mod tests {
 
     #[tokio::test]
     async fn request_skips_metrics_for_non_reportable_api_key() {
-        let _test_guard = test_lock().lock().await;
-        let snapshotter = test_snapshotter();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
 
         let (client, server) = tokio::io::duplex(4096);
         tokio::spawn(mock_echo_server(server));
 
         let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
-        *conn.api_versions.lock() = Some(ServerApiVersions::new(&[PbApiVersion {
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
             api_key: 1012,
             min_version: 0,
             max_version: 0,
@@ -1079,13 +1846,14 @@ mod tests {
 
     #[tokio::test]
     async fn request_records_completion_metrics_when_send_fails() {
-        let _test_guard = test_lock().lock().await;
-        let snapshotter = test_snapshotter();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
 
         let (client, server) = tokio::io::duplex(64);
         drop(server); // force write failure on request path
         let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
-        *conn.api_versions.lock() = Some(ServerApiVersions::new(&[PbApiVersion {
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
             api_key: 1014,
             min_version: 0,
             max_version: 0,
@@ -1131,14 +1899,21 @@ mod tests {
 
     #[tokio::test]
     async fn request_records_completion_metrics_when_server_returns_api_error() {
-        let _test_guard = test_lock().lock().await;
-        let snapshotter = test_snapshotter();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
 
         let (client, server) = tokio::io::duplex(4096);
-        tokio::spawn(mock_error_server(server));
+        tokio::spawn(mock_error_server(
+            server,
+            crate::proto::ErrorResponse {
+                error_code: 1,
+                error_message: Some("test error".to_string()),
+            },
+        ));
 
         let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
-        *conn.api_versions.lock() = Some(ServerApiVersions::new(&[PbApiVersion {
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
             api_key: 1014,
             min_version: 0,
             max_version: 0,
@@ -1178,6 +1953,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authentication_errors_redact_server_details() {
+        use crate::rpc::FlussError;
+        use crate::rpc::message::AuthenticateRequest;
+
+        for error in [
+            FlussError::AuthenticateException,
+            FlussError::RetriableAuthenticateException,
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let server_task = tokio::spawn(mock_error_server(
+                server,
+                crate::proto::ErrorResponse {
+                    error_code: error.code(),
+                    error_message: Some(
+                        "gateway-private user-private password-private".to_string(),
+                    ),
+                },
+            ));
+            let conn =
+                ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
+            let request = AuthenticateRequest::new_plain_with_authorization_id(
+                "gateway-private",
+                "password-private",
+                Some("user-private"),
+            );
+            let result = conn.request(request).await.unwrap_err();
+            assert_eq!(result.api_error(), Some(error));
+            assert_eq!(result.is_retriable(), error.is_retriable());
+            for output in [format!("{result}"), format!("{result:?}")] {
+                for secret in ["gateway-private", "user-private", "password-private"] {
+                    assert!(!output.contains(secret));
+                }
+            }
+            drop(conn);
+            server_task.await.unwrap();
+        }
+    }
+
+    /// A plaintext client on a TLS listener gets a `SERVER_FAILURE` frame, which has no request
+    /// id, and then the server closes the connection.
+    #[tokio::test]
+    async fn server_failure_fails_the_connection_with_the_server_error() {
+        use crate::rpc::FlussError;
+        use prost::Message;
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            server.read_exact(&mut len_buf).await.unwrap();
+            let mut request = vec![0u8; i32::from_be_bytes(len_buf) as usize];
+            server.read_exact(&mut request).await.unwrap();
+
+            let mut frame = vec![2u8]; // SERVER_FAILURE
+            crate::proto::ErrorResponse {
+                error_code: FlussError::AuthenticateException.code(),
+                error_message: Some("Listener 'CLIENT' requires TLS".to_string()),
+            }
+            .encode(&mut frame)
+            .unwrap();
+            server
+                .write_all(&(frame.len() as i32).to_be_bytes())
+                .await
+                .unwrap();
+            server.write_all(&frame).await.unwrap();
+            // Dropping the stream closes the connection.
+        });
+        let conn = ServerConnectionInner::new(BufStream::new(client), usize::MAX, Arc::from("t"));
+
+        // The request in flight and every later request fail with the server's error.
+        for _ in 0..2 {
+            let error = conn
+                .request(ApiVersionsRequest::new("fluss-rust", "test"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.api_error(),
+                Some(FlussError::AuthenticateException),
+                "{error}"
+            );
+            assert!(!error.is_retriable(), "{error}");
+            assert!(error.to_string().contains("requires TLS"), "{error}");
+        }
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn sasl_config_debug_redacts_credentials() {
+        let client = RpcClient::new().with_sasl_and_authorization_id(
+            "gateway-private".to_string(),
+            "password-private".to_string(),
+            Some("user-private".to_string()),
+        );
+        let debug = format!("{client:?}");
+        for secret in ["gateway-private", "user-private", "password-private"] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    #[tokio::test]
     async fn server_api_versions_negotiation() {
         assert_eq!(
             resolve_api_version_for(None, ApiKey::ApiVersion).unwrap(),
@@ -1189,6 +2063,11 @@ mod tests {
             ApiVersion(3)
         );
 
+        assert_eq!(
+            resolve_api_version_for(None, ApiKey::AlterTable).unwrap(),
+            ApiVersion(1)
+        );
+
         let server_versions = vec![
             // PutKv: server v0..v3, client v0..v3 → negotiated v3
             PbApiVersion {
@@ -1196,13 +2075,13 @@ mod tests {
                 min_version: 0,
                 max_version: 3,
             },
-            // ProduceLog: server v0..v2, client v0 only → negotiated v0
+            // ProduceLog: server v0..v2, client v0..v1 → negotiated v1
             PbApiVersion {
                 api_key: 1014,
                 min_version: 0,
                 max_version: 2,
             },
-            // Disjoint: server v5..v7, client v0 only → error
+            // Disjoint: server v5..v7, client v0..v1 → error
             PbApiVersion {
                 api_key: 1015,
                 min_version: 5,
@@ -1215,7 +2094,7 @@ mod tests {
                 max_version: 5,
             },
         ];
-        let negotiated = ServerApiVersions::new(&server_versions);
+        let negotiated = server_api_versions(&server_versions);
 
         // Successful negotiation cases
         assert_eq!(
@@ -1223,7 +2102,7 @@ mod tests {
             ApiVersion(3)
         );
 
-        let old_server_versions = ServerApiVersions::new(&[PbApiVersion {
+        let old_server_versions = server_api_versions(&[PbApiVersion {
             api_key: 1016,
             min_version: 0,
             max_version: 2,
@@ -1238,7 +2117,7 @@ mod tests {
             negotiated
                 .highest_available_version(ApiKey::ProduceLog)
                 .unwrap(),
-            ApiVersion(0)
+            ApiVersion(1)
         );
 
         // Disjoint range → error
@@ -1262,10 +2141,169 @@ mod tests {
 
         // Key not advertised by server → error
         assert!(
-            ServerApiVersions::new(&[])
+            server_api_versions(&[])
                 .highest_available_version(ApiKey::FetchLog)
                 .is_err()
         );
+    }
+
+    async fn dispatch_fetch_log(
+        request: &crate::rpc::message::FetchLogRequest,
+        min_version: i32,
+        max_version: i32,
+    ) -> Vec<u8> {
+        let (conn, mut server) = duplex_conn(4096);
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
+            api_key: 1015,
+            min_version,
+            max_version,
+        }]));
+        let _pending = conn.dispatch_request(request).await.unwrap();
+        server.read_message(4096).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn ordinary_fetch_log_preserves_projection_and_filter_across_versions() {
+        use crate::proto::{
+            FetchLogRequest, PbFetchLogReqForBucket, PbFetchLogReqForTable, PbPredicate,
+        };
+        use prost::Message;
+        let body = FetchLogRequest {
+            follower_server_id: -1,
+            tables_req: vec![PbFetchLogReqForTable {
+                table_id: 42,
+                projection_pushdown_enabled: true,
+                projected_fields: vec![2, 0],
+                buckets_req: vec![PbFetchLogReqForBucket {
+                    bucket_id: 3,
+                    fetch_offset: 19,
+                    ..Default::default()
+                }],
+                filter_schema_id: Some(7),
+                filter_predicate: Some(PbPredicate {
+                    leaf: Some(crate::proto::PbLeafPredicate {
+                        function: 6,
+                        field_id: 2,
+                        literals: vec![],
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = crate::rpc::message::FetchLogRequest::new(body.clone());
+        for (min, max) in [(0, 0), (0, 1), (1, 1)] {
+            let frame = dispatch_fetch_log(&request, min, max).await;
+            assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), max as i16);
+            assert_eq!(&frame[REQUEST_HEADER_LENGTH..], body.encode_to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_log_sends_variant_hints_only_to_v1_peers() {
+        use crate::proto::{FetchLogRequest, PbFetchLogReqForTable, PbVariantFieldProjection};
+        use prost::Message;
+
+        let request = crate::rpc::message::FetchLogRequest::new(FetchLogRequest {
+            tables_req: vec![PbFetchLogReqForTable {
+                projection_pushdown_enabled: true,
+                projected_fields: vec![2],
+                variant_field_projections: vec![PbVariantFieldProjection {
+                    column_index: Some(2),
+                    field_names: vec!["city".into()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // A retry against a newer peer must still carry the original hints.
+        for version in [0, 1] {
+            let frame = dispatch_fetch_log(&request, 0, version).await;
+            assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), version as i16);
+            let body = FetchLogRequest::decode(&frame[REQUEST_HEADER_LENGTH..]).unwrap();
+            let table = &body.tables_req[0];
+            assert!(table.projection_pushdown_enabled);
+            assert_eq!(table.projected_fields, [2]);
+            if version == 0 {
+                assert!(table.variant_field_projections.is_empty());
+            } else {
+                assert_eq!(table.variant_field_projections[0].field_names, ["city"]);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_metadata_version_negotiates_with_legacy_servers() {
+        for server_max in [0, 1] {
+            let negotiated = server_api_versions(&[PbApiVersion {
+                api_key: 1024,
+                min_version: 0,
+                max_version: server_max,
+            }]);
+            let expected = if cfg!(feature = "kv-snapshot") {
+                server_max as i16
+            } else {
+                0
+            };
+            assert_eq!(
+                negotiated
+                    .highest_available_version(ApiKey::GetKvSnapshotMetadata)
+                    .unwrap(),
+                ApiVersion(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn server_api_versions_returns_error_for_out_of_range_api_key() {
+        let api_key = i32::from(i16::MAX) + 1;
+        let error = ServerApiVersions::new(&[PbApiVersion {
+            api_key,
+            min_version: 0,
+            max_version: 0,
+        }])
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnexpectedError { message, .. }
+                if message.contains("api_key") && message.contains(&api_key.to_string())
+        ));
+    }
+
+    #[test]
+    fn server_api_versions_returns_error_for_out_of_range_min_version() {
+        let min_version = i32::from(i16::MAX) + 1;
+        let error = ServerApiVersions::new(&[PbApiVersion {
+            api_key: 1014,
+            min_version,
+            max_version: 0,
+        }])
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnexpectedError { message, .. }
+                if message.contains("min_version") && message.contains(&min_version.to_string())
+        ));
+    }
+
+    #[test]
+    fn server_api_versions_returns_error_for_out_of_range_max_version() {
+        let max_version = i32::from(i16::MIN) - 1;
+        let error = ServerApiVersions::new(&[PbApiVersion {
+            api_key: 1014,
+            min_version: 0,
+            max_version,
+        }])
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnexpectedError { message, .. }
+                if message.contains("max_version") && message.contains(&max_version.to_string())
+        ));
     }
 
     #[test]
@@ -1328,5 +2366,853 @@ mod tests {
             validate_server_type(&ServerType::CoordinatorServer, Some(99),),
             Err(Error::InvalidServerType { .. })
         ));
+    }
+
+    // -- Connection cache ------------------------------------------------
+
+    #[tokio::test]
+    async fn connect_timeout_bounds_api_negotiation_and_authentication() {
+        use prost::Message;
+
+        for stalled_api in [ApiKey::ApiVersion, ApiKey::Authenticate] {
+            let connect_timeout = Duration::from_secs(60);
+            let negotiation_time = Duration::from_secs(40);
+            let listener = bind().await;
+            let client = Arc::new(
+                RpcClient::new()
+                    .with_timeout(connect_timeout)
+                    .with_sasl("user".to_string(), "password".to_string()),
+            );
+            let server = node(1, port(&listener), ServerType::TabletServer);
+            let connecting = {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { client.get_connection(&server).await })
+            };
+            let (mut stream, _) = listener.accept().await.unwrap();
+            loop {
+                let len = stream.read_i32().await.unwrap();
+                let mut request = vec![0; len as usize];
+                stream.read_exact(&mut request).await.unwrap();
+                let api = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+                if api == stalled_api {
+                    break;
+                }
+                assert_eq!(api, ApiKey::ApiVersion);
+                tokio::time::pause();
+                tokio::time::advance(negotiation_time).await;
+                tokio::time::resume();
+                let mut response = vec![0];
+                response.extend_from_slice(&request[4..8]);
+                crate::proto::ApiVersionsResponse {
+                    api_versions: vec![PbApiVersion {
+                        api_key: i32::from(i16::from(ApiKey::Authenticate)),
+                        min_version: 0,
+                        max_version: 0,
+                    }],
+                    server_type: Some(ServerType::TabletServer.to_type_id()),
+                }
+                .encode(&mut response)
+                .unwrap();
+                stream.write_i32(response.len() as i32).await.unwrap();
+                stream.write_all(&response).await.unwrap();
+            }
+
+            tokio::time::pause();
+            tokio::time::advance(if stalled_api == ApiKey::ApiVersion {
+                connect_timeout
+            } else {
+                connect_timeout - negotiation_time
+            })
+            .await;
+            tokio::time::resume();
+
+            let error = tokio::time::timeout(Duration::from_secs(2), connecting)
+                .await
+                .expect("the configured connect timeout also bounds the handshake")
+                .unwrap()
+                .unwrap_err();
+            assert!(error.is_retriable(), "{stalled_api:?}: {error}");
+            assert!(client.cached_endpoints().is_empty());
+            assert_closed(&mut stream).await;
+        }
+    }
+
+    async fn bind() -> TcpListener {
+        TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    fn node(id: i32, port: u16, server_type: ServerType) -> ServerNode {
+        ServerNode::new(id, "127.0.0.1".to_string(), u32::from(port), server_type)
+    }
+
+    fn port(listener: &TcpListener) -> u16 {
+        listener.local_addr().unwrap().port()
+    }
+
+    async fn accept_handshake(
+        listener: &TcpListener,
+        server_type: &ServerType,
+        before_reply: impl FnOnce(),
+    ) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        answer_api_versions(&mut stream, server_type, before_reply).await;
+        stream
+    }
+
+    /// Reads one request frame and returns its API key, request ID and body.
+    async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> (ApiKey, [u8; 4], Vec<u8>) {
+        let len = stream.read_i32().await.unwrap();
+        let mut request = vec![0u8; len as usize];
+        stream.read_exact(&mut request).await.unwrap();
+        let api_key = ApiKey::from(i16::from_be_bytes([request[0], request[1]]));
+        let request_id = request[4..8].try_into().unwrap();
+        (
+            api_key,
+            request_id,
+            request.split_off(REQUEST_HEADER_LENGTH),
+        )
+    }
+
+    async fn write_response(
+        stream: &mut (impl AsyncWrite + Unpin),
+        request_id: [u8; 4],
+        body: impl prost::Message,
+    ) {
+        let mut reply = vec![0u8];
+        reply.extend_from_slice(&request_id);
+        body.encode(&mut reply).unwrap();
+        stream.write_i32(reply.len() as i32).await.unwrap();
+        stream.write_all(&reply).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    /// Answers the API version check, advertising the `Authenticate` API.
+    async fn answer_api_versions(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        server_type: &ServerType,
+        before_reply: impl FnOnce(),
+    ) {
+        let (api_key, request_id, _) = read_request(stream).await;
+        assert_eq!(api_key, ApiKey::ApiVersion);
+        before_reply();
+        let response = crate::proto::ApiVersionsResponse {
+            api_versions: vec![PbApiVersion {
+                api_key: i32::from(i16::from(ApiKey::Authenticate)),
+                min_version: 0,
+                max_version: 0,
+            }],
+            server_type: Some(server_type.to_type_id()),
+        };
+        write_response(stream, request_id, response).await;
+    }
+
+    async fn connect(
+        client: &RpcClient,
+        node: &ServerNode,
+        listener: &TcpListener,
+    ) -> (ServerConnection, TcpStream) {
+        connect_with(client, node, listener, || {}).await
+    }
+
+    async fn connect_with(
+        client: &RpcClient,
+        node: &ServerNode,
+        listener: &TcpListener,
+        before_reply: impl FnOnce(),
+    ) -> (ServerConnection, TcpStream) {
+        let (connection, stream) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                client.get_connection(node),
+                accept_handshake(listener, node.server_type(), before_reply)
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no new connection to {}", node.url()));
+        (connection.unwrap(), stream)
+    }
+
+    fn endpoint(node: &ServerNode) -> String {
+        ConnectionKey::from(node).to_string()
+    }
+
+    async fn assert_closed(stream: &mut TcpStream) {
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            .await
+            .expect("the connection was not closed");
+        assert_eq!(read.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn connections_are_cached_per_endpoint() {
+        let (old_listener, new_listener) = (bind().await, bind().await);
+        let client = RpcClient::new();
+        let at_old = node(1, port(&old_listener), ServerType::TabletServer);
+        let at_new = node(1, port(&new_listener), ServerType::TabletServer);
+
+        let (old_connection, _old_stream) = connect(&client, &at_old, &old_listener).await;
+        let (new_connection, _new_stream) = connect(&client, &at_new, &new_listener).await;
+        assert!(!Arc::ptr_eq(&old_connection, &new_connection));
+
+        let reused_old = client.get_connection(&at_old).await.unwrap();
+        let reused_new = client.get_connection(&at_new).await.unwrap();
+        assert!(Arc::ptr_eq(&reused_old, &old_connection));
+        assert!(Arc::ptr_eq(&reused_new, &new_connection));
+
+        client.disconnect_endpoint(&at_old);
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&at_new)])
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_drops_every_endpoint_of_server() {
+        let (old_listener, new_listener) = (bind().await, bind().await);
+        let client = RpcClient::new();
+        let at_old = node(1, port(&old_listener), ServerType::TabletServer);
+        let at_new = node(1, port(&new_listener), ServerType::TabletServer);
+        let other_server = node(2, port(&old_listener), ServerType::TabletServer);
+        let mut connections = Vec::new();
+        for (cached, listener) in [
+            (&at_old, &old_listener),
+            (&at_new, &new_listener),
+            (&other_server, &old_listener),
+        ] {
+            connections.push(connect(&client, cached, listener).await);
+        }
+
+        client.disconnect(at_old.uid());
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&other_server)])
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_to_superseded_endpoints_are_not_cached() {
+        let (old_listener, new_listener) = (bind().await, bind().await);
+        let client = RpcClient::new();
+        let at_old = node(1, port(&old_listener), ServerType::TabletServer);
+        let at_new = node(1, port(&new_listener), ServerType::TabletServer);
+
+        let (connection, _old_stream) = connect_with(&client, &at_old, &old_listener, || {
+            client.disconnect_superseded_endpoints(std::slice::from_ref(&at_new))
+        })
+        .await;
+        assert!(client.cached_endpoints().is_empty());
+        let released = Arc::downgrade(&connection);
+        drop(connection);
+        assert!(released.upgrade().is_none());
+
+        let (_stale_connection, _stale_stream) = connect(&client, &at_old, &old_listener).await;
+        connect(&client, &at_new, &new_listener).await;
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&at_new)])
+        );
+
+        client.disconnect_superseded_endpoints(std::slice::from_ref(&at_old));
+        connect(&client, &at_old, &old_listener).await;
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&at_old)])
+        );
+
+        client.disconnect_superseded_endpoints(&[]);
+        connect(&client, &at_new, &new_listener).await;
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&at_old), endpoint(&at_new)])
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_endpoints_are_disconnected() {
+        let listener = bind().await;
+        let old_port = port(&listener);
+        let new_port = port(&bind().await);
+        let client = RpcClient::new();
+        let moved_coordinator = node(0, old_port, ServerType::CoordinatorServer);
+        let moved_server = node(1, old_port, ServerType::TabletServer);
+        let reusing_server = node(2, old_port, ServerType::TabletServer);
+        let unlisted_server = node(3, old_port, ServerType::TabletServer);
+        let bootstrap = node(-1, old_port, ServerType::Unknown);
+        let mut connections = Vec::new();
+        for cached in [
+            &moved_coordinator,
+            &moved_server,
+            &reusing_server,
+            &unlisted_server,
+            &bootstrap,
+        ] {
+            connections.push(connect(&client, cached, &listener).await);
+        }
+
+        client.disconnect_superseded_endpoints(&[
+            node(0, new_port, ServerType::CoordinatorServer),
+            node(1, new_port, ServerType::TabletServer),
+            reusing_server.clone(),
+        ]);
+
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([
+                endpoint(&reusing_server),
+                endpoint(&unlisted_server),
+                endpoint(&bootstrap),
+            ])
+        );
+    }
+
+    /// Waits for `request` to fail with a retriable error because its connection closed, and
+    /// returns for how long the connection was idle.
+    async fn idle_time_of<T>(request: impl Future<Output = Result<T, Error>>) -> Duration {
+        let error = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .ok()
+            .and_then(Result::err)
+            .expect("the request did not fail");
+        assert!(error.is_retriable());
+        match &error {
+            Error::RpcError {
+                source: RpcError::Poisoned(cause),
+                ..
+            } => match **cause {
+                RpcError::IdleConnectionClosed(idle_time) => idle_time,
+                _ => panic!("{error:?}"),
+            },
+            _ => panic!("{error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_closed() {
+        let listener = bind().await;
+        let max_idle_time = Duration::from_secs(600);
+        let client = RpcClient::new();
+        let first = node(1, port(&listener), ServerType::TabletServer);
+        let second = node(2, port(&listener), ServerType::TabletServer);
+        let (first_connection, mut first_stream) = connect(&client, &first, &listener).await;
+        let (second_connection, mut second_stream) = connect(&client, &second, &listener).await;
+        *second_connection.api_versions.lock() = Some(produce_api_versions());
+        let pending = second_connection
+            .dispatch_request(TestProduceRequest)
+            .await
+            .unwrap();
+
+        let first_idle_at = first_connection.last_activity() + max_idle_time;
+        let second_idle_at = second_connection.last_activity() + max_idle_time;
+        assert!(first_idle_at < second_idle_at);
+        let evict = |now| evict_idle_connections(&client.cache, now, max_idle_time);
+
+        assert_eq!(
+            evict(first_idle_at - Duration::from_nanos(1)),
+            Some(first_idle_at)
+        );
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&first), endpoint(&second)])
+        );
+
+        assert_eq!(evict(first_idle_at), Some(second_idle_at));
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&second)])
+        );
+        assert!(first_connection.is_poisoned());
+        drop(first_connection);
+        assert_closed(&mut first_stream).await;
+
+        assert_eq!(
+            evict_idle_connections(&client.cache, second_idle_at, Duration::MAX),
+            None
+        );
+        assert_eq!(
+            client.cached_endpoints(),
+            HashSet::from([endpoint(&second)])
+        );
+
+        assert_eq!(evict(second_idle_at), Some(second_idle_at + max_idle_time));
+        assert!(client.cached_endpoints().is_empty());
+        read_request_id(&mut second_stream).await;
+        assert_eq!(idle_time_of(pending.receive()).await, max_idle_time);
+        drop(second_connection);
+        assert_closed(&mut second_stream).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_idle_connection_abandons_writes() {
+        let max_idle_time = Duration::from_secs(600);
+        // A frame cannot fit the 8-byte transport, so its write waits for the server to read.
+        let (conn, mut server) = duplex_conn(8);
+        let conn = Arc::new(conn);
+        let created_at = conn.last_activity();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let dispatch = || {
+            let conn = Arc::clone(&conn);
+            let task = tokio::spawn(async move {
+                conn.dispatch_request(TestProduceRequest)
+                    .await
+                    .map_err(RequestFailure::into_error)
+            });
+            async { task.await.unwrap() }
+        };
+        let (blocked, queued) = (dispatch(), dispatch());
+        while !matches!(&*conn.state.lock(), ConnectionState::RequestMap(map) if map.len() == 2) {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            conn.close_if_idle(created_at + max_idle_time, max_idle_time),
+            None
+        );
+        let write_started_at = created_at + Duration::from_secs(1);
+        assert_eq!(
+            conn.close_if_idle(write_started_at + max_idle_time, max_idle_time),
+            Some(max_idle_time)
+        );
+        assert_eq!(idle_time_of(blocked).await, max_idle_time);
+        assert_eq!(idle_time_of(queued).await, max_idle_time);
+
+        // Only the part of the first frame that fit was sent.
+        drop(conn);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_closed_in_background() {
+        let listener = bind().await;
+        let max_idle_time = Duration::from_millis(100);
+        let client = RpcClient::new().with_max_idle_time(max_idle_time);
+        let server = node(1, port(&listener), ServerType::TabletServer);
+        for _ in 0..2 {
+            let (connection, mut stream) = connect(&client, &server, &listener).await;
+            *connection.api_versions.lock() = Some(produce_api_versions());
+            let (idle_time, _) = tokio::join!(
+                idle_time_of(connection.request(TestProduceRequest)),
+                read_request_id(&mut stream)
+            );
+            assert!(idle_time >= max_idle_time);
+            drop(connection);
+            assert_closed(&mut stream).await;
+            assert!(client.cached_endpoints().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_eviction_stops_with_client() {
+        let client = RpcClient::new().with_max_idle_time(Duration::from_secs(600));
+        client.start_idle_eviction();
+        let task = client.idle_eviction_task.get().unwrap().abort_handle();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!task.is_finished());
+
+        let cache = Arc::downgrade(&client.cache);
+        drop(client);
+        assert!(cache.upgrade().is_none());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn idle_eviction_can_be_disabled() {
+        for client in [
+            RpcClient::new(),
+            RpcClient::new().with_max_idle_time(Duration::ZERO),
+        ] {
+            client.start_idle_eviction();
+            assert!(client.idle_eviction_task.get().is_none());
+        }
+    }
+
+    mod tls {
+        use super::*;
+        use crate::config::Config;
+        use crate::proto::AuthenticateRequest as ProtoAuthenticateRequest;
+        use fluss_test_cluster::certs::TestCertificates;
+        use prost::Message;
+        use std::path::{Path, PathBuf};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::crypto::ring;
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::server::WebPkiClientVerifier;
+        use tokio_rustls::rustls::{
+            RootCertStore, ServerConfig, SupportedProtocolVersion, version,
+        };
+
+        const TLS12: &[&SupportedProtocolVersion] = &[&version::TLS12];
+        const TLS13: &[&SupportedProtocolVersion] = &[&version::TLS13];
+        const ALL_VERSIONS: &[&SupportedProtocolVersion] = &[&version::TLS12, &version::TLS13];
+
+        struct Server {
+            certificate: PathBuf,
+            key: PathBuf,
+            /// Requires a client certificate signed by this CA.
+            client_ca: Option<PathBuf>,
+            versions: &'static [&'static SupportedProtocolVersion],
+        }
+
+        impl Server {
+            fn new(certificates: &TestCertificates) -> Self {
+                Self {
+                    certificate: certificates.server_certificate(),
+                    key: certificates.server_key(),
+                    client_ca: None,
+                    versions: ALL_VERSIONS,
+                }
+            }
+
+            fn acceptor(&self) -> TlsAcceptor {
+                let provider = Arc::new(ring::default_provider());
+                let builder = ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(self.versions)
+                    .unwrap();
+                let builder = match &self.client_ca {
+                    Some(ca) => {
+                        let mut roots = RootCertStore::empty();
+                        roots.add_parsable_certificates(read_certificates(ca));
+                        builder.with_client_cert_verifier(
+                            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                                .build()
+                                .unwrap(),
+                        )
+                    }
+                    None => builder.with_no_client_auth(),
+                };
+                let key = PrivateKeyDer::from_pem_file(&self.key).unwrap();
+                let config = builder
+                    .with_single_cert(read_certificates(&self.certificate), key)
+                    .unwrap();
+                TlsAcceptor::from(Arc::new(config))
+            }
+        }
+
+        fn read_certificates(file: &Path) -> Vec<CertificateDer<'static>> {
+            CertificateDer::pem_file_iter(file)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        fn path(file: impl AsRef<Path>) -> Option<String> {
+            Some(file.as_ref().to_string_lossy().into_owned())
+        }
+
+        fn tls_config(certificates: &TestCertificates) -> Config {
+            Config {
+                security_ssl_enabled: true,
+                security_ssl_ca_path: path(certificates.ca()),
+                ..Config::default()
+            }
+        }
+
+        fn mtls_config(certificates: &TestCertificates) -> Config {
+            Config {
+                security_protocol: "mTLS".to_string(),
+                security_ssl_certificate_path: path(certificates.client_certificate()),
+                security_ssl_key_path: path(certificates.client_key()),
+                ..tls_config(certificates)
+            }
+        }
+
+        fn client(config: &Config) -> RpcClient {
+            let client = RpcClient::new()
+                .with_timeout(Duration::from_secs(10))
+                .with_tls(crate::rpc::tls_client_config(config).unwrap());
+            if config.is_mtls_enabled() {
+                client.with_mutual_tls()
+            } else if config.is_sasl_enabled() {
+                client.with_sasl(
+                    config.security_sasl_username.clone(),
+                    config.security_sasl_password.clone(),
+                )
+            } else {
+                client
+            }
+        }
+
+        fn tls_node(host: &str, listener: &TcpListener) -> ServerNode {
+            ServerNode::new(
+                1,
+                host.to_string(),
+                u32::from(port(listener)),
+                ServerType::TabletServer,
+            )
+        }
+
+        /// Accepts one TLS connection and answers the API version check. If the client
+        /// authenticates, also answers the authenticate request and returns it. Returns `None`
+        /// if the handshake or a read fails.
+        async fn serve(
+            listener: &TcpListener,
+            acceptor: TlsAcceptor,
+            authenticates: bool,
+        ) -> Option<(
+            ProtoAuthenticateRequest,
+            Option<Vec<CertificateDer<'static>>>,
+        )> {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.ok()?;
+            let peer_certificates = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+            answer_api_versions(&mut stream, &ServerType::TabletServer, || {}).await;
+            if !authenticates {
+                return Some((ProtoAuthenticateRequest::default(), peer_certificates));
+            }
+            let (api_key, request_id, body) = read_request(&mut stream).await;
+            assert_eq!(api_key, ApiKey::Authenticate);
+            let request = ProtoAuthenticateRequest::decode(body.as_slice()).unwrap();
+            write_response(
+                &mut stream,
+                request_id,
+                crate::proto::AuthenticateResponse { challenge: None },
+            )
+            .await;
+            Some((request, peer_certificates))
+        }
+
+        /// Connects `config` to a server on a local port, which `server_side` runs, and returns
+        /// what both sides observed.
+        async fn connect_tls<T>(
+            config: &Config,
+            host: &str,
+            server_side: impl AsyncFnOnce(&TcpListener) -> T,
+        ) -> (Result<ServerConnection, Error>, T) {
+            let listener = bind().await;
+            let client = client(config);
+            let node = tls_node(host, &listener);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(client.get_connection(&node), server_side(&listener))
+            })
+            .await
+            .expect("the connection attempt did not finish")
+        }
+
+        fn assert_authentication_failure(result: Result<ServerConnection, Error>, reason: &str) {
+            let error = result.expect_err("the connection must fail");
+            assert_eq!(
+                error.api_error(),
+                Some(FlussError::AuthenticateException),
+                "{error}"
+            );
+            assert!(!error.is_retriable(), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+
+        #[tokio::test]
+        async fn tls_connects_and_checks_the_host_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let acceptor = Server::new(&certificates).acceptor();
+            for versions in ["TLSv1.2", "TLSv1.3"] {
+                let config = Config {
+                    security_ssl_enabled_protocols: versions.to_string(),
+                    ..tls_config(&certificates)
+                };
+                let (result, served) = connect_tls(&config, "localhost", async |listener| {
+                    serve(listener, acceptor.clone(), false).await
+                })
+                .await;
+                result.unwrap();
+                assert!(served.is_some());
+            }
+
+            // The server certificate is valid for `localhost` only.
+            let (result, _) = connect_tls(&tls_config(&certificates), "127.0.0.1", async |l| {
+                serve(l, acceptor.clone(), false).await
+            })
+            .await;
+            assert_authentication_failure(result, "not valid for name");
+
+            let without_host_name_check = Config {
+                security_ssl_endpoint_identification_algorithm: String::new(),
+                ..tls_config(&certificates)
+            };
+            let (result, _) = connect_tls(&without_host_name_check, "127.0.0.1", async |l| {
+                serve(l, acceptor.clone(), false).await
+            })
+            .await;
+            result.unwrap();
+        }
+
+        #[tokio::test]
+        async fn rejected_server_certificates_are_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let expired = Server {
+                certificate: certificates.expired_certificate(),
+                key: certificates.expired_key(),
+                ..Server::new(&certificates)
+            };
+            let wrong_ca = Config {
+                security_ssl_ca_path: path(certificates.other_ca()),
+                ..tls_config(&certificates)
+            };
+            let without_host_name_check = Config {
+                security_ssl_endpoint_identification_algorithm: String::new(),
+                ..tls_config(&certificates)
+            };
+            for (server, config, reason) in [
+                (
+                    Server::new(&certificates),
+                    &wrong_ca,
+                    "invalid peer certificate: UnknownIssuer",
+                ),
+                (expired, &tls_config(&certificates), "certificate expired"),
+                (
+                    Server {
+                        certificate: certificates.expired_certificate(),
+                        key: certificates.expired_key(),
+                        ..Server::new(&certificates)
+                    },
+                    &without_host_name_check,
+                    "certificate expired",
+                ),
+            ] {
+                let acceptor = server.acceptor();
+                let (result, served) = connect_tls(config, "localhost", async |l| {
+                    serve(l, acceptor, false).await
+                })
+                .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, reason);
+            }
+        }
+
+        #[tokio::test]
+        async fn tls_version_mismatch_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            for (client_versions, server_versions) in [("TLSv1.2", TLS13), ("TLSv1.3", TLS12)] {
+                let config = Config {
+                    security_ssl_enabled_protocols: client_versions.to_string(),
+                    ..tls_config(&certificates)
+                };
+                let acceptor = Server {
+                    versions: server_versions,
+                    ..Server::new(&certificates)
+                }
+                .acceptor();
+                let (result, served) = connect_tls(&config, "localhost", async |l| {
+                    serve(l, acceptor, false).await
+                })
+                .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, "TLS connection to localhost:");
+            }
+        }
+
+        #[tokio::test]
+        async fn missing_client_certificate_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            // In TLS 1.3 the client finishes its handshake before the server checks the client
+            // certificate, so the rejection arrives on the first read.
+            for versions in [TLS12, TLS13] {
+                let acceptor = Server {
+                    client_ca: Some(certificates.ca()),
+                    versions,
+                    ..Server::new(&certificates)
+                }
+                .acceptor();
+                let (result, served) =
+                    connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                        serve(l, acceptor, false).await
+                    })
+                    .await;
+                assert!(served.is_none());
+                assert_authentication_failure(result, "received fatal alert: CertificateRequired");
+            }
+        }
+
+        #[tokio::test]
+        async fn authenticates_over_tls() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let acceptor = Server {
+                client_ca: Some(certificates.ca()),
+                ..Server::new(&certificates)
+            }
+            .acceptor();
+            let client_certificate = read_certificates(&certificates.client_certificate());
+
+            for versions in ["TLSv1.2", "TLSv1.3"] {
+                let config = Config {
+                    security_ssl_enabled_protocols: versions.to_string(),
+                    ..mtls_config(&certificates)
+                };
+                let (result, served) = connect_tls(&config, "localhost", async |l| {
+                    serve(l, acceptor.clone(), true).await
+                })
+                .await;
+                result.unwrap();
+                let (request, peer_certificates) = served.unwrap();
+                assert_eq!(request.protocol, "mTLS");
+                assert!(request.token.is_empty());
+                assert_eq!(peer_certificates, Some(client_certificate.clone()));
+            }
+
+            let sasl = Config {
+                security_protocol: "sasl".to_string(),
+                security_sasl_username: "alice".to_string(),
+                security_sasl_password: "alice-secret".to_string(),
+                ..mtls_config(&certificates)
+            };
+            let (result, served) = connect_tls(&sasl, "localhost", async |l| {
+                serve(l, acceptor.clone(), true).await
+            })
+            .await;
+            result.unwrap();
+            let (request, _) = served.unwrap();
+            assert_eq!(request.protocol, "PLAIN");
+            assert_eq!(request.token, b"\0alice\0alice-secret");
+        }
+
+        #[tokio::test]
+        async fn plaintext_server_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            // A plaintext Fluss server answers with a frame that is not a TLS record.
+            let (result, ()) = connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                let (mut stream, _) = l.accept().await.unwrap();
+                let mut hello = [0u8; 5];
+                stream.read_exact(&mut hello).await.unwrap();
+                stream.write_i32(5).await.unwrap();
+                stream.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
+            })
+            .await;
+            assert_authentication_failure(result, "security.ssl.enabled.listeners");
+        }
+
+        #[tokio::test]
+        async fn invalid_tls_server_name_is_not_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let listener = bind().await;
+            let error = client(&tls_config(&certificates))
+                .get_connection(&tls_node("not a host name", &listener))
+                .await
+                .expect_err("the connection must fail");
+            assert!(!error.is_retriable(), "{error}");
+            assert!(
+                error.to_string().contains("Invalid TLS server name"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn connection_closed_during_handshake_is_retriable() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let (result, ()) = connect_tls(&tls_config(&certificates), "localhost", async |l| {
+                drop(l.accept().await.unwrap());
+            })
+            .await;
+            let error = result.expect_err("the connection must fail");
+            assert!(error.is_retriable(), "{error}");
+        }
     }
 }

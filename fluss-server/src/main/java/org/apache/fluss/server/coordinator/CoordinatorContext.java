@@ -19,6 +19,8 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.rebalance.ServerTag;
+import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableBucketReplica;
@@ -29,6 +31,7 @@ import org.apache.fluss.server.coordinator.statemachine.BucketState;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaState;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.zk.ZkEpoch;
+import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -41,6 +44,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -69,7 +73,8 @@ public class CoordinatorContext {
     // a success deletion.
     private final Map<TableBucketReplica, Integer> failDeleteNumbers = new HashMap<>();
 
-    private final Set<String> liveCoordinatorServers = new HashSet<>();
+    // coordinator id -> registered address, for all live coordinators including the active one
+    private final Map<String, CoordinatorAddress> liveCoordinatorServers = new HashMap<>();
     private final Map<Integer, ServerInfo> liveTabletServers = new HashMap<>();
     private final Set<Integer> shuttingDownTabletServers = new HashSet<>();
 
@@ -84,15 +89,23 @@ public class CoordinatorContext {
     // a map of partition assignment, <table_id, partition_id> -> <bucket, bucket_replicas>
     private final Map<TablePartition, Map<Integer, List<Integer>>> partitionAssignments =
             new HashMap<>();
+    // table_id -> partition IDs with bucket assignments, so lookups skip unrelated tables.
+    private final Map<Long, Set<Long>> assignedPartitions = new HashMap<>();
+    private final Map<TablePartition, Integer> partitionBucketCounts = new HashMap<>();
     // a map from partition_id -> physicalTablePath
     private final Map<Long, PhysicalTablePath> pathByPartitionId = new HashMap<>();
     private final Map<PhysicalTablePath, Long> partitionIdByPath = new HashMap<>();
+    private final Map<Long, PartitionInfo> partitionInfoById = new HashMap<>();
 
     // a map from table_id to the table path
     private final Map<Long, TablePath> tablePathById = new HashMap<>();
     private final Map<TablePath, Long> tableIdByPath = new HashMap<>();
     private final Map<Long, TableInfo> tableInfoById = new HashMap<>();
+    private final Map<Long, Set<Long>> indexTableIdsByMainTableId = new HashMap<>();
 
+    // A lost multi reply also loses its zxid. Even a role read on reconnect can precede the
+    // publication until the server-side version check confirms its outcome.
+    private final Set<TableBucket> unverifiedBulkLoadBuckets = new HashSet<>();
     private final Map<TableBucket, LeaderAndIsr> bucketLeaderAndIsr = new HashMap<>();
     private final Set<TableBucket> kvBuckets = new HashSet<>();
     private final Set<Long> tablesToBeDeleted = new HashSet<>();
@@ -131,6 +144,9 @@ public class CoordinatorContext {
 
     private ServerInfo coordinatorServerInfo = null;
 
+    /** The id of the active coordinator, used to tell it apart from the standby coordinators. */
+    @Nullable private String coordinatorServerId = null;
+
     public CoordinatorContext(ZkEpoch zkEpoch) {
         this.coordinatorEpoch = zkEpoch.getCoordinatorEpoch();
         this.coordinatorEpochZkVersion = zkEpoch.getCoordinatorEpochZkVersion();
@@ -145,16 +161,16 @@ public class CoordinatorContext {
     }
 
     public Set<String> getLiveCoordinatorServers() {
-        return liveCoordinatorServers;
+        return Collections.unmodifiableSet(liveCoordinatorServers.keySet());
     }
 
-    public void setLiveCoordinators(Set<String> servers) {
+    public void setLiveCoordinators(Collection<CoordinatorAddress> servers) {
         liveCoordinatorServers.clear();
-        liveCoordinatorServers.addAll(servers);
+        servers.forEach(this::addLiveCoordinator);
     }
 
-    public void addLiveCoordinator(String serverId) {
-        this.liveCoordinatorServers.add(serverId);
+    public void addLiveCoordinator(CoordinatorAddress server) {
+        this.liveCoordinatorServers.put(server.getId(), server);
     }
 
     public void removeLiveCoordinator(String serverId) {
@@ -195,6 +211,22 @@ public class CoordinatorContext {
 
     public void setCoordinatorServerInfo(ServerInfo coordinatorServerInfo) {
         this.coordinatorServerInfo = coordinatorServerInfo;
+    }
+
+    public void setCoordinatorServerId(String coordinatorServerId) {
+        this.coordinatorServerId = coordinatorServerId;
+    }
+
+    /**
+     * Returns the live coordinators other than the active one, sorted by coordinator id. A
+     * coordinator is live while its registration in ZooKeeper exists; this does not imply that it
+     * is ready to take over leadership.
+     */
+    public List<CoordinatorAddress> getCoordinatorStandbys() {
+        return liveCoordinatorServers.values().stream()
+                .filter(server -> !server.getId().equals(coordinatorServerId))
+                .sorted(Comparator.comparing(CoordinatorAddress::getId))
+                .collect(Collectors.toList());
     }
 
     public void addLiveTabletServer(ServerInfo serverInfo) {
@@ -395,18 +427,47 @@ public class CoordinatorContext {
         return replicasInServer;
     }
 
-    public void putTablePath(long tableId, TablePath tablePath) {
-        this.tablePathById.put(tableId, tablePath);
-        this.tableIdByPath.put(tablePath, tableId);
+    /** Registers a physical table. Only the owner is addressable by name. */
+    public void registerTable(TableInfo tableInfo) {
+        long tableId = tableInfo.getTableId();
+        updateTableInfo(tableInfo);
+        tablePathById.put(tableId, tableInfo.getTablePath());
+        if (tableInfo instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) tableInfo).getMainTableId();
+            indexTableIdsByMainTableId
+                    .computeIfAbsent(mainTableId, ignored -> new HashSet<>())
+                    .add(tableId);
+        } else {
+            tableIdByPath.put(tableInfo.getTablePath(), tableId);
+        }
     }
 
-    public void putTableInfo(TableInfo tableInfo) {
-        this.tableInfoById.put(tableInfo.getTableId(), tableInfo);
+    /** Updates schema or properties without changing path ownership. */
+    public void updateTableInfo(TableInfo tableInfo) {
+        tableInfoById.put(tableInfo.getTableId(), tableInfo);
     }
 
-    public void putPartition(long partitionId, PhysicalTablePath physicalTablePath) {
+    /** Returns the physical index table IDs for the given main table ID. */
+    public Set<Long> getIndexTableIds(long mainTableId) {
+        return Collections.unmodifiableSet(
+                indexTableIdsByMainTableId.getOrDefault(mainTableId, Collections.emptySet()));
+    }
+
+    public void putPartition(
+            long partitionId, PhysicalTablePath physicalTablePath, PartitionInfo partitionInfo) {
         this.pathByPartitionId.put(partitionId, physicalTablePath);
         this.partitionIdByPath.put(physicalTablePath, partitionId);
+        this.partitionInfoById.put(partitionId, partitionInfo);
+    }
+
+    /** Stores a partition's logical count independently of its bucket locations. */
+    public void putPartitionBucketCount(TablePartition partition, int bucketCount) {
+        partitionBucketCounts.put(partition, bucketCount);
+    }
+
+    /** Returns the partition's registered count, or null before it has been loaded. */
+    public @Nullable Integer getPartitionBucketCount(TablePartition partition) {
+        return partitionBucketCounts.get(partition);
     }
 
     public TableInfo getTableInfoById(long tableId) {
@@ -446,6 +507,10 @@ public class CoordinatorContext {
         return Optional.ofNullable(partitionIdByPath.get(physicalTablePath));
     }
 
+    public PartitionInfo getPartitionInfoById(long partitionId) {
+        return partitionInfoById.get(partitionId);
+    }
+
     public Map<Integer, List<Integer>> getTableAssignment(long tableId) {
         return tableAssignments.getOrDefault(tableId, Collections.emptyMap());
     }
@@ -462,6 +527,9 @@ public class CoordinatorContext {
                     tableAssignments.computeIfAbsent(
                             tableBucket.getTableId(), (k) -> new HashMap<>());
         } else {
+            assignedPartitions
+                    .computeIfAbsent(tableBucket.getTableId(), ignored -> new HashSet<>())
+                    .add(tableBucket.getPartitionId());
             assignments =
                     partitionAssignments.computeIfAbsent(
                             new TablePartition(
@@ -531,6 +599,15 @@ public class CoordinatorContext {
         return replicaStates.remove(replica);
     }
 
+    /** Includes assigned buckets of every partition, even while their leaders are unavailable. */
+    public Set<TableBucket> getAssignedBuckets(long tableId) {
+        Set<TableBucket> buckets = getAllBucketsForTable(tableId);
+        for (long partition : assignedPartitions.getOrDefault(tableId, Collections.emptySet())) {
+            buckets.addAll(getAllBucketsForPartition(tableId, partition));
+        }
+        return buckets;
+    }
+
     public Set<TableBucket> getAllBucketsForTable(long tableId) {
         Set<TableBucket> tableBuckets = new HashSet<>();
         tableAssignments
@@ -577,6 +654,11 @@ public class CoordinatorContext {
                             }
                         });
         return allReplicas;
+    }
+
+    public boolean hasPartitionsToDelete(long tableId) {
+        return partitionsToBeDeleted.stream()
+                .anyMatch(partition -> partition.getTableId() == tableId);
     }
 
     /**
@@ -691,6 +773,25 @@ public class CoordinatorContext {
         return bucketLeaderAndIsr;
     }
 
+    /** Whether role changes must wait for an uncertain publication on this bucket. */
+    public boolean isBulkLoadPublicationPending(TableBucket bucket) {
+        return unverifiedBulkLoadBuckets.contains(bucket);
+    }
+
+    /** Returns whether publication verification still needs bucket records for this table. */
+    public boolean hasPendingBulkLoadPublication(long tableId) {
+        return unverifiedBulkLoadBuckets.stream()
+                .anyMatch(bucket -> bucket.getTableId() == tableId);
+    }
+
+    void setBulkLoadPublicationPending(TableBucket bucket, boolean pending) {
+        if (pending) {
+            unverifiedBulkLoadBuckets.add(bucket);
+        } else {
+            unverifiedBulkLoadBuckets.remove(bucket);
+        }
+    }
+
     public void putBucketLeaderAndIsr(TableBucket tableBucket, LeaderAndIsr leaderAndIsr) {
         bucketLeaderAndIsr.put(tableBucket, leaderAndIsr);
     }
@@ -752,6 +853,7 @@ public class CoordinatorContext {
     }
 
     public void removeTable(long tableId) {
+        partitionBucketCounts.keySet().removeIf(partition -> partition.getTableId() == tableId);
         tablesToBeDeleted.remove(tableId);
         Map<Integer, List<Integer>> assignment = tableAssignments.remove(tableId);
         if (assignment != null) {
@@ -769,12 +871,30 @@ public class CoordinatorContext {
 
         TablePath tablePath = tablePathById.remove(tableId);
         if (tablePath != null) {
-            tableIdByPath.remove(tablePath);
+            tableIdByPath.remove(tablePath, tableId);
         }
-        tableInfoById.remove(tableId);
+        TableInfo removed = tableInfoById.remove(tableId);
+        if (removed instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) removed).getMainTableId();
+            indexTableIdsByMainTableId.computeIfPresent(
+                    mainTableId,
+                    (id, ids) -> {
+                        ids.remove(tableId);
+                        return ids.isEmpty() ? null : ids;
+                    });
+        } else {
+            indexTableIdsByMainTableId.remove(tableId);
+        }
     }
 
     public void removePartition(TablePartition tablePartition) {
+        assignedPartitions.computeIfPresent(
+                tablePartition.getTableId(),
+                (id, partitions) -> {
+                    partitions.remove(tablePartition.getPartitionId());
+                    return partitions.isEmpty() ? null : partitions;
+                });
+        partitionBucketCounts.remove(tablePartition);
         partitionsToBeDeleted.remove(tablePartition);
         Map<Integer, List<Integer>> assignment = partitionAssignments.remove(tablePartition);
         if (assignment != null) {
@@ -797,8 +917,10 @@ public class CoordinatorContext {
         PhysicalTablePath physicalTablePath =
                 pathByPartitionId.remove(tablePartition.getPartitionId());
         if (physicalTablePath != null) {
-            partitionIdByPath.remove(physicalTablePath);
+            partitionIdByPath.remove(physicalTablePath, tablePartition.getPartitionId());
         }
+
+        partitionInfoById.remove(tablePartition.getPartitionId());
     }
 
     public void initSeverTags(Map<Integer, ServerTag> initialServerTags) {
@@ -824,7 +946,10 @@ public class CoordinatorContext {
     private void clearTablesState() {
         tableAssignments.clear();
         partitionAssignments.clear();
+        assignedPartitions.clear();
+        partitionBucketCounts.clear();
         bucketLeaderAndIsr.clear();
+        unverifiedBulkLoadBuckets.clear();
         replicasOnOffline.clear();
         pendingLeaderActivationBuckets.clear();
         bucketStates.clear();
@@ -832,6 +957,7 @@ public class CoordinatorContext {
         tablePathById.clear();
         tableIdByPath.clear();
         tableInfoById.clear();
+        indexTableIdsByMainTableId.clear();
         pathByPartitionId.clear();
         partitionIdByPath.clear();
         kvBuckets.clear();
@@ -844,6 +970,7 @@ public class CoordinatorContext {
         liveCoordinatorServers.clear();
         shuttingDownTabletServers.clear();
         serverTags.clear();
+        partitionInfoById.clear();
     }
 
     public int getTotalPartitionCount() {

@@ -40,7 +40,7 @@ import org.apache.fluss.server.entity.ColumnGroupWriteData;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.ColumnGroupLog;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.ColumnGroupOffsetCheckpointFile;
@@ -74,7 +74,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
-import static org.apache.fluss.server.replica.ReplicaManager.COLUMN_GROUP_HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
+import static org.apache.fluss.server.replica.ColumnGroupReplicaSupport.COLUMN_GROUP_HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
@@ -1145,7 +1145,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                     new CompletableFuture<>();
             replicaManager.fetchLogRecords(
-                    new FetchParams(follower, Integer.MAX_VALUE),
+                    new FetchParamsBuilder(follower, Integer.MAX_VALUE).build(),
                     Collections.singletonMap(
                             plain, new FetchReqInfo(plainTableId, 10L, Integer.MAX_VALUE)),
                     null,
@@ -1161,7 +1161,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(
                         plain, new FetchReqInfo(plainTableId, 0L, Integer.MAX_VALUE)),
                 null,
@@ -1340,12 +1340,23 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        followerId,
-                        (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES).getBytes()),
+                new FetchParamsBuilder(
+                                followerId,
+                                (int)
+                                        conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES)
+                                                .getBytes())
+                        .build(),
                 Collections.singletonMap(
                         tb,
-                        new FetchReqInfo(TABLE_ID, baseOffset, Integer.MAX_VALUE, null, cursors)),
+                        new FetchReqInfo(
+                                TABLE_ID,
+                                baseOffset,
+                                Integer.MAX_VALUE,
+                                null,
+                                Collections.emptyMap(),
+                                cursors,
+                                -1L,
+                                Collections.emptyMap())),
                 null,
                 future::complete);
         FetchLogResultForBucket result = future.get(20, TimeUnit.SECONDS).get(tb);
@@ -1392,7 +1403,10 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             Map<String, Long> groupHeldEndOffsets) {
         CompletableFuture<FetchLogResultForBucket> future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, maxBytes, minBytes, maxWaitMs),
+                new FetchParamsBuilder(-1, maxBytes)
+                        .withMinFetchBytes(minBytes)
+                        .withMaxWaitMs(maxWaitMs)
+                        .build(),
                 Collections.singletonMap(
                         tb,
                         new FetchReqInfo(
@@ -1400,6 +1414,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
                                 offset,
                                 maxBytes,
                                 projection,
+                                Collections.emptyMap(),
                                 Collections.emptyMap(),
                                 baseHeldEndOffset,
                                 groupHeldEndOffsets)),
@@ -1420,9 +1435,15 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(
-                        tb, new FetchReqInfo(TABLE_ID, offset, Integer.MAX_VALUE, projection)),
+                        tb,
+                        new FetchReqInfo(
+                                TABLE_ID,
+                                offset,
+                                Integer.MAX_VALUE,
+                                projection,
+                                Collections.emptyMap())),
                 null,
                 future::complete);
         FetchLogResultForBucket result = future.get(20, TimeUnit.SECONDS).get(tb);

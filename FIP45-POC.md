@@ -1,6 +1,8 @@
 # FIP-45 proof of concept: column groups as shadow logs
 
-Branch `fip45-v2`, based on `apache/fluss` main at `da69aee23` (2026-09-03).
+Branch `fip45-v2-shadow-log`. Written on `apache/fluss` main at `da69aee23` and merged with main at
+`438f3679b` (version 1.1-SNAPSHOT); see "Merge with upstream main" at the end for what the merge
+changed.
 
 This branch implements the revised FIP-45 design that answers the dev@ review of the first
 proposal (see `FIP45-PLAN.md`). It covers work packages
@@ -8,8 +10,7 @@ WP1 (storage), WP2 (follower replication and the durable committed enrichment wa
 WP3 (read path and `listOffsets`) of that plan end to end, the part of WP4 that proves base
 tiering is decoupled from enrichment (late enrichment of tiered offsets, reads that stitch remote
 base rows with local group rows), plus the minimum of WP7 (client write API) needed to drive
-them. Unit and integration tests prove the contract. Everything beyond the first commit is
-uncommitted in the working tree.
+them. Unit and integration tests prove the contract.
 
 ## What changed, in one paragraph
 
@@ -30,10 +31,10 @@ merge-joins base and group rows by offset when it materialises `ScanRecord`s, so
 | Area | Files |
 |---|---|
 | Schema | `Schema` (column groups, base/group row types, name validation), `ColumnJsonSerde`, `TableDescriptor`, `TablePath`, `ColumnGroupSchemaGetter` |
-| Protocol | `FlussApi.proto`: `ProduceLogColumns*`, `PbColumnGroupRecords` on fetch responses (records, group high watermark, and for followers the leader's group `log_start_offset` and `log_end_offset`), `PbColumnGroupFetch` on fetch requests (`column_group_fetches = 5`: a follower's cursor per group, followers only), `base_held_end_offset = 6` and `PbColumnGroupHeld` (`column_groups_held = 7`: the end of the rows of a group a reader holds) on a client's per-bucket fetch request (per-stream cursor, see Reads), `column_group` on `ListOffsetsRequest`; `ApiKeys.PRODUCE_LOG_COLUMNS`; `Errors` 74 to 78 (78 = retriable `COLUMN_GROUP_SOURCE_NOT_COMMITTED`); `TabletServerGateway.produceLogColumns`; `ColumnGroupFetchResult`, `ProduceLogColumnsResultForBucket`, `CommonRpcMessageUtils` |
-| Server storage | `ColumnGroupLog` (leader and follower append, truncation, watermark seeding), `ColumnGroupAppendInfo`, `ColumnGroupReads` (the common offset range of a reader's response, group payload for readers and followers), `LogTablet` (load, append validation, follower append, ranged read, truncation rules, `logStorageStartOffset`, flush and drop of group logs), `LocalLog.convertToBatchEndOffsetMetadata`, `FlussPaths.columnGroupLogDir`, `ColumnGroupOffsetCheckpointFile` |
-| Server replication | `Replica` (group high watermark over the ISR, follower cursors, group-aware ISR expand and shrink, promotion rules, `acks=all` check), `FollowerColumnGroupState`, `ReplicaManager` (group watermark checkpoint and seeding, delayed `ProduceLogColumns`, truncation on becoming follower, mixed-sourcing fetch), `DelayedWrite`, `DelayedFetchLog`, `LeaderEndpoint`, `RemoteLeaderEndpoint`, `ReplicaFetcherThread`, `FetchReqInfo`, `FetchParams`, `ServerRpcMessageUtils` |
-| Server read/write | `Replica` (gate, group payload, group high watermark, `appendColumnsAsLeader`, group `listOffsets`), `ReplicaManager.appendColumnsToLog`, `ColumnGroupFetchPlan`, `FetchParams`, `LogReadInfo`, `ServerRpcMessageUtils`, `TabletService.produceLogColumns`, `FileLogProjection.lastProjectedOffset` |
+| Protocol | `FlussApi.proto`: `ProduceLogColumns*`, `PbColumnGroupRecords` on fetch responses (records, group high watermark, and for followers the leader's group `log_start_offset` and `log_end_offset`), `PbColumnGroupFetch` on fetch requests (`column_group_fetches = 6`: a follower's cursor per group, followers only), `base_held_end_offset = 7` and `PbColumnGroupHeld` (`column_groups_held = 8`: the end of the rows of a group a reader holds) on a client's per-bucket fetch request (per-stream cursor, see Reads), `column_group = 8` on `ListOffsetsRequest`, `column_groups = 13` on `PbFetchLogRespForBucket`; `ApiKeys.PRODUCE_LOG_COLUMNS` (1086); `Errors` 93 to 97 (97 = retriable `COLUMN_GROUP_SOURCE_NOT_COMMITTED`); `TabletServerGateway.produceLogColumns`; `ColumnGroupFetchResult`, `ProduceLogColumnsResultForBucket`, `CommonRpcMessageUtils` |
+| Server storage | `ColumnGroupLog` (leader and follower append, truncation, watermark seeding), `ColumnGroupAppendInfo`, `ColumnGroupReads` (the common offset range of a reader's response, group payload for readers and followers), `LogTablet` (load, append validation, follower append, ranged read, truncation rules, `readWithUpperBound`, flush and drop of group logs; the log storage start offset is upstream's `logStartOffsetExcludingLake`), `LocalLog.convertToBatchEndOffsetMetadata`, `FlussPaths.columnGroupLogDir`, `ColumnGroupOffsetCheckpointFile` |
+| Server replication | `Replica` (group high watermark over the ISR, follower cursors, group-aware ISR expand and shrink, promotion rules, `acks=all` check), `FollowerColumnGroupState`, `ReplicaManager` with `ColumnGroupReplicaSupport` (group watermark checkpoint and seeding, delayed `ProduceLogColumns`, truncation on becoming follower, mixed-sourcing fetch), `DelayedWrite`, `DelayedFetchLog`, `LeaderEndpoint`, `RemoteLeaderEndpoint`, `ReplicaFetcherThread`, `FetchReqInfo`, `FetchParams`, `ColumnGroupRpcMessageUtils` (called from `ServerRpcMessageUtils`) |
+| Server read/write | `Replica` (gate, group payload, group high watermark, `appendColumnsAsLeader`, group `listOffsets`), `ReplicaManager.appendColumnsToLog`, `ColumnGroupFetchPlan`, `FetchParams`, `LogReadInfo`, `ColumnGroupRpcMessageUtils`, `TabletService.produceLogColumns`, `FileLogProjection.lastProjectedOffset` |
 | Client write | `AppendWriter.appendColumns`, `AppendWriterImpl` (base-only physical row), `ColumnGroupWriter`, `WriterClient`, `RecordAccumulator` (base row type) |
 | Client read | `RetainedRows`, `HeldBatches` and `LogScannerStatus` (rows of the base log and of column groups kept between fetches), `ColumnGroupReadStats` (counters for tests and measurements), `ColumnGroupReadPlan`, `ColumnGroupStitcher`, `CompletedFetch`, `DefaultCompletedFetch`, `RemoteCompletedFetch` and `RemotePendingFetch` (stitching onto remote base segments), `LogFetcher`, `LogRecordReadContext` (physical row type factory) |
 | Tests | Server: `ColumnGroupLogTest` (storage, validation, follower append, truncation, unclean recovery, index-based ranged read, lake start offset, reset rule, drop), `ColumnGroupOffsetCheckpointFileTest`, `ColumnGroupReplicaTest` (leader side: watermark over the ISR and under concurrency, ISR rules, `acks`, checkpoint, common-range responses, base and group batches shipped once to a reader that holds them, base-only, group-only and mixed responses, the plausibility rule for held rows, parked readers, a table without groups), `ColumnGroupRemoteFetchTest` (gated reader on the remote path wakes, one common range across groups, retention passing a parked reader that holds base rows or group rows, a reader below the log storage start of a lake table), `ColumnGroupReplicationTest` (three replicas with real fetcher threads: propagation, failover, failover with a trailing follower watermark, reset through the fetcher, bootstrap; its `TestingReplicaManager` re-implements `becomeLeaderOrFollower`, see the note on the class). `ColumnGroupFilterSegmentsTest` (a simulated reader over eleven combinations of group batch and fetch size gets exactly the matching rows, every batch once, no group batch that is not needed, and holds only base rows that follow one another; several segments with a lagging group: a filtered read stops at the end of the range, the filtered end offset stays in it, a reader moved beyond the watermark by a filtered batch waits and is woken), `ColumnGroupFilterFetchTest` (a record batch filter is decided on the base row, a response that only moves past filtered rows is answered at once, the request fields of readers and followers are kept apart). Client: `RetainedRowsTest` (run for append-only batches and batches with change types, compressed and not: nothing held reads a released response buffer, an open batch is not copied or decoded again when its records are decoded, random batch boundaries against a stand-in server, every drop forgets the rows once, group rows that do not start at the position are not announced, filtered runs with rows of either stream held), `ColumnGroupFilterSegmentsITCase` (own cluster with small segments and no remote log storage: no matching row is skipped while the group lags by segments, sparse matches across segments), `ColumnGroupFilterITCase` (filter with group projections by value, a run of base batches dropped while group rows or base rows are held, base-only projection on the unchanged path), `ColumnGroupITCase` (contract, two groups, partitioned table, a wide group read across many fetches with seeks and a mid-batch start), `ColumnGroupHeldRowsITCase` (50,000-row shadow batches against 64 KB base fetches with every row checked and every batch shipped once, seeks, a wide and a narrow group together, three buckets of a partitioned table with per-bucket contexts and their closing), `ColumnGroupReplicationITCase` (replication factor 3, leader failover, a reader holding group rows across a leader change), `ColumnGroupRemoteLogITCase` (tiering, late enrichment, mixed sourcing). Plus the schema tests from the first POC |
@@ -50,10 +51,11 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   below the log storage start offset fails with `ColumnGroupSourceOffsetTruncatedException`; (3) a
   batch that straddles EWM_g or leaves a gap fails with `InvalidColumnGroupOffsetException`;
   (4) a batch that starts at EWM_g but whose last row is at or beyond the base high watermark
-  fails with the retriable `ColumnGroupSourceNotCommittedException` (error 78). Errors (2) and (3)
+  fails with the retriable `ColumnGroupSourceNotCommittedException` (error 97). Errors (2) and (3)
   carry the offset the group expects next.
 - The "log storage start offset" is the minimum of the local and the remote log start offsets
-  (`LogTablet.logStorageStartOffset()`). The lake start offset is not part of it: a lake-enabled
+  (upstream's `LogTablet.logStartOffsetExcludingLake()`, which answers the remote start when
+  the local log is empty). The lake start offset is not part of it: a lake-enabled
   table reports a `logStartOffset()` that may be far below what the log still holds, and those
   rows cannot be enriched. Offsets below the log storage start are trivially complete and the
   leader, and only the leader, advances the group log to it. Base rows that are tiered and
@@ -131,11 +133,11 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   offset that any stream reaches with what the reader holds plus what the response carries; a
   stream ships no batch that starts beyond that range.
 - A reader's held rows and a follower's group cursors are separate request fields, because
-  they are not the same kind of statement: a follower's entry (`column_group_fetches = 5`)
-  feeds CEW_g and the group's replication state, a reader's (`column_groups_held = 7`, and
-  `base_held_end_offset = 6`) is a hint that can at worst cause rows to be sent again. The
-  server reads each only from its sender (`ServerRpcMessageUtils.getFetchLogData`): fields 6
-  and 7 are ignored on a follower fetch and field 5 on a client fetch, also when a request
+  they are not the same kind of statement: a follower's entry (`column_group_fetches = 6`)
+  feeds CEW_g and the group's replication state, a reader's (`column_groups_held = 8`, and
+  `base_held_end_offset = 7`) is a hint that can at worst cause rows to be sent again. The
+  server reads each only from its sender (`ColumnGroupRpcMessageUtils.toFetchReqInfo`): fields 7
+  and 8 are ignored on a follower fetch and field 6 on a client fetch, also when a request
   carries both.
 - What a reader says it holds is believed only when plausible, per stream: log storage start
   <= p < held end, held end <= what is committed for that stream (the high watermark for the
@@ -145,7 +147,8 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   out, so it never holds rows of all of them). A wrong claim can therefore only cause rows to
   be sent again; the stitch is by offset, so it cannot produce a wrong row. Below the log
   storage start the fetch gets the usual out-of-range answer whatever is claimed.
-- The client drops retained rows on: a position change (seek, re-subscribe), unsubscribe, a
+- The client drops retained rows on: a position change (seek, re-subscribe, an assignment from
+  a committed offset or a completed offset reset), unsubscribe, a
   different leader for the bucket, an error or a failed request for the bucket, a response
   answered from remote storage, a response for a request that did not announce them, close.
   It keeps them when a response brings no records at all and no filtered end offset (reader at
@@ -160,20 +163,17 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   filtered end offset F moves the reader to F: held rows below F are dropped, held group rows
   from F on stay. The server answers such a fetch at once and does not count it as "returned
   nothing" (`DelayedFetchLog`).
-- A filtered read never goes beyond the end of the range a response covers
-  (`LocalLog.read`): when the segment that holds the max offset of the read gives nothing
-  because every batch up to that offset was dropped, the scan stops there and answers a
-  filtered end offset at most at the end of the batch that holds the last offset of the range.
-  It used to go on into the next segments without a bound, which skipped the base rows between
-  the range end and the segment end unseen and returned (or skipped) rows beyond the column
-  group's watermark: silent row loss whenever a group lagged by more than a segment. The bound
-  is applied to every read, also the high watermark bound of a plain table, where upstream has
-  the same loop. F can exceed CEW_g by less than one base batch (a batch is evaluated as a
-  whole); a reader moved there waits and is woken when CEW_g passes its position. As a second
-  line the client refuses a response whose base records go on behind a gap at or beyond the
-  smallest group watermark the same response reports (`CompletedFetch`, a `FetchException`,
-  the position does not move); a filtered end offset that is too large cannot be detected by
-  the client.
+- A filtered read never goes beyond the end of the range a response covers. Upstream main
+  now bounds the scan in `LocalLog.read` itself (it stops before a segment that starts at or
+  beyond the max offset of the read and answers a filtered end offset at most there); the bound
+  this proof of concept had added to that loop was dropped in the merge in favour of it. The
+  max offset of a column-group read is the end of the batch that holds the last offset of the
+  range (`LogTablet.readWithUpperBound`), so F can exceed CEW_g by less than one base batch (a
+  batch is evaluated as a whole); a reader moved there waits and is woken when CEW_g passes its
+  position. As a second line the client refuses a response whose base records go on behind a
+  gap at or beyond the smallest group watermark the same response reports (`CompletedFetch`, a
+  `FetchException`, the position does not move); a filtered end offset that is too large
+  cannot be detected by the client.
 - With a filter the base log is read first (`ColumnGroupReads.readFiltered`), up to the
   smallest CEW_g, and the filtered read reports the offset ranges of the batches that passed
   (`FetchDataInfo.getIncludedOffsetRanges`). Of each touched group only the batches are sent
@@ -259,9 +259,14 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
     -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-The fluss-server unit tests that write through a `ReplicaManager` fail with
-`DiskWriteLockedException` when the machine's disk is more than 85% full (the default of
-`server.data-disk.write-limit-ratio`); the new tests set the ratio to 1.0 themselves.
+The first build of a module set after the merge needs its dependencies built too (version
+1.1-SNAPSHOT): drop `-o` and add `-am` once. Both test commands run 80 (server) and 67 (client)
+tests. When a dependency changed but a module's own tests did not, delete that module's
+`target/test-classes` first: the incremental compiler does not notice, and stale test classes
+fail at run time with `NoSuchMethodError`.
+
+The column-group tests set `server.data-disk.write-limit-ratio` to 1.0 themselves, so they do
+not fail with `DiskWriteLockedException` on a disk that is more than 85% full.
 
 ## Not in this proof of concept
 
@@ -301,3 +306,40 @@ The fluss-server unit tests that write through a `ReplicaManager` fail with
   base rows received does not include rows read from remote segments.
 - Projection of a subset of a group's columns on the server (all group columns are shipped; the
   client selects) and Arrow-batch polling on projections touching groups.
+
+## Merge with upstream main
+
+The branch was merged with `apache/fluss` main at `438f3679b` (625 commits, 25 files with
+conflicts). What the merge changed in the proof of concept:
+
+- **Numbers.** Upstream took the numbers the proof of concept used, so its own moved (never
+  upstream's): `ApiKeys.PRODUCE_LOG_COLUMNS` 1065 to 1086; `Errors`
+  `INVALID_COLUMN_GROUP_OFFSET` 74 to 93, `COLUMN_GROUP_SOURCE_OFFSET_TRUNCATED` 75 to 94,
+  `UNKNOWN_COLUMN_GROUP` 76 to 95, `INVALID_COLUMN_GROUP_CONFIG` 77 to 96,
+  `COLUMN_GROUP_SOURCE_NOT_COMMITTED` 78 to 97; `ListOffsetsRequest.column_group` 7 to 8;
+  `PbFetchLogReqForBucket.column_group_fetches` 5 to 6, `base_held_end_offset` 6 to 7,
+  `column_groups_held` 7 to 8; `PbFetchLogRespForBucket.column_groups` 10 to 13.
+- **Upstream's in place of the proof of concept's.** The bound on the filtered scan in
+  `LocalLog.read` (upstream added one; `higherSegmentBelow` is gone) and
+  `LogTablet.logStartOffsetExcludingLake()` in place of `logStorageStartOffset()`.
+- **Renamed.** Upstream added `LogTablet.read(..., long endOffset)`, which bounds a read at an
+  exact offset and has the signature of the proof of concept's bounded read, which rounds the
+  bound up to the end of the batch. The latter is now `LogTablet.readWithUpperBound`; reads
+  touching column groups, with or without a filter, use it.
+- **Moved.** `ReplicaManager` and `ServerRpcMessageUtils` are at the 3000-line limit upstream
+  (2995 and 2992 lines), so the column-group code they held is in `ColumnGroupReplicaSupport`
+  and `ColumnGroupRpcMessageUtils`. `ReplicaManager` still exceeds the limit with the calls
+  alone (3082 lines) and has a `FileLength` suppression in `tools/maven/suppressions.xml`.
+- **New upstream features and column groups.**
+  - Variant shredding: the writer does not shred and the server ignores variant field hints
+    for a table with column groups (the hints are keyed by table column index, the base log
+    by position in the base row). Not tested with a variant column.
+  - Bucket rescaling: `ProduceLogColumns` and `listOffsets` with a column group do not carry or
+    check a routing bucket count. Not tested on a rescaled table.
+  - Sync index watermark reads apply to primary key tables only and do not meet column groups.
+  - Consumer groups and offset resets: the client drops retained rows when a bucket is
+    assigned from a committed offset and when an offset reset completes.
+  - The client classifies a failure while stitching like any other failure to read a batch
+    (upstream's `LogDecodeException` handling).
+  - The test base classes now create a `TabletServerMetricGroup` per test; tests read counters
+    from `replicaManager.getServerMetricGroup()`.

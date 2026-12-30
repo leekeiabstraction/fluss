@@ -27,6 +27,7 @@ import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
+import org.apache.fluss.server.coordinator.remote.RemoteDirSelector;
 import org.apache.fluss.server.coordinator.remote.RoundRobinRemoteDirSelector;
 import org.apache.fluss.server.coordinator.remote.WeightedRoundRobinRemoteDirSelector;
 import org.apache.fluss.server.storage.DiskWriteLimitConfigValidator;
@@ -276,6 +277,58 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExistingConfigOfOtherLakeFormatDoesNotBlockConfigChanges() throws Exception {
+        // the static server config isn't validated on startup, so it may carry a datalake config
+        // of a format that is not the datalake format of the cluster
+        Configuration configuration = new Configuration();
+        configuration.setString(DATALAKE_FORMAT.key(), "paimon");
+        configuration.setString("datalake.iceberg.type", "rest");
+        try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
+                new LakeCatalogDynamicLoader(configuration, null, true)) {
+            DynamicConfigManager dynamicConfigManager = createManager(configuration);
+            dynamicConfigManager.register(lakeCatalogDynamicLoader);
+            dynamicConfigManager.startup();
+
+            // the existing config is already ignored, it must not block other config changes
+            dynamicConfigManager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    "datalake.paimon.metastore",
+                                    "filesystem",
+                                    AlterConfigOpType.SET)));
+            assertThat(
+                            lakeCatalogDynamicLoader
+                                    .getLakeCatalogContainer()
+                                    .getDefaultTableLakeOptions())
+                    .isEqualTo(
+                            Collections.singletonMap(
+                                    "table.datalake.paimon.metastore", "filesystem"));
+
+            // changing the existing config or adding a new one of another format is still invalid
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.type",
+                                                            "hive",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.type' for 'paimon' datalake format");
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.warehouse",
+                                                            "/tmp/iceberg",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.warehouse' for 'paimon' datalake format");
+        }
+    }
+
+    @Test
     void testWrongLakeFormatPrefix() throws Exception {
         Configuration configuration = new Configuration();
         try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
@@ -430,6 +483,30 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testHistoricalLookupConfigsCanBeChangedDynamically() throws Exception {
+        DynamicConfigManager dynamicConfigManager = createManager(new Configuration());
+        dynamicConfigManager.startup();
+
+        dynamicConfigManager.alterConfigs(
+                Arrays.asList(
+                        new AlterConfig(
+                                ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE
+                                        .key(),
+                                "12",
+                                AlterConfigOpType.SET),
+                        new AlterConfig(
+                                ConfigOptions.NETTY_SERVER_MAX_QUEUED_HISTORICAL_REQUESTS.key(),
+                                "60",
+                                AlterConfigOpType.SET)));
+
+        assertThat(zookeeperClient.fetchEntityConfig())
+                .containsEntry(
+                        ConfigOptions.SERVER_HISTORICAL_PARTITION_THREAD_POOL_MAX_SIZE.key(), "12")
+                .containsEntry(
+                        ConfigOptions.NETTY_SERVER_MAX_QUEUED_HISTORICAL_REQUESTS.key(), "60");
+    }
+
+    @Test
     void testPreventInvalidConfig() throws Exception {
         // Test that generic type validation prevents invalid config values
         Configuration configuration = new Configuration();
@@ -534,6 +611,32 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExplicitManagedOverrideAndDisabledReset() throws Exception {
+        String key = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key();
+        Configuration config = new Configuration();
+        config.setString(key, "0b");
+        DynamicConfigManager manager = createManager(config);
+        manager.startup();
+        AlterConfig reset = new AlterConfig(key, null, AlterConfigOpType.DELETE);
+        assertThatThrownBy(
+                        () ->
+                                manager.alterConfigs(
+                                        Arrays.asList(
+                                                new AlterConfig(key, "0b", AlterConfigOpType.SET),
+                                                reset)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(key);
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+        manager.alterConfigs(
+                Collections.singletonList(new AlterConfig(key, "8mb", AlterConfigOpType.SET)));
+        manager.alterConfigs(Collections.singletonList(reset));
+        assertThat(manager.describeConfigs())
+                .contains(
+                        new ConfigEntry(key, "0b", ConfigEntry.ConfigSource.INITIAL_SERVER_CONFIG));
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+    }
+
+    @Test
     void testDynamicSnapshotIntervalChange() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofMinutes(10));
@@ -626,6 +729,121 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testDynamicRebalanceMaxInflightTasksChange() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        DynamicConfigManager dynamicConfigManager = createManager(configuration);
+        RebalanceConcurrencyConfigRecorder recorder = new RebalanceConcurrencyConfigRecorder();
+        dynamicConfigManager.registerAndApplyCurrentConfig(recorder);
+        dynamicConfigManager.startup();
+
+        assertThat(recorder.value).isEqualTo(1);
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "5",
+                                AlterConfigOpType.SET)));
+
+        assertThat(zookeeperClient.fetchEntityConfig())
+                .containsEntry(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(), "5");
+        assertThat(recorder.value).isEqualTo(5);
+
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "2",
+                                AlterConfigOpType.SET)));
+        assertThat(recorder.value).isEqualTo(2);
+
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                null,
+                                AlterConfigOpType.DELETE)));
+        assertThat(zookeeperClient.fetchEntityConfig())
+                .doesNotContainKey(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key());
+        assertThat(recorder.value).isEqualTo(1);
+    }
+
+    @Test
+    void testLateRegisterReceivesCurrentDynamicRebalanceMaxInflightTasks() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        DynamicConfigManager dynamicConfigManager = createManager(configuration);
+        dynamicConfigManager.startup();
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "4",
+                                AlterConfigOpType.SET)));
+
+        RebalanceConcurrencyConfigRecorder recorder = new RebalanceConcurrencyConfigRecorder();
+        dynamicConfigManager.registerAndApplyCurrentConfig(recorder);
+
+        assertThat(recorder.value).isEqualTo(4);
+
+        dynamicConfigManager.unregister(recorder);
+        dynamicConfigManager.alterConfigs(
+                Collections.singletonList(
+                        new AlterConfig(
+                                ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS.key(),
+                                "6",
+                                AlterConfigOpType.SET)));
+        assertThat(recorder.value).isEqualTo(4);
+    }
+
+    @Test
+    void testRestoreDefaultRemoteDataDirAfterUpgrade() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        String key = ConfigOptions.REMOTE_DATA_DIRS.key();
+        String reordered = "/tmp/other," + DEFAULT_REMOTE_DATA_DIR;
+        String corrected = DEFAULT_REMOTE_DATA_DIR + ",/tmp/other";
+
+        // An older coordinator could persist a different first entry before the upgrade.
+        zookeeperClient.upsertServerEntityConfig(Collections.singletonMap(key, reordered));
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager manager = createManager(configuration);
+            manager.register(loader);
+            manager.startup();
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "1,1",
+                                    AlterConfigOpType.SET)));
+            Map<String, String> beforeRepair = zookeeperClient.fetchEntityConfig();
+            assertThat(beforeRepair)
+                    .containsEntry(key, reordered)
+                    .containsEntry(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), "1,1");
+
+            AlterConfig addDirectory =
+                    new AlterConfig(key, reordered + ",/tmp/third", AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(addDirectory)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).isEqualTo(beforeRepair);
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(key, corrected, AlterConfigOpType.SET)));
+            assertThat(loader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo(DEFAULT_REMOTE_DATA_DIR);
+
+            AlterConfig invalid = new AlterConfig(key, reordered, AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(invalid)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).containsEntry(key, corrected);
+        }
+    }
+
+    @Test
     void testDynamicReconfigurationOfRemoteDataDirs() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.REMOTE_DATA_DIR, "hdfs://default-dir");
@@ -673,6 +891,76 @@ public class DynamicConfigChangeTest {
                     () ->
                             assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
                                     .isInstanceOf(WeightedRoundRobinRemoteDirSelector.class));
+        }
+    }
+
+    @Test
+    void testDeleteDynamicRemoteDataDirsAndResetStrategy() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, "hdfs://dir1");
+
+        try (RemoteDirDynamicLoader remoteDirDynamicLoader =
+                new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager dynamicConfigManager = createManager(configuration);
+            dynamicConfigManager.register(remoteDirDynamicLoader);
+            dynamicConfigManager.startup();
+
+            dynamicConfigManager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS.key(),
+                                    "hdfs://dir1,hdfs://dir2",
+                                    AlterConfigOpType.SET)));
+            RemoteDirSelector selector = remoteDirDynamicLoader.getRemoteDirSelector();
+
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            ConfigOptions.REMOTE_DATA_DIRS.key(),
+                                                            null,
+                                                            AlterConfigOpType.DELETE))))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("must contain all existing remote data directories");
+            assertThat(
+                            zookeeperClient
+                                    .fetchEntityConfig()
+                                    .get(ConfigOptions.REMOTE_DATA_DIRS.key()))
+                    .isEqualTo("hdfs://dir1,hdfs://dir2");
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector()).isSameAs(selector);
+
+            dynamicConfigManager.alterConfigs(
+                    Arrays.asList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_STRATEGY.key(),
+                                    ConfigOptions.RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN.name(),
+                                    AlterConfigOpType.SET),
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "0,1",
+                                    AlterConfigOpType.SET)));
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
+                    .isInstanceOf(WeightedRoundRobinRemoteDirSelector.class);
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir2");
+
+            dynamicConfigManager.alterConfigs(
+                    Arrays.asList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_STRATEGY.key(),
+                                    null,
+                                    AlterConfigOpType.DELETE),
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    null,
+                                    AlterConfigOpType.DELETE)));
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector())
+                    .isInstanceOf(RoundRobinRemoteDirSelector.class);
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir1");
+            assertThat(remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo("hdfs://dir2");
         }
     }
 
@@ -1215,5 +1503,17 @@ public class DynamicConfigChangeTest {
                         .findFirst()
                         .get();
         assertThat(entry.value()).isEqualTo("******");
+    }
+
+    private static final class RebalanceConcurrencyConfigRecorder implements ServerReconfigurable {
+        private int value;
+
+        @Override
+        public void validate(Configuration newConfig) throws ConfigException {}
+
+        @Override
+        public void reconfigure(Configuration newConfig) {
+            value = newConfig.get(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS);
+        }
     }
 }

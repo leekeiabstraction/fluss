@@ -21,8 +21,10 @@
 //! and label sets. Families for future capabilities are added alongside their implementations.
 //!
 //! Labels describe an operation or a bounded outcome. `cluster`, sourced from validated configuration, is the
-//! only resource-name label the gateway itself emits.
+//! only resource-name label the gateway itself emits. Configured Gateway and instance identities are attached
+//! to every family as global labels.
 
+use crate::config::ServerConfig;
 use log::{LevelFilter, Log, Metadata, Record};
 use metrics::Unit;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -51,6 +53,12 @@ impl Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 static METRICS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+const GATEWAY_ID_LABEL: &str = "gateway_id";
+const INSTANCE_ID_LABEL: &str = "instance_id";
+const HOST_LABEL: &str = "host";
+#[cfg(test)]
+const IDENTITY_LABELS: &[&str] = &[GATEWAY_ID_LABEL, INSTANCE_ID_LABEL, HOST_LABEL];
 
 /// Buckets for the duration histograms, spanning a fast local answer to a request that runs into the
 /// configured deadline.
@@ -98,9 +106,7 @@ pub const METRIC_DEFINITIONS: &[MetricDefinition] = &[
         "REST request duration.",
         &["cluster", "method", "operation"],
     ),
-    // Connection families, reported per configured cluster by the backend runtime. The per-user
-    // act-as pool of the user identity mode reports into the same families when it arrives: they count the
-    // Fluss connections the gateway holds for a cluster, whoever they are opened for.
+    // Count connections per cluster to keep user identities out of metric labels.
     metric(
         "fluss_gateway_connections_active",
         MetricKind::Gauge,
@@ -197,20 +203,33 @@ pub fn init_logging() {
 }
 
 /// Installs the process-wide Prometheus recorder before the Fluss client creates metric handles.
-pub fn init_metrics(enabled: bool) -> Result<(), String> {
-    if !enabled || METRICS_HANDLE.get().is_some() {
+pub fn init_metrics(server: &ServerConfig) -> Result<(), String> {
+    if !server.metrics.enabled || METRICS_HANDLE.get().is_some() {
         return Ok(());
     }
-    let recorder = PrometheusBuilder::new()
-        .set_buckets(DURATION_BUCKETS)
-        .map_err(|error| format!("failed to configure histogram buckets: {error}"))?
-        .build_recorder();
+    let recorder = prometheus_builder(server)?.build_recorder();
     let handle = recorder.handle();
     metrics::set_global_recorder(recorder)
         .map_err(|error| format!("failed to install Prometheus recorder: {error}"))?;
     let _ = METRICS_HANDLE.set(handle);
     describe_metrics();
     Ok(())
+}
+
+fn prometheus_builder(server: &ServerConfig) -> Result<PrometheusBuilder, String> {
+    let mut builder = PrometheusBuilder::new()
+        .set_buckets(DURATION_BUCKETS)
+        .map_err(|error| format!("failed to configure histogram buckets: {error}"))?;
+    for (key, value) in [
+        (GATEWAY_ID_LABEL, server.gateway_id.as_deref()),
+        (INSTANCE_ID_LABEL, server.instance_id.as_deref()),
+        (HOST_LABEL, server.host.as_deref()),
+    ] {
+        if let Some(value) = value {
+            builder = builder.add_global_label(key, value.to_string());
+        }
+    }
+    Ok(builder)
 }
 
 /// Records one completed REST request against the matched route template, never the raw URI.
@@ -242,6 +261,7 @@ pub fn metrics_handle() -> Option<PrometheusHandle> {
 
 /// Records one Fluss connection opened for a configured cluster.
 pub fn connection_created(cluster: &str) {
+    active_connections(cluster).increment(1.0);
     metrics::counter!(
         "fluss_gateway_connections_created_total",
         "cluster" => cluster.to_string()
@@ -253,6 +273,7 @@ pub fn connection_created(cluster: &str) {
 ///
 /// `reason` comes from a fixed vocabulary, never from an error message, so the label stays bounded.
 pub fn connection_closed(cluster: &str, reason: &'static str) {
+    active_connections(cluster).decrement(1.0);
     metrics::counter!(
         "fluss_gateway_connections_closed_total",
         "cluster" => cluster.to_string(),
@@ -261,13 +282,11 @@ pub fn connection_closed(cluster: &str, reason: &'static str) {
     .increment(1);
 }
 
-/// Sets how many Fluss connections the gateway currently holds for a configured cluster.
-pub fn connections_active(cluster: &str, active: usize) {
+fn active_connections(cluster: &str) -> metrics::Gauge {
     metrics::gauge!(
         "fluss_gateway_connections_active",
         "cluster" => cluster.to_string()
     )
-    .set(active as f64);
 }
 
 /// Records rows submitted to a configured cluster, including indeterminate completions.
@@ -518,6 +537,11 @@ mod tests {
                 assert!(
                     !FORBIDDEN.contains(label),
                     "metric {} has forbidden label {label}",
+                    definition.name
+                );
+                assert!(
+                    !IDENTITY_LABELS.contains(label),
+                    "metric {} shadows global identity label {label}",
                     definition.name
                 );
             }

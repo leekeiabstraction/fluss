@@ -25,6 +25,9 @@ import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.metadata.{TableDescriptor, TablePath}
 import org.apache.fluss.row.InternalRow
 import org.apache.fluss.server.testutils.FlussClusterExtension
+import org.apache.fluss.spark.utils.FlussConnectionCache
+import org.apache.fluss.testutils.TestTableNames
+import org.apache.fluss.utils.IOUtils
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.QueryTest
@@ -42,11 +45,13 @@ class FlussSparkTestBase extends QueryTest with SharedSparkSession {
   protected var conn: Connection = _
   protected var admin: Admin = _
 
-  protected val flussServer: FlussClusterExtension =
-    FlussClusterExtension.builder
-      .setClusterConf(flussConf)
-      .setNumOfTabletServers(3)
-      .build
+  private var tableNames = new TestTableNames()
+
+  protected lazy val flussServer: FlussClusterExtension = flussClusterBuilder().build
+
+  /** The builder of the Fluss cluster. */
+  protected def flussClusterBuilder(): FlussClusterExtension.Builder =
+    FlussClusterExtension.builder.setClusterConf(flussConf).setNumOfTabletServers(3)
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf
@@ -66,17 +71,30 @@ class FlussSparkTestBase extends QueryTest with SharedSparkSession {
   }
 
   override protected def afterAll(): Unit = {
-    super.afterAll()
-    if (admin != null) {
-      admin.close()
-      admin = null
+    try {
+      super.afterAll()
+    } finally {
+      try {
+        IOUtils.closeAll(
+          admin,
+          conn,
+          () => FlussConnectionCache.clearIdleConnections(),
+          () => flussServer.close())
+      } finally {
+        admin = null
+        conn = null
+      }
     }
-    if (conn != null) {
-      conn.close()
-      conn = null
-    }
-    flussServer.close()
   }
+
+  override protected def beforeEach(): Unit = {
+    super.beforeEach()
+    // ScalaTest reuses the suite instance, so each test needs a fresh naming scope.
+    tableNames = new TestTableNames()
+  }
+
+  /** Returns a stable table name within the current test invocation. */
+  protected def scopedTableName(name: String): String = tableNames.tableName(name)
 
   def createTablePath(tableName: String): TablePath = {
     TablePath.of(DEFAULT_DATABASE, tableName)

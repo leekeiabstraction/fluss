@@ -18,14 +18,19 @@
 package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
+import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CopyOnWriteMap;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
@@ -44,6 +49,8 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 abstract class AbstractLookuper implements Lookuper {
     protected final TableInfo tableInfo;
 
+    protected final KvKeyLayout keyLayout;
+
     protected final MetadataUpdater metadataUpdater;
 
     protected final LookupClient lookupClient;
@@ -58,12 +65,39 @@ abstract class AbstractLookuper implements Lookuper {
      */
     private final CopyOnWriteMap<Short, FixedSchemaDecoder> decoders;
 
+    KeyEncoder createKeyEncoder(RowType rowType, List<String> keys) {
+        return tableInfo.isIndexTable()
+                ? KeyEncoder.ofIndexKeyEncoder(rowType, keys)
+                : KeyEncoder.ofPrimaryKeyEncoder(
+                        rowType, keys, tableInfo.getTableConfig(), tableInfo.isDefaultBucketKey());
+    }
+
+    KeyEncoder createBucketKeyEncoder(RowType rowType, List<String> keys, KeyEncoder keyEncoder) {
+        List<String> bucketKeys = tableInfo.getBucketKeys();
+        if (tableInfo.isIndexTable()) {
+            return keys.equals(bucketKeys)
+                    ? keyEncoder
+                    : KeyEncoder.ofIndexKeyEncoder(rowType, bucketKeys);
+        }
+        if (keys.equals(bucketKeys)
+                && !tableInfo.getTableConfig().getDataLakeFormat().isPresent()) {
+            return keyEncoder;
+        }
+        return KeyEncoder.ofBucketKeyEncoder(
+                rowType,
+                bucketKeys,
+                tableInfo.getTableConfig(),
+                tableInfo.isDefaultBucketKey(),
+                keyEncoder);
+    }
+
     AbstractLookuper(
             TableInfo tableInfo,
             MetadataUpdater metadataUpdater,
             LookupClient lookupClient,
             SchemaGetter schemaGetter) {
         this.tableInfo = tableInfo;
+        this.keyLayout = tableInfo.getTableConfig().getKvKeyLayout();
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
         this.targetSchemaId = (short) tableInfo.getSchemaId();
@@ -74,6 +108,17 @@ abstract class AbstractLookuper implements Lookuper {
                 targetSchemaId,
                 new FixedSchemaDecoder(
                         tableInfo.getTableConfig().getKvFormat(), tableInfo.getSchema()));
+    }
+
+    protected PartitionRoutingInfo resolvePartitionRouting(String partitionName) {
+        PhysicalTablePath partitionPath =
+                PhysicalTablePath.of(tableInfo.getTablePath(), partitionName);
+        metadataUpdater.checkAndUpdatePartitionMetadata(partitionPath);
+
+        Cluster cluster = metadataUpdater.getCluster();
+        long partitionId = cluster.getPartitionIdOrElseThrow(partitionPath);
+        int bucketCount = cluster.getBucketCountOrFallback(tableInfo, partitionId);
+        return new PartitionRoutingInfo(partitionId, bucketCount);
     }
 
     protected void handleLookupResponse(
@@ -177,5 +222,23 @@ abstract class AbstractLookuper implements Lookuper {
             rowList.add(row);
         }
         return new LookupResult(rowList);
+    }
+
+    static final class PartitionRoutingInfo {
+        private final long partitionId;
+        private final int bucketCount;
+
+        private PartitionRoutingInfo(long partitionId, int bucketCount) {
+            this.partitionId = partitionId;
+            this.bucketCount = bucketCount;
+        }
+
+        long getPartitionId() {
+            return partitionId;
+        }
+
+        int getBucketCount() {
+            return bucketCount;
+        }
     }
 }

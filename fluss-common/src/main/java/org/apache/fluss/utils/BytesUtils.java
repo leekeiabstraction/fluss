@@ -18,11 +18,8 @@
 package org.apache.fluss.utils;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.utils.crc.Java;
 
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 /** Utils for bytes. */
 @Internal
@@ -47,115 +44,31 @@ public final class BytesUtils {
      */
     public static byte[] toArray(ByteBuffer buffer, int offset, int size) {
         byte[] dest = new byte[size];
-        if (buffer.hasArray()) {
-            System.arraycopy(
-                    buffer.array(),
-                    buffer.position() + buffer.arrayOffset() + offset,
-                    dest,
-                    0,
-                    size);
-        } else {
-            int pos = buffer.position();
-            buffer.position(pos + offset);
-            buffer.get(dest);
-            buffer.position(pos);
-        }
+        copyTo(buffer, offset, dest, 0, size);
         return dest;
     }
 
     /**
-     * Check if the given first byte array ({@code prefix}) is a prefix of the second byte array
-     * ({@code bytes}).
-     *
-     * @param prefix the prefix byte array
-     * @param bytes the byte array to check if it has the prefix
-     * @return true if the given bytes has the given prefix, false otherwise.
+     * Copies the remaining bytes from the buffer into {@code dest} starting at {@code destOffset},
+     * without changing the buffer's position or limit.
      */
-    public static boolean prefixEquals(byte[] prefix, byte[] bytes) {
-        return BEST_EQUAL_COMPARER.prefixEquals(prefix, bytes);
+    public static void copyTo(ByteBuffer buffer, byte[] dest, int destOffset) {
+        copyTo(buffer, 0, dest, destOffset, buffer.remaining());
     }
 
-    // -------------------------------------------------------------------------------------------
-
-    private static final BytesPrefixComparer BEST_EQUAL_COMPARER;
-
-    static {
-        if (Java.IS_JAVA9_COMPATIBLE) {
-            BEST_EQUAL_COMPARER = new Java9BytesPrefixComparer();
+    private static void copyTo(
+            ByteBuffer buffer, int srcOffset, byte[] dest, int destOffset, int size) {
+        if (buffer.hasArray()) {
+            System.arraycopy(
+                    buffer.array(),
+                    buffer.position() + buffer.arrayOffset() + srcOffset,
+                    dest,
+                    destOffset,
+                    size);
         } else {
-            BEST_EQUAL_COMPARER = new PureJavaBytesPrefixComparer();
-        }
-    }
-
-    /** Compare two byte arrays for equality. */
-    private interface BytesPrefixComparer {
-
-        /**
-         * Check if the given first byte array ({@code prefix}) is a prefix of the second byte array
-         * ({@code bytes}).
-         *
-         * @param prefix The prefix byte array
-         * @param bytes The byte array to check if it has the prefix
-         * @return true if the given bytes has the given prefix, false otherwise
-         */
-        boolean prefixEquals(byte[] prefix, byte[] bytes);
-    }
-
-    private static final class Java9BytesPrefixComparer implements BytesPrefixComparer {
-        private static final Method EQUALS_METHOD;
-
-        static {
-            try {
-                EQUALS_METHOD =
-                        Class.forName(Arrays.class.getName())
-                                .getMethod(
-                                        "equals",
-                                        byte[].class,
-                                        int.class,
-                                        int.class,
-                                        byte[].class,
-                                        int.class,
-                                        int.class);
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to load Arrays.equals method", e);
-            }
-        }
-
-        @Override
-        public boolean prefixEquals(byte[] prefix, byte[] bytes) {
-            if (prefix.length > bytes.length) {
-                return false;
-            }
-            try {
-                int fromIndex = 0; // inclusive
-                int toIndex = prefix.length; // exclusive
-                return (boolean)
-                        EQUALS_METHOD.invoke(
-                                null, prefix, fromIndex, toIndex, bytes, fromIndex, toIndex);
-            } catch (Throwable e) {
-                // should never happen
-                throw new RuntimeException(e);
-            }
-        }
-    }
-
-    /**
-     * A pure Java implementation of the {@link BytesPrefixComparer} that does not rely on Java 9
-     * APIs and compares bytes one by one which is slower.
-     */
-    private static final class PureJavaBytesPrefixComparer implements BytesPrefixComparer {
-
-        @Override
-        public boolean prefixEquals(byte[] prefix, byte[] bytes) {
-            if (prefix.length > bytes.length) {
-                return false;
-            }
-            for (int i = 0; i < prefix.length; i++) {
-                if (prefix[i] != bytes[i]) {
-                    return false;
-                }
-            }
-            return true;
+            ByteBuffer duplicate = buffer.duplicate();
+            duplicate.position(duplicate.position() + srcOffset);
+            duplicate.get(dest, destOffset, size);
         }
     }
 }

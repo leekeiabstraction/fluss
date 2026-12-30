@@ -17,20 +17,28 @@
 
 package org.apache.fluss.server.metadata;
 
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.IndexRegistration;
+import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.TableRegistration;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -53,23 +61,74 @@ public abstract class ZkBasedMetadataProvider implements MetadataProvider {
     public List<TableMetadata> getTablesMetadataFromZK(Collection<TablePath> tablePaths) {
         try {
             Map<TablePath, TableInfo> path2Info = metadataManager.getTables(tablePaths);
-            Map<Long, TableInfo> id2Info =
-                    path2Info.values().stream()
-                            .collect(Collectors.toMap(TableInfo::getTableId, info -> info));
-            // Fetch all table metadata from ZooKeeper
+            Set<Long> tableIdsToFetch = new HashSet<>();
+            Map<TablePath, Schema> indexedSchemas = new HashMap<>();
+            for (TablePath path : tablePaths) {
+                TableInfo info = path2Info.get(path);
+                if (info == null) {
+                    throw new TableNotExistException("Table '" + path + "' does not exist.");
+                }
+                tableIdsToFetch.add(info.getTableId());
+                if (!info.getSchema().getIndexes().isEmpty()) {
+                    indexedSchemas.put(path, info.getSchema());
+                }
+            }
+            Map<TablePath, Map<String, IndexRegistration>> registrations =
+                    indexedSchemas.isEmpty()
+                            ? Collections.emptyMap()
+                            : zkClient.getIndexRegistrationsForTables(indexedSchemas);
+            for (TablePath path : indexedSchemas.keySet()) {
+                TableInfo info = path2Info.get(path);
+                for (Schema.Index index : info.getSchema().getIndexes()) {
+                    IndexRegistration registration =
+                            registrations
+                                    .getOrDefault(path, Collections.emptyMap())
+                                    .get(index.getIndexName());
+                    if (registration == null
+                            || registration.getMainTableId() != info.getTableId()) {
+                        throw new LeaderNotAvailableException(
+                                "Missing or stale index registration for "
+                                        + path
+                                        + ": "
+                                        + index.getIndexName());
+                    }
+                    tableIdsToFetch.add(registration.getIndexTableId());
+                }
+            }
             Map<Long, List<BucketMetadata>> metadataForTables =
-                    zkClient.getBucketMetadataForTables(id2Info.keySet());
+                    zkClient.getBucketMetadataForTables(tableIdsToFetch);
             // we should iterate on the input tablePaths to guarantee the result contains all tables
             List<TableMetadata> result = new ArrayList<>();
             for (TablePath path : tablePaths) {
                 TableInfo tableInfo = path2Info.get(path);
-                if (tableInfo == null) {
-                    throw new TableNotExistException("Table '" + path + "' does not exist.");
-                }
                 // the metadata maybe null when the table assignment not generated yet.
                 List<BucketMetadata> metadata = metadataForTables.get(tableInfo.getTableId());
-                TableMetadata tableMetadata = new TableMetadata(tableInfo, metadata);
-                result.add(tableMetadata);
+                if (!tableInfo.isPartitioned()) {
+                    validateAssignment(metadata, tableInfo.getNumBuckets(), path.toString());
+                }
+                if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                    result.add(new TableMetadata(tableInfo, metadata));
+                    continue;
+                }
+                List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+                for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                    IndexRegistration registration =
+                            registrations.get(path).get(index.getIndexName());
+                    List<BucketMetadata> indexBuckets =
+                            metadataForTables.get(registration.getIndexTableId());
+                    validateAssignment(
+                            indexBuckets,
+                            registration.getBucketCount(),
+                            "index " + registration.getIndexTableId());
+                    indexes.add(
+                            new TableMetadata.IndexMetadata(
+                                    registration.getIndexTableId(),
+                                    index.getIndexName(),
+                                    registration.getBucketCount(),
+                                    indexBuckets,
+                                    false));
+                }
+                result.add(new TableMetadata(tableInfo, metadata, false, null, indexes));
             }
             return result;
         } catch (Exception e) {
@@ -86,10 +145,18 @@ public abstract class ZkBasedMetadataProvider implements MetadataProvider {
         try {
             Map<Long, String> partitionId2PartitionName = new HashMap<>();
             Map<Long, Long> partitionId2TableId = new HashMap<>();
-            Map<PhysicalTablePath, TablePartition> partitionIds =
-                    zkClient.getPartitionIds(partitionPaths);
+            // Read the table epoch before registrations: the first rescale atomically backfills
+            // legacy partition counts together with advancing that epoch.
+            Map<TablePath, TableRegistration> tables =
+                    zkClient.getRawTableRegistrations(
+                            partitionPaths.stream()
+                                    .map(PhysicalTablePath::getTablePath)
+                                    .collect(Collectors.toSet()));
+            Map<PhysicalTablePath, PartitionRegistration> registrations =
+                    zkClient.getPartitionRegistrations(partitionPaths);
+            Map<Long, Integer> counts = new HashMap<>();
             for (PhysicalTablePath partitionPath : partitionPaths) {
-                TablePartition partition = partitionIds.get(partitionPath);
+                PartitionRegistration partition = registrations.get(partitionPath);
                 if (partition == null) {
                     throw new PartitionNotExistException(
                             "Table partition '" + partitionPath + "' does not exist.");
@@ -97,28 +164,54 @@ public abstract class ZkBasedMetadataProvider implements MetadataProvider {
                 partitionId2PartitionName.put(
                         partition.getPartitionId(), checkNotNull(partitionPath.getPartitionName()));
                 partitionId2TableId.put(partition.getPartitionId(), partition.getTableId());
+                TableRegistration table = tables.get(partitionPath.getTablePath());
+                if (table == null || table.tableId != partition.getTableId()) {
+                    throw new StaleMetadataException(
+                            "Table registration changed while reading partition '"
+                                    + partitionPath
+                                    + "'.");
+                }
+                counts.put(
+                        partition.getPartitionId(),
+                        partition.getBucketCountOrDefault(
+                                table.bucketCount, table.bucketCountEpoch));
             }
             List<PartitionMetadata> result = new ArrayList<>();
             // Fetch all table metadata from ZooKeeper
-            zkClient.getBucketMetadataForPartitions(partitionId2TableId.keySet())
-                    .forEach(
-                            (partitionId, bucketMetadataList) -> {
-                                long tableId = partitionId2TableId.get(partitionId);
-                                String partitionName = partitionId2PartitionName.get(partitionId);
-                                PartitionMetadata partitionMetadata =
-                                        new PartitionMetadata(
-                                                tableId,
-                                                partitionName,
-                                                partitionId,
-                                                bucketMetadataList);
-                                result.add(partitionMetadata);
-                            });
+            Map<Long, List<BucketMetadata>> assignments =
+                    zkClient.getBucketMetadataForPartitions(partitionId2TableId.keySet());
+            counts.forEach(
+                    (partitionId, count) -> {
+                        List<BucketMetadata> bucketMetadataList = assignments.get(partitionId);
+                        long tableId = partitionId2TableId.get(partitionId);
+                        String partitionName = partitionId2PartitionName.get(partitionId);
+                        validateAssignment(bucketMetadataList, count, "partition " + partitionId);
+                        PartitionMetadata partitionMetadata =
+                                new PartitionMetadata(
+                                        tableId,
+                                        partitionName,
+                                        partitionId,
+                                        bucketMetadataList,
+                                        count);
+                        result.add(partitionMetadata);
+                    });
             return result;
         } catch (Exception e) {
             if (e instanceof RuntimeException) {
                 throw (RuntimeException) e;
             }
             throw new RuntimeException("Failed to fetch partition metadata from ZooKeeper", e);
+        }
+    }
+
+    private static void validateAssignment(List<BucketMetadata> buckets, int count, String target) {
+        if (buckets == null || count <= 0 || buckets.size() != count) {
+            throw new StaleMetadataException("Incomplete bucket assignment for " + target);
+        }
+        for (BucketMetadata bucket : buckets) {
+            if (bucket.getBucketId() < 0 || bucket.getBucketId() >= count) {
+                throw new StaleMetadataException("Invalid bucket assignment for " + target);
+            }
         }
     }
 }

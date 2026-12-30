@@ -23,6 +23,7 @@ import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
 import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.lance.LanceConfig;
 import org.apache.fluss.lake.lance.utils.LanceArrowUtils;
 import org.apache.fluss.lake.lance.utils.LanceDatasetAdapter;
@@ -68,11 +69,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The UT for tiering to Lance via {@link LanceLakeTieringFactory}. */
 class LanceTieringTest {
@@ -91,6 +94,40 @@ class LanceTieringTest {
 
     private static Stream<Arguments> tieringWriteArgs() {
         return Stream.of(Arguments.of(false), Arguments.of(true));
+    }
+
+    @Test
+    void testPositionDeletesAreUnsupported() throws Exception {
+        TablePath tablePath = TablePath.of("lance", "position_deletes_unsupported");
+        Map<String, String> customProperties = new HashMap<>();
+        customProperties.put(
+                "embedding" + LanceArrowUtils.FIXED_SIZE_LIST_SIZE_SUFFIX,
+                String.valueOf(EMBEDDING_LIST_SIZE));
+        LanceConfig config =
+                LanceConfig.from(
+                        configuration.toMap(),
+                        customProperties,
+                        tablePath.getDatabaseName(),
+                        tablePath.getTableName());
+        Schema schema = createTable(config, customProperties);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .customProperties(customProperties)
+                        .build();
+        TableInfo tableInfo =
+                TableInfo.of(tablePath, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+
+        try (LakeWriter<LanceWriteResult> lakeWriter =
+                createLakeWriter(tablePath, 0, null, tableInfo)) {
+            assertThatThrownBy(
+                            () ->
+                                    lakeWriter.writePositionDeletes(
+                                            "data-0.lance", LongStream.of(1L).iterator()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+        }
     }
 
     @Test
@@ -137,8 +174,11 @@ class LanceTieringTest {
                                 .commit(
                                         lakeCommitter.toCommittable(
                                                 Collections.singletonList(lakeWriter.complete())),
-                                        Collections.singletonMap(
-                                                FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "offsets"))
+                                        new CommitContext(
+                                                Collections.singletonMap(
+                                                        FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY,
+                                                        "offsets"),
+                                                Collections.emptyMap()))
                                 .getCommittedSnapshotId();
                 assertThat(snapshotId).isEqualTo(3);
             }
@@ -180,8 +220,11 @@ class LanceTieringTest {
                     lakeCommitter
                             .commit(
                                     committable,
-                                    Collections.singletonMap(
-                                            FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, offsets))
+                                    new CommitContext(
+                                            Collections.singletonMap(
+                                                    FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY,
+                                                    offsets),
+                                            Collections.emptyMap()))
                             .getCommittedSnapshotId();
             assertThat(snapshotId).isEqualTo(expectedSnapshotId);
         }
@@ -276,7 +319,9 @@ class LanceTieringTest {
                     Collections.singletonMap(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "offsets");
             long snapshot =
                     lakeCommitter
-                            .commit(lanceCommittable, snapshotProperties)
+                            .commit(
+                                    lanceCommittable,
+                                    new CommitContext(snapshotProperties, Collections.emptyMap()))
                             .getCommittedSnapshotId();
             // lance dataset version starts from 1
             assertThat(snapshot).isEqualTo(2);
@@ -407,6 +452,11 @@ class LanceTieringTest {
                     public TableInfo tableInfo() {
                         return tableInfo;
                     }
+
+                    @Override
+                    public int bucketCount() {
+                        return tableInfo.getNumBuckets();
+                    }
                 });
     }
 
@@ -535,7 +585,9 @@ class LanceTieringTest {
             Map<String, String> snapshotProperties =
                     Collections.singletonMap(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "offsets");
             LakeCommitResult commitResult =
-                    lakeCommitter.commit(lanceCommittable, snapshotProperties);
+                    lakeCommitter.commit(
+                            lanceCommittable,
+                            new CommitContext(snapshotProperties, Collections.emptyMap()));
             // lance dataset version starts from 1
             assertThat(commitResult.getCommittedSnapshotId()).isEqualTo(2);
         }

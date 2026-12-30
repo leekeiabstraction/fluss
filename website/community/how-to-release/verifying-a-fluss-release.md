@@ -28,7 +28,10 @@ gpg --import KEYS
 Next, verify all `.asc` files:
 
 ```bash
-for i in *.tgz; do echo $i; gpg --verify $i.asc $i; done
+for i in ./*.tgz; do
+  echo "$i"
+  gpg --verify "$i.asc" "$i"
+done
 ```
 If the verification is successful, you will see a message like this:
 
@@ -39,33 +42,44 @@ gpg:                using RSA key E2C45417BED5C104154F341085BACB5AEFAE3202
 gpg: Good signature from "Jark Wu (CODE SIGNING KEY) <jark@apache.org>"
 ```
 
+Verify that the signing key fingerprint is listed in `KEYS`.
+
 ## Verifying checksums
 
 Next, verify all the checksums:
 
 ```bash
-shasum *.sha512 > checklist.chk; shasum -c checklist.chk
+shasum -a 512 --check ./*.sha512
 ```
+
+On Linux, use `sha512sum --check ./*.sha512` if `shasum` is unavailable.
 
 If the verification is successful, you will see a message like this:
 
 ```
-fluss-1.0.0-bin.tgz.sha512: OK
-fluss-gateway-1.0.0-bin-linux-amd64.tgz.sha512: OK
-fluss-1.0.0-src.tgz.sha512: OK
+fluss-1.0.0-bin.tgz: OK
+fluss-gateway-1.0.0-bin-linux-amd64.tgz: OK
+fluss-1.0.0-src.tgz: OK
 ```
 
 ## Verifying build
 
-Unzip the source release archive (`fluss-1.0.0-src.tgz`), and verify that the source release builds correctly (may with different Java version and Maven version), you can run the following commands:
+Extract `fluss-1.0.0-src.tgz` and verify that it builds correctly:
 
 ```bash
 mvn clean package -DskipTests
 ```
 
+Gateway is a separate Cargo workspace, not built by Maven or the `fluss-rust`
+workspace. With Rust 1.88 installed, also run from the extracted source root:
+
+```bash
+cargo +1.88.0 build --locked --release --manifest-path fluss-gateway/Cargo.toml --bin fluss-gateway
+```
+
 ## Verifying LICENSE/NOTICE
 
-Unzip the source release archive, and verify that:
+Extract the source release archive and verify that:
 
 1. Check the LICENSE and NOTICE files are correct.
 2. All files have ASF license headers if necessary.
@@ -76,7 +90,7 @@ Unzip the source release archive, and verify that:
 
 ## Verifying the clients (Rust / Python / C++)
 
-The Rust, Python, and C++ clients ship in the same source release under `fluss-rust/`. Build them from the extracted source archive — you need **Rust** (see `fluss-rust/rust-toolchain.toml` for the expected version), plus **protobuf** and, for the Python binding, **Python 3.9+**:
+The Rust, Python, and C++ clients ship in the same source release under `fluss-rust/`. Build them from the extracted source archive — you need **Rust** (see `fluss-rust/rust-toolchain.toml` for the expected version), and **Python 3.9+** for the Python binding. The Rust client ships with generated protocol types:
 
 ```bash
 cd fluss-rust
@@ -85,14 +99,31 @@ cargo build --workspace --release
 
 Per-language verification:
 
-- **Rust:** build from the source release (above), or depend on the RC tag in a throwaway project (`fluss-rs = { git = "https://github.com/apache/fluss", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`), then write a few test cases (connect, create table, read/write). Installation: https://fluss.apache.org/docs/apis/rust/installation/
+- **Rust:** build from the source release (above), or depend on the RC tag in a throwaway project (`fluss-rs = { git = "https://github.com/apache/fluss", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`), then connect, create a table and check the write acknowledgment before reading back the data. Installation: https://fluss.apache.org/docs/apis/rust/installation/
 - **Python:** for an RC, install from **TestPyPI** (`pip install -i https://test.pypi.org/simple/ pyfluss==${RELEASE_VERSION}`) and write test cases. Installation: https://fluss.apache.org/docs/apis/python/installation/
 - **C++:** build and link the C++ client from `fluss-rust/bindings/cpp/`, then verify. Installation: https://fluss.apache.org/docs/apis/cpp/installation/
 
 The Rust workspace's dependency licenses are checked with [cargo-deny](https://embarkstudios.github.io/cargo-deny/); the release manager regenerates the dependency audit before the release.
 
+### Check LICENSE and NOTICE in client packages
+
+From `fluss-rust/`, run `cargo package --locked -p fluss-rs` to create the Rust crate in
+`target/package/`. Put one Python wheel and the source distribution (sdist) from TestPyPI
+in the same directory as the crate and run these commands there:
+
+```shell
+unzip -Z1 pyfluss-*.whl | grep -E '\.dist-info/licenses/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf pyfluss-*.tar.gz | grep -E '^[^/]+/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf fluss-rs-*.crate | grep -E '^[^/]+/(LICENSE|NOTICE|DEPENDENCIES\.rust\.tsv)$'
+```
+
+Both Python packages should list `LICENSE`, `NOTICE`, `LICENSE-bin` and `NOTICE-bin`.
+The Rust crate should list `LICENSE`, `NOTICE` and `DEPENDENCIES.rust.tsv`.
+For C++, check `LICENSE` and `NOTICE` at the root of the Fluss source archive.
+
 ## Verifying the Gateway distribution
 
+Set `RELEASE_VERSION`, `RC_NUM`, and the full `RELEASE_COMMIT` from the vote email.
 Extract the Gateway archive on the matching Linux architecture and check its
 version, configuration, health endpoint, and graceful shutdown:
 
@@ -100,6 +131,7 @@ version, configuration, health endpoint, and graceful shutdown:
 tar -xzf fluss-gateway-${RELEASE_VERSION}-bin-linux-amd64.tgz
 cd fluss-gateway-${RELEASE_VERSION}-bin-linux-amd64
 
+test "$(cat RELEASE_COMMIT)" = "${RELEASE_COMMIT:?Set the recorded RC commit}"
 bin/fluss-gateway --version
 bin/fluss-gateway.sh --bind-address 127.0.0.1:8080 &
 GATEWAY_PID=$!
@@ -124,10 +156,13 @@ docker buildx imagetools inspect \
   apache/fluss-gateway:${RELEASE_VERSION}-rc${RC_NUM}
 ```
 
-Then verify the image on matching `amd64` and `arm64` Docker hosts:
+Then verify the release-candidate image on matching `amd64` and `arm64` Docker
+hosts:
 
 ```bash
 docker pull apache/fluss-gateway:${RELEASE_VERSION}-rc${RC_NUM}
+image_commit="$(docker run --rm --entrypoint cat apache/fluss-gateway:${RELEASE_VERSION}-rc${RC_NUM} /opt/fluss/RELEASE_COMMIT)"
+test "${image_commit}" = "${RELEASE_COMMIT:?Set the recorded RC commit}"
 
 # Run the checked-in smoke test from the root of the extracted Fluss source
 # release, not from the Gateway binary distribution used above.

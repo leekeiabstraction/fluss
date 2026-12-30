@@ -33,6 +33,7 @@ public final class FetchReqInfo {
     private final long tableId;
     private final long fetchOffset;
     @Nullable private final int[] projectFields;
+    private final Map<Integer, List<String>> variantFields;
     // FIP-45: a follower's log end offset per column group; empty for client fetches
     private final Map<String, Long> columnGroupFetchOffsets;
     // FIP-45: per column group a reader holds rows of, the end of those rows; empty for follower
@@ -46,12 +47,7 @@ public final class FetchReqInfo {
     private int maxBytes;
 
     public FetchReqInfo(long tableId, long fetchOffset, int maxBytes) {
-        this(tableId, fetchOffset, maxBytes, null);
-    }
-
-    public FetchReqInfo(
-            long tableId, long fetchOffset, int maxBytes, @Nullable int[] projectFields) {
-        this(tableId, fetchOffset, maxBytes, projectFields, Collections.emptyMap());
+        this(tableId, fetchOffset, maxBytes, null, Collections.emptyMap());
     }
 
     public FetchReqInfo(
@@ -59,42 +55,45 @@ public final class FetchReqInfo {
             long fetchOffset,
             int maxBytes,
             @Nullable int[] projectFields,
-            Map<String, Long> columnGroupFetchOffsets) {
-        this(tableId, fetchOffset, maxBytes, projectFields, columnGroupFetchOffsets, -1L);
-    }
-
-    public FetchReqInfo(
-            long tableId,
-            long fetchOffset,
-            int maxBytes,
-            @Nullable int[] projectFields,
-            Map<String, Long> columnGroupFetchOffsets,
-            long baseHeldEndOffset) {
+            Map<Integer, List<String>> variantFields) {
         this(
                 tableId,
                 fetchOffset,
                 maxBytes,
                 projectFields,
-                columnGroupFetchOffsets,
-                baseHeldEndOffset,
+                variantFields,
+                Collections.emptyMap(),
+                -1L,
                 Collections.emptyMap());
     }
 
+    /**
+     * Creates the fetch data of one bucket with the column-group cursors of FIP-45.
+     *
+     * @param columnGroupFetchOffsets a follower's log end offset per column group; empty for a
+     *     client fetch
+     * @param baseHeldEndOffset the exclusive end of the base rows a reader already holds from the
+     *     fetch offset on, or -1
+     * @param columnGroupHeldEndOffsets per column group a reader already holds rows of, the
+     *     exclusive end of those rows; empty for a follower fetch
+     */
     public FetchReqInfo(
             long tableId,
             long fetchOffset,
             int maxBytes,
             @Nullable int[] projectFields,
+            Map<Integer, List<String>> variantFields,
             Map<String, Long> columnGroupFetchOffsets,
             long baseHeldEndOffset,
             Map<String, Long> columnGroupHeldEndOffsets) {
+        this.columnGroupFetchOffsets = columnGroupFetchOffsets;
         this.columnGroupHeldEndOffsets = columnGroupHeldEndOffsets;
         this.baseHeldEndOffset = baseHeldEndOffset;
         this.tableId = tableId;
         this.fetchOffset = fetchOffset;
         this.maxBytes = maxBytes;
         this.projectFields = projectFields;
-        this.columnGroupFetchOffsets = columnGroupFetchOffsets;
+        this.variantFields = variantFields;
     }
 
     /** The follower's log end offset per column group (FIP-45); empty for client fetches. */
@@ -153,6 +152,11 @@ public final class FetchReqInfo {
         return projectFields;
     }
 
+    /** Returns optional Variant field hints indexed by table column. */
+    public Map<Integer, List<String>> getVariantFields() {
+        return variantFields;
+    }
+
     @Override
     public String toString() {
         return "FetchData{"
@@ -164,6 +168,8 @@ public final class FetchReqInfo {
                 + maxBytes
                 + ", projectionFields="
                 + Arrays.toString(projectFields)
+                + ", variantFields="
+                + variantFields
                 + '}';
     }
 
@@ -186,6 +192,7 @@ public final class FetchReqInfo {
 
         return fetchOffset == fetchReqInfo.fetchOffset
                 && maxBytes == fetchReqInfo.maxBytes
+                && variantFields.equals(fetchReqInfo.variantFields)
                 && columnGroupFetchOffsets.equals(fetchReqInfo.columnGroupFetchOffsets);
     }
 
@@ -196,6 +203,7 @@ public final class FetchReqInfo {
                 fetchOffset,
                 maxBytes,
                 Arrays.hashCode(projectFields),
+                variantFields,
                 columnGroupFetchOffsets);
     }
 }

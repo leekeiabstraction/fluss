@@ -24,18 +24,17 @@ import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
 
-import org.rocksdb.AbstractCompactionFilter;
-import org.rocksdb.AbstractCompactionFilterFactory;
-import org.rocksdb.ColumnFamilyHandle;
-import org.rocksdb.ColumnFamilyOptions;
-import org.rocksdb.NativeLibraryLoader;
-import org.rocksdb.RocksDB;
+import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
+import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
+import io.github.fluss_contrib.rocksdb.ColumnFamilyHandle;
+import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
+import io.github.fluss_contrib.rocksdb.NativeLibraryLoader;
+import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -70,6 +69,8 @@ public class RocksDBKvBuilder {
      */
     private int flussL0SlowdownTrigger = Integer.MAX_VALUE;
 
+    private Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier;
+
     /** The number of (re)tries for loading the RocksDB JNI library. */
     private static final int ROCKSDB_LIB_LOADING_ATTEMPTS = 3;
 
@@ -98,13 +99,15 @@ public class RocksDBKvBuilder {
         return this;
     }
 
-    /**
-     * Sets the compaction filter factory and transfers its ownership to this builder.
-     *
-     * <p>The factory is closed with the built {@link RocksDBKv}, or when setup or building fails.
-     */
+    /** Defers native factory allocation until RocksDB is opened. */
+    public RocksDBKvBuilder setCompactionFilterFactorySupplier(
+            Supplier<AbstractCompactionFilterFactory<?>> supplier) {
+        compactionFilterFactorySupplier = supplier;
+        return this;
+    }
+
     @SuppressWarnings("rawtypes")
-    public RocksDBKvBuilder setCompactionFilterFactory(
+    private void setCompactionFilterFactory(
             AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>> factory) {
         try {
             columnFamilyOptions.setCompactionFilterFactory(
@@ -114,7 +117,6 @@ public class RocksDBKvBuilder {
             IOUtils.closeQuietly(factory);
             throw e;
         }
-        return this;
     }
 
     public RocksDBKv build() throws KvBuildingException {
@@ -125,6 +127,9 @@ public class RocksDBKvBuilder {
 
         try {
             ensureRocksDBIsLoaded(System.getProperty("java.io.tmpdir"));
+            if (compactionFilterFactorySupplier != null) {
+                setCompactionFilterFactory(compactionFilterFactorySupplier.get());
+            }
             prepareDirectories();
             rocksDBHandle =
                     new RocksDBHandle(
@@ -244,15 +249,6 @@ public class RocksDBKvBuilder {
                         lastException = t;
                         LOG.debug("RocksDB JNI library loading attempt {} failed", attempt, t);
 
-                        // try to force RocksDB to attempt reloading the library
-                        try {
-                            resetRocksDBLoadedFlag();
-                        } catch (Throwable tt) {
-                            LOG.debug(
-                                    "Failed to reset 'initialized' flag in RocksDB native code loader",
-                                    tt);
-                        }
-
                         FileUtils.deleteDirectoryQuietly(rocksLibFolder);
                     }
                 }
@@ -260,14 +256,6 @@ public class RocksDBKvBuilder {
                 throw new IOException("Could not load the native RocksDB library", lastException);
             }
         }
-    }
-
-    @VisibleForTesting
-    static void resetRocksDBLoadedFlag() throws Exception {
-        final Field initField =
-                org.rocksdb.NativeLibraryLoader.class.getDeclaredField("initialized");
-        initField.setAccessible(true);
-        initField.setBoolean(null, false);
     }
 
     @VisibleForTesting

@@ -8,7 +8,7 @@ sidebar_position: 2
 ## Introduction
 
 [Apache Iceberg](https://iceberg.apache.org/) is an open table format for huge analytic datasets. It provides ACID transactions, schema evolution, and efficient data organization for data lakes.
-To integrate Fluss with Iceberg, you must enable lakehouse storage and configure Iceberg as the lakehouse storage. For more details, see [Deploying Streaming Lakehouse](../../install-deploy/deploying-streaming-lakehouse.md).
+To integrate Fluss with Iceberg, you must enable lakehouse storage and configure Iceberg as the lakehouse storage. For more details, see [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md).
 
 > **NOTE**: Iceberg requires JDK11 or later. Please ensure that both your Fluss deployment and the Flink cluster used for tiering services are running on JDK11+.
 
@@ -65,6 +65,10 @@ Fluss supports all Iceberg-compatible catalog types:
 - `nessie` - Nessie catalog
 - `jdbc` - JDBC catalog
 
+:::note
+Fluss does not support server-side scan planning. A REST catalog whose configuration requires it (`scan-planning-mode=server`) fails when Fluss creates it. If the REST server only sets it as a default, set `datalake.iceberg.scan-planning-mode: client`. If the server enforces it as an override, change the REST server configuration.
+:::
+
 **Custom Catalog Implementation:**
 For other catalog types, you can use:
 ```yaml
@@ -115,15 +119,21 @@ Fluss only bundles catalog implementations included in the `iceberg-core` module
 
 The Iceberg version that Fluss bundles is based on `1.10.1`. Please ensure the JARs you add are compatible with `Iceberg-1.10.1`.
 
+##### 4. Iceberg 1.12
+
+Fluss also provides an Iceberg plugin based on Iceberg `1.12.0`. It requires Java 17 or later in every process that loads it: the CoordinatorServer, and the Flink or Spark clusters that tier data to Iceberg or read Iceberg-backed tables. TabletServers don't load it. To use it, replace `FLUSS_HOME/plugins/iceberg/fluss-lake-iceberg-$FLUSS_VERSION$.jar` with `FLUSS_HOME/opt/iceberg-1.12/fluss-lake-iceberg-1.12-$FLUSS_VERSION$.jar`. Only one Iceberg plugin can be in `FLUSS_HOME/plugins/`. The JARs you add must then be compatible with `Iceberg-1.12.0`.
+
+A Flink job with state written by a Fluss version older than $FLUSS_VERSION$ must first be restored with the Iceberg `1.10.1` plugin of Fluss $FLUSS_VERSION$, and a savepoint taken, before it can be restored with the Iceberg `1.12.0` plugin. A job restored with the Iceberg `1.12.0` plugin cannot be restored with the Iceberg `1.10.1` plugin again.
+
 #### Important Notes
 
-- Ensure all JAR files are compatible with Iceberg 1.10.1
+- Ensure all JAR files are compatible with the Iceberg version of the plugin: `1.10.1` by default, or `1.12.0`
 - If using an existing Hadoop environment, it's recommended to use the `HADOOP_CLASSPATH` environment variable
 - Configuration changes take effect after restarting the Fluss service
 
 ### Start Tiering Service to Iceberg
 
-To tier Fluss's data to Iceberg, you must start the datalake tiering service. For guidance, you can refer to [Deploying Streaming Lakehouse](../../install-deploy/deploying-streaming-lakehouse.md). Although the example uses Paimon, the process is also applicable to Iceberg.
+To tier Fluss's data to Iceberg, you must start the datalake tiering service. For guidance, you can refer to [Deploying Lakestream](../../install-deploy/deploying-streaming-lakehouse.md). Although the example uses Paimon, the process is also applicable to Iceberg.
 
 #### Prerequisites: Hadoop Dependencies
 
@@ -180,6 +190,14 @@ If you are using remote storage, download the corresponding Fluss filesystem JAR
 
 ##### 3. Iceberg Lake Connector
 - **Fluss Lake Iceberg**: Put [fluss-lake-iceberg-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-iceberg/$FLUSS_VERSION$/fluss-lake-iceberg-$FLUSS_VERSION$.jar) into `${FLINK_HOME}/lib`
+- For Iceberg 1.12, put [fluss-lake-iceberg-1.12-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-iceberg-1.12/$FLUSS_VERSION$/fluss-lake-iceberg-1.12-$FLUSS_VERSION$.jar) into `${FLINK_HOME}/lib` instead, and run the Flink cluster on Java 17 or later. Any Iceberg JARs you add, such as `iceberg-flink-runtime` or `iceberg-aws`, must then also be version `1.12.0`.
+
+Iceberg publishes its Flink connector for some Flink versions only, so pick the plugin that matches your Flink version:
+
+| Iceberg plugin     | Flink versions |
+|--------------------|----------------|
+| `1.10.1` (default) | 1.19, 1.20     |
+| `1.12.0`           | 1.20, 2.2, 2.3 |
 
 ##### 4. Iceberg Catalog Dependencies
 Put the JARs required by your Iceberg Catalog into `${FLINK_HOME}/lib`.
@@ -209,21 +227,21 @@ Use Iceberg-specific configurations as parameters when starting the Flink tierin
 
 #### Important Notes
 
-- Ensure all JAR files are compatible with Iceberg 1.10.1
+- Ensure all JAR files are compatible with the Iceberg version of the plugin: `1.10.1` by default, or `1.12.0`
 - Verify that all required dependencies are in the `${FLINK_HOME}/lib` directory
 - Check the Flink job logs for any missing dependency errors
 - Restart the Flink cluster after adding new JAR files
 
 ## Table Mapping Between Fluss and Iceberg
 
-When a Fluss table is created or altered with the option `'table.datalake.enabled' = 'true'` and configured with Iceberg as the datalake format, Fluss will automatically create a corresponding Iceberg table with the same table path.
+When a Fluss table is created or altered with the option `'table.datalake.enabled' = 'true'` and configured with Iceberg as the datalake format, Fluss will automatically create a corresponding Iceberg table. By default, it uses the same database and table name as the Fluss table. To use different names, see [Configure a Custom Iceberg Table Path](#configure-a-custom-iceberg-table-path).
 
 Newly created Iceberg tables (**clean** tables) contain only the user-defined columns of the Fluss table. Fluss no longer appends the `__bucket`, `__offset`, and `__timestamp` system columns to the physical schema, and a clean table therefore has no `__bucket` partitioning or `__offset` sort order.
 
 :::note
 The **Primary Key Tables**, **Log Tables**, and **Partitioned Tables** sections below describe the mapping for the current **clean** layout: only user columns, the bucket transform on the user bucket key (if any), the identity transform on user partition keys, and no sort order.
 
-Iceberg tables created by earlier Fluss versions (**legacy** tables) additionally carry the three trailing `__bucket`/`__offset`/`__timestamp` columns, an `identity(__bucket)` partition for bucket-unaware tables, and an `ASC(__offset)` sort order. These tables are **not** migrated and remain fully readable and writable. Fluss detects the layout from the physical schema — a table is treated as legacy when it carries the system columns, and clean otherwise — so both layouts are supported side by side without any manual migration.
+Iceberg tables created before Fluss 1.0 (**legacy** tables) additionally carry the three trailing `__bucket`/`__offset`/`__timestamp` columns, an `identity(__bucket)` partition for bucket-unaware tables, and an `ASC(__offset)` sort order. These tables are **not** migrated and remain fully readable and writable. Fluss detects the layout from the physical schema — a table is treated as legacy when it carries the system columns, and clean otherwise — so both layouts are supported side by side without any manual migration.
 
 The names `__bucket`, `__offset`, and `__timestamp` remain reserved for Fluss internal use, so user columns must not use these names.
 
@@ -249,6 +267,27 @@ CREATE TABLE fluss_order_with_lake (
  ) WITH (
      'table.datalake.enabled' = 'true',
      'table.datalake.freshness' = '30s'
+);
+```
+
+### Configure a Custom Iceberg Table Path
+
+To use a different database or table name for the physical Iceberg table, set the following options when creating the Fluss table:
+
+```sql
+'table.datalake.database-name' = 'iceberg_database',
+'table.datalake.table-name' = 'iceberg_table'
+```
+
+Both options are optional. If either option is omitted, the corresponding Fluss database or table name is used. The mapping does not rename the Fluss table or set the Iceberg table's filesystem location.
+
+For a Fluss table created after datalake was configured for the cluster, the mapping can also be set in the same `ALTER TABLE` statement that enables lake storage for the first time:
+
+```sql
+ALTER TABLE existing_fluss_table SET (
+  'table.datalake.enabled' = 'true',
+  'table.datalake.database-name' = 'iceberg_database',
+  'table.datalake.table-name' = 'iceberg_table'
 );
 ```
 
@@ -402,7 +441,7 @@ CREATE TABLE daily_sales (
 
 ### System Columns
 
-**Legacy** Iceberg tables (created by earlier Fluss versions) include three trailing system columns. Newly created **clean** tables do not include them.
+**Legacy** Iceberg tables created before Fluss 1.0 include three trailing system columns. Starting with Fluss 1.0, new Iceberg tables omit these columns.
 
 | Column        | Type          | Description                                   |
 |---------------|---------------|-----------------------------------------------|
@@ -542,33 +581,18 @@ When integrating with Iceberg, Fluss automatically converts between Fluss data t
 
 ### Auto Compaction
 
-The table option `table.datalake.auto-compaction` (disabled by default) provides per-table control over automatic compaction.
-When enabled for a specific table, compaction is automatically triggered during write operations to that table by the tiering service.
+The tiering service can merge small Iceberg files during writes. Auto compaction is disabled by default.
 
-:::note
-Tiering-managed auto compaction is currently only supported for legacy Iceberg lake tables (tables that still carry the `__bucket`/`__offset`/`__timestamp` system columns). Newly created ("clean") Iceberg lake tables contain only user columns and have no `__bucket` column to scope per-bucket compaction, so `table.datalake.auto-compaction` is a no-op for them (a warning is logged by the tiering service). Use external Iceberg compaction to maintain small files for such tables.
-:::
+**Legacy Iceberg tables** created before Fluss 1.0 include the [system columns](#system-columns) `__bucket`, `__offset`, and `__timestamp`.
+To enable auto compaction for these tables, run `ALTER TABLE` on the corresponding Fluss table.
 
-#### Configuration
-
-As noted above, `table.datalake.auto-compaction` only takes effect for legacy tables. The following shows the option syntax; it is a no-op on a newly created clean table.
-
-```sql title="Flink SQL (legacy tables only)"
-CREATE TABLE example_table (
-    id BIGINT,
-    data STRING,
-    PRIMARY KEY (id) NOT ENFORCED
-) WITH (
-    'table.datalake.enabled' = 'true',
+```sql title="Flink SQL"
+ALTER TABLE example_table SET (
     'table.datalake.auto-compaction' = 'true'
 );
 ```
 
-#### Compaction Benefits
-
-- **Performance**: Reduces file count and improves query performance
-- **Storage**: Optimizes storage usage by removing duplicate data
-- **Maintenance**: Automatically handles data organization
+For Iceberg tables without these columns, auto compaction requires a Fluss primary key table with deletion vectors enabled.
 
 ### Snapshot Metadata
 

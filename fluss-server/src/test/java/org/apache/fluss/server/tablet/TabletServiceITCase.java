@@ -17,9 +17,18 @@
 
 package org.apache.fluss.server.tablet;
 
+import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
+import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
+import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -29,16 +38,23 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.DefaultValueRecordBatch;
+import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
+import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
+import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetTableStatsRequest;
+import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
 import org.apache.fluss.rpc.messages.InitWriterResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsRequest;
 import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
@@ -49,7 +65,9 @@ import org.apache.fluss.rpc.messages.PbLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbNotifyLeaderAndIsrReqForBucket;
 import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
+import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
 import org.apache.fluss.rpc.messages.ScanKvResponse;
@@ -59,12 +77,17 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ServerInfo;
+import org.apache.fluss.server.metadata.SystemTables;
+import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Disabled;
@@ -88,21 +111,20 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.TestData.ANOTHER_DATA1;
 import static org.apache.fluss.record.TestData.DATA1;
-import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
-import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
-import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertPrefixLookupResponse;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.assertFetchLogResponse;
@@ -132,13 +154,101 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TabletServiceITCase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
-            FlussClusterExtension.builder().setNumOfTabletServers(3).build();
+            FlussClusterExtension.builder()
+                    .setNumOfTabletServers(3)
+                    .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
+                    .setClusterConf(
+                            new Configuration().set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true))
+                    .build();
+
+    private final TestTableNames tableNames = new TestTableNames();
+    private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
+    private final TablePath data1TablePathPk = tableNames.tablePath(TestData.DATA1_TABLE_PATH_PK);
+    private final PhysicalTablePath data1PhysicalTablePath = PhysicalTablePath.of(data1TablePath);
+
+    @Test
+    void testPutIndexAccessAndTimeoutValidation() {
+        ServerNode client = FLUSS_CLUSTER_EXTENSION.getTabletServerNodes("CLIENT").get(0);
+        TabletServerGateway gateway =
+                GatewayClientProxy.createGatewayProxy(
+                        () -> client,
+                        FLUSS_CLUSTER_EXTENSION.getRpcClient(),
+                        TabletServerGateway.class);
+        PutIndexRequest request =
+                new PutIndexRequest().setIndexTableId(1L).setMainTableId(2L).setTimeoutMs(10000);
+        assertThatThrownBy(() -> gateway.putIndex(request).get())
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        TabletServerGateway internal =
+                FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(client.id());
+        assertThatThrownBy(() -> internal.putIndex(request.setTimeoutMs(-1)).get())
+                .hasRootCauseInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    void testFindConsumerGroupOwner() throws Exception {
+        ServerNode anyTabletServer =
+                FLUSS_CLUSTER_EXTENSION.getTabletServerNodes().iterator().next();
+        TabletServerGateway gateway =
+                FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(anyTabletServer.id());
+        FindConsumerGroupOwnerRequest request =
+                new FindConsumerGroupOwnerRequest().setGroupId("test-group-owner");
+
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    try {
+                        FindConsumerGroupOwnerResponse response =
+                                gateway.findConsumerGroupOwner(request).get();
+                        assertThat(response.getOwner().getNodeId()).isGreaterThanOrEqualTo(0);
+                        assertThat(response.getOwner().getHost()).isNotEmpty();
+                        assertThat(response.getOwner().getPort()).isPositive();
+                    } catch (ExecutionException e) {
+                        Throwable cause = ExceptionUtils.stripExecutionException(e);
+                        if (cause instanceof ConsumerGroupOwnerNotAvailableException
+                                || cause instanceof ConsumerGroupOwnerLoadingException) {
+                            throw new AssertionError(cause);
+                        }
+                        throw e;
+                    }
+                });
+
+        TableRegistration consumerOffsetsTable =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getTable(SystemTables.CONSUMER_OFFSETS)
+                        .get();
+        assertThat(consumerOffsetsTable.remoteDataDir)
+                .isEqualTo(FLUSS_CLUSTER_EXTENSION.getRemoteDataDir());
+        Configuration expectedProperties =
+                new Configuration()
+                        .set(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.COMPACTED)
+                        .set(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL)
+                        .set(
+                                ConfigOptions.TABLE_LOG_TTL,
+                                ConfigOptions.OFFSETS_RETENTION.defaultValue())
+                        .set(
+                                ConfigOptions.TABLE_LOG_LOCAL_TTL,
+                                ConsumerOffsetTableConfig.OFFSETS_TABLE_LOCAL_LOG_TTL)
+                        .set(
+                                ConfigOptions.TABLE_KV_TTL,
+                                ConfigOptions.OFFSETS_RETENTION.defaultValue())
+                        .set(
+                                ConfigOptions.TABLE_REPLICATION_FACTOR,
+                                ConfigOptions.OFFSETS_TABLE_REPLICATION_FACTOR.defaultValue())
+                        .set(
+                                ConfigOptions.TABLE_KV_FORMAT_VERSION,
+                                ConfigOptions.CURRENT_KV_FORMAT_VERSION)
+                        .set(
+                                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION,
+                                KvValueLayout.TAGGED.version());
+        assertThat(consumerOffsetsTable.properties)
+                .containsExactlyInAnyOrderEntriesOf(expectedProperties.toMap());
+    }
 
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1})
     void testProduceLog(byte recordBatchMagic) throws Exception {
-        long tableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+        long tableId = createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket tb = new TableBucket(tableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -191,7 +301,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        DATA1_TABLE_PATH,
+                        data1TablePath,
                         DATA1_TABLE_DESCRIPTOR.withReplicationFactor(3));
         TableBucket tb = new TableBucket(tableId, 0);
 
@@ -228,8 +338,7 @@ public class TabletServiceITCase {
     @ParameterizedTest
     @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1})
     void testFetchLog(byte recordBatchMagic) throws Exception {
-        long tableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+        long tableId = createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket tb = new TableBucket(tableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -344,8 +453,7 @@ public class TabletServiceITCase {
     @Test
     @Disabled("TODO: add back in https://github.com/apache/fluss/issues/777")
     void testFetchLogWithMinFetchSizeAndTimeout() throws Exception {
-        long tableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+        long tableId = createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket tb = new TableBucket(tableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -434,7 +542,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        TablePath.of("test_db_1", "test_indexed_table_1"),
+                        tableNames.tablePath("test_db_1", "test_indexed_table_1"),
                         TableDescriptor.builder()
                                 .schema(DATA1_SCHEMA)
                                 .logFormat(LogFormat.INDEXED)
@@ -451,15 +559,16 @@ public class TabletServiceITCase {
                 tableId,
                 0,
                 Errors.INVALID_COLUMN_PROJECTION.code(),
-                "Column projection is only supported for ARROW format, "
-                        + "but the table test_db_1.test_indexed_table_1 is INDEXED format.");
+                ("Column projection is only supported for ARROW format, "
+                        + "but the table "
+                        + tableNames.tablePath("test_db_1", "test_indexed_table_1").toString()
+                        + " is INDEXED format."));
     }
 
     @Test
     void testPutKv() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -497,7 +606,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        DATA1_TABLE_PATH_PK,
+                        data1TablePathPk,
                         withRowTtl(DATA1_TABLE_DESCRIPTOR_PK));
         TableBucket tb = new TableBucket(tableId, 0);
 
@@ -521,6 +630,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second lookup in table, key = 1, value = 1, "a1".
         Object[] value1 = DATA_1_WITH_KEY_AND_VALUE.get(3).f1;
@@ -549,7 +659,7 @@ public class TabletServiceITCase {
 
         // Lookup from a non-pk table.
         long logTableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket logTableBucket = new TableBucket(logTableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(logTableBucket);
@@ -570,7 +680,7 @@ public class TabletServiceITCase {
 
     @Test
     void testPrefixLookup() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_prefix_lookup_t1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_prefix_lookup_t1");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -628,6 +738,7 @@ public class TabletServiceITCase {
                                         1,
                                         genKvRecordBatch(primaryKeyType, rowType, data1)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second prefix lookup in table, prefix key = (1, "a").
         List<byte[]> key1ExpectedValues =
@@ -669,7 +780,7 @@ public class TabletServiceITCase {
 
         // Prefix lookup an unsupported prefixLookup table.
         long logTableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         tb = new TableBucket(logTableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -685,7 +796,7 @@ public class TabletServiceITCase {
         verifyPrefixLookupBucketError(
                 pbPrefixLookupRespForBucket,
                 Errors.NON_PRIMARY_KEY_TABLE_EXCEPTION,
-                "Try to do prefix lookup on a non primary key table: " + DATA1_TABLE_PATH);
+                "Try to do prefix lookup on a non primary key table: " + data1TablePath);
     }
 
     @Test
@@ -693,7 +804,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        DATA1_TABLE_PATH_PK,
+                        data1TablePathPk,
                         withRowTtl(DATA1_TABLE_DESCRIPTOR_PK));
         TableBucket tb = new TableBucket(tableId, 0);
 
@@ -714,6 +825,7 @@ public class TabletServiceITCase {
                 (DefaultKvRecordBatch) genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE);
         assertPutKvResponse(
                 leaderGateWay.putKv(newPutKvRequest(tableId, 0, 1, kvRecordBatch)).get());
+        waitUntilKvFlushed(tb);
         builder.append(DEFAULT_SCHEMA_ID, compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"}));
         // second limit scan from table
         assertLimitScanResponse(
@@ -726,7 +838,7 @@ public class TabletServiceITCase {
     @Test
     void testLimitScanLogTable() throws Exception {
         long logTableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket logTableBucket = new TableBucket(logTableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(logTableBucket);
         int logLeader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(logTableBucket);
@@ -767,9 +879,139 @@ public class TabletServiceITCase {
     }
 
     @Test
-    void testListOffsets() throws Exception {
+    void testRoutingBucketCountValidationAppliesToClientRequestsOnly() throws Exception {
+        // Routing validation only applies to hash-distributed tables: a keyless table may place a
+        // record in any bucket, so a stale count is harmless there (see
+        // ReplicaManager#validateRoutingBucketCount).
         long tableId =
-                createTable(FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
+        TableBucket tb = new TableBucket(tableId, 0);
+
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
+
+        int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
+        TabletServerGateway leaderGateWay =
+                FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
+
+        // a client whose bucket count doesn't match the actual one computed its bucketId from a
+        // count the server has confirmed to be stale.
+        assertThatThrownBy(
+                        () ->
+                                leaderGateWay
+                                        .listOffsets(
+                                                newListOffsetsRequestWithRoutingBucketCount(
+                                                        -1,
+                                                        ListOffsetsParam.LATEST_OFFSET_TYPE,
+                                                        tableId,
+                                                        0,
+                                                        999))
+                                        .get())
+                .cause()
+                .isInstanceOf(InvalidBucketRoutingException.class);
+
+        // the very same count coming from a follower is not validated: a follower's bucket ids come
+        // from NotifyLeaderAndIsr, so replication must not depend on the leader's metadata cache.
+        assertListOffsetsResponse(
+                leaderGateWay
+                        .listOffsets(
+                                newListOffsetsRequestWithRoutingBucketCount(
+                                        1, ListOffsetsParam.LATEST_OFFSET_TYPE, tableId, 0, 999))
+                        .get(),
+                0L,
+                Errors.NONE.code(),
+                null);
+
+        // Request-scoped validation resolves the target immediately, so an unknown table/bucket
+        // fails the whole RPC with the standard replica lookup exception.
+        assertThatThrownBy(
+                        () ->
+                                leaderGateWay
+                                        .listOffsets(
+                                                newListOffsetsRequestWithRoutingBucketCount(
+                                                        -1,
+                                                        ListOffsetsParam.LATEST_OFFSET_TYPE,
+                                                        10005L,
+                                                        0,
+                                                        3))
+                                        .get())
+                .cause()
+                .isInstanceOf(UnknownTableOrBucketException.class)
+                .hasMessageContaining("Unknown table or bucket");
+    }
+
+    private static ListOffsetsRequest newListOffsetsRequestWithRoutingBucketCount(
+            int followerServerId,
+            int offsetType,
+            long tableId,
+            int bucketId,
+            int routingBucketCount) {
+        return newListOffsetsRequest(followerServerId, offsetType, tableId, bucketId)
+                .setRoutingBucketCount(routingBucketCount);
+    }
+
+    @Test
+    void testInvalidRoutingBucketCountOnlyFailsTheOffendingBucket() throws Exception {
+        // 9 buckets over 3 tablet servers, so at least one server necessarily leads two of them
+        // and a single request can carry two buckets hosted by the same leader.
+        int bucketCount = 9;
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_stale_routing_per_bucket");
+        long tableId =
+                createTable(
+                        FLUSS_CLUSTER_EXTENSION,
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA)
+                                // hash-distributed: routing validation is skipped for keyless
+                                // tables
+                                .distributedBy(bucketCount, "a")
+                                .build());
+
+        Map<Integer, List<Integer>> bucketsByLeader = new HashMap<>();
+        for (int bucketId = 0; bucketId < bucketCount; bucketId++) {
+            TableBucket tb = new TableBucket(tableId, bucketId);
+            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
+            bucketsByLeader
+                    .computeIfAbsent(
+                            FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb), k -> new ArrayList<>())
+                    .add(bucketId);
+        }
+        Map.Entry<Integer, List<Integer>> coLocated =
+                bucketsByLeader.entrySet().stream()
+                        .filter(entry -> entry.getValue().size() >= 2)
+                        .findFirst()
+                        .orElseThrow(
+                                () ->
+                                        new AssertionError(
+                                                "9 buckets over 3 servers must co-locate two leaders"));
+        int healthyBucket = coLocated.getValue().get(0);
+        int staleBucket = coLocated.getValue().get(1);
+
+        GetTableStatsRequest request = new GetTableStatsRequest().setTableId(tableId);
+        request.addBucketsReq().setBucketId(healthyBucket).setRoutingBucketCount(bucketCount);
+        request.addBucketsReq().setBucketId(staleBucket).setRoutingBucketCount(bucketCount + 1);
+
+        GetTableStatsResponse response =
+                FLUSS_CLUSTER_EXTENSION
+                        .newTabletServerClientForNode(coLocated.getKey())
+                        .getTableStats(request)
+                        .get();
+
+        assertThat(response.getBucketsRespsCount()).isEqualTo(2);
+        Map<Integer, PbTableStatsRespForBucket> respByBucket = new HashMap<>();
+        for (PbTableStatsRespForBucket bucketResp : response.getBucketsRespsList()) {
+            respByBucket.put(bucketResp.getBucketId(), bucketResp);
+        }
+
+        // the co-batched bucket whose routing is still valid is served as usual
+        assertThat(respByBucket.get(healthyBucket).hasErrorCode()).isFalse();
+        // Only the bucket routed by an invalid count is rejected without retrying the fixed route.
+        assertThat(respByBucket.get(staleBucket).getErrorCode())
+                .isEqualTo(Errors.INVALID_BUCKET_ROUTING.code());
+    }
+
+    @Test
+    void testListOffsets() throws Exception {
+        long tableId = createTable(FLUSS_CLUSTER_EXTENSION, data1TablePath, DATA1_TABLE_DESCRIPTOR);
         TableBucket tb = new TableBucket(tableId, 0);
 
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -850,7 +1092,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        DATA1_TABLE_PATH,
+                        data1TablePath,
                         TableDescriptor.builder()
                                 .schema(DATA1_SCHEMA)
                                 .distributedBy(3)
@@ -873,7 +1115,7 @@ public class TabletServiceITCase {
                 followerGateway
                         .notifyLeaderAndIsr(
                                 makeNotifyLeaderAndIsrRequest(
-                                        DATA1_PHYSICAL_TABLE_PATH,
+                                        data1PhysicalTablePath,
                                         tb,
                                         new LeaderAndIsr(
                                                 leader,
@@ -917,7 +1159,7 @@ public class TabletServiceITCase {
                 followerGateway
                         .notifyLeaderAndIsr(
                                 makeNotifyLeaderAndIsrRequest(
-                                        DATA1_PHYSICAL_TABLE_PATH,
+                                        data1PhysicalTablePath,
                                         tb,
                                         new LeaderAndIsr(
                                                 leader,
@@ -936,6 +1178,7 @@ public class TabletServiceITCase {
         assertThat(putKvResponse.getBucketsRespsCount()).isEqualTo(1);
         PbPutKvRespForBucket putKvRespForBucket = putKvResponse.getBucketsRespsList().get(0);
         assertThat(putKvRespForBucket.getBucketId()).isEqualTo(0);
+        assertThat(putKvRespForBucket.hasErrorCode()).isFalse();
     }
 
     private static void assertListOffsetsResponse(
@@ -988,7 +1231,12 @@ public class TabletServiceITCase {
         PbNotifyLeaderAndIsrReqForBucket reqForBucket =
                 makeNotifyBucketLeaderAndIsr(
                         new NotifyLeaderAndIsrData(
-                                physicalTablePath, tableBucket, leaderAndIsr.isr(), leaderAndIsr));
+                                physicalTablePath,
+                                tableBucket,
+                                leaderAndIsr.isr(),
+                                leaderAndIsr,
+                                3,
+                                0L));
         return ServerRpcMessageUtils.makeNotifyLeaderAndIsrRequest(
                 0, Collections.singletonList(reqForBucket));
     }
@@ -996,8 +1244,7 @@ public class TabletServiceITCase {
     @Test
     void testLookupWithInsertIfNotExists() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
 
@@ -1039,7 +1286,7 @@ public class TabletServiceITCase {
 
     @Test
     void testLookupWithInsertIfNotExistsAutoIncrement() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_auto_increment_t1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_auto_increment_t1");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -1095,7 +1342,7 @@ public class TabletServiceITCase {
         long tableId =
                 createTable(
                         FLUSS_CLUSTER_EXTENSION,
-                        DATA1_TABLE_PATH_PK,
+                        data1TablePathPk,
                         withRowTtl(DATA1_TABLE_DESCRIPTOR_PK));
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
@@ -1109,7 +1356,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse response =
                 leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1024 * 1024)).get();
@@ -1130,8 +1377,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_multiBatchContinuation() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1144,7 +1390,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // batch_size_bytes=1 forces one record per batch via the appendedAny progress guard.
         ScanKvResponse first = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
@@ -1181,8 +1427,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_explicitClose() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1195,7 +1440,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // Tiny batch keeps the session open after the first response.
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
@@ -1213,8 +1458,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_closeOnAlreadyGoneScannerIsNoOp() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1227,7 +1471,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         byte[] scannerId = open.getScannerId();
@@ -1244,8 +1488,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_unknownScannerId() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1262,8 +1505,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_expiredOnRecentlyEvicted() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1276,7 +1518,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         assertThat(open.hasErrorCode()).isFalse();
@@ -1297,8 +1539,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_leadershipFlipMidScan() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1311,7 +1552,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         assertThat(open.hasErrorCode()).isFalse();
@@ -1330,8 +1571,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_callSeqIdMismatch() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1344,7 +1584,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         byte[] scannerId = open.getScannerId();
@@ -1358,8 +1598,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_missingCallSeqIdIsRejected() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1372,7 +1611,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // Open request without call_seq_id should be rejected.
         ScanKvRequest openWithoutSeqId = new ScanKvRequest();
@@ -1398,8 +1637,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_oversizeBatchSizeBytesIsClamped() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1412,7 +1650,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse response =
                 leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, Integer.MAX_VALUE)).get();
@@ -1425,8 +1663,7 @@ public class TabletServiceITCase {
     @Test
     void testScanKv_bucketScanReqAndScannerIdRejected() throws Exception {
         long tableId =
-                createTable(
-                        FLUSS_CLUSTER_EXTENSION, DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK);
+                createTable(FLUSS_CLUSTER_EXTENSION, data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK);
         TableBucket tb = new TableBucket(tableId, 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
@@ -1485,5 +1722,15 @@ public class TabletServiceITCase {
                                                 makeStopBucketReplica(
                                                         tb, false, false, la.leaderEpoch()))))
                 .get();
+    }
+
+    /**
+     * Lookups and scans read RocksDB only, never the kv pre-write buffer, so wait until the
+     * asynchronous flush has published what was just written to the bucket.
+     */
+    private static void waitUntilKvFlushed(TableBucket tableBucket) {
+        flushAndWait(
+                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket).getKvTablet(),
+                Long.MAX_VALUE);
     }
 }

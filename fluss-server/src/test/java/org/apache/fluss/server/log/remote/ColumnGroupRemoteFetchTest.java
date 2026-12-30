@@ -34,7 +34,7 @@ import org.apache.fluss.server.entity.ColumnGroupWriteData;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyRemoteLogOffsetsData;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.types.DataTypes;
@@ -90,7 +90,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
         LogTablet logTablet = replicaManager.getReplicaOrException(tb).getLogTablet();
         addMultiSegmentsToLogTablet(logTablet, 5);
         logTablet.updateHighWatermark(logTablet.localLogEndOffset());
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(0L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(0L);
         // both groups enriched up to 35, in batches of five rows
         for (int i = 0; i < 35; i += 5) {
             appendColumns("geo", i, 5);
@@ -111,7 +111,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
                 new NotifyRemoteLogOffsetsData(tb, 40L, 40L, 0), notified::complete);
         notified.get(20, TimeUnit.SECONDS);
         assertThat(logTablet.localLogStartOffset()).isEqualTo(40L);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
         // offsets below it count as enriched, so the reader is below its ceiling now
         assertThat(logTablet.getColumnGroupHighWatermark("geo")).isEqualTo(40L);
 
@@ -155,7 +155,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
         replicaManager.notifyRemoteLogOffsets(
                 new NotifyRemoteLogOffsetsData(tb, 40L, 40L, 0), notified::complete);
         notified.get(20, TimeUnit.SECONDS);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
 
         // it is told that its offset is gone, and so is every later fetch from there, whatever
         // it says it holds
@@ -192,7 +192,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
         notified.get(20, TimeUnit.SECONDS);
         logTablet.updateLakeLogStartOffset(0L);
         logTablet.updateLakeLogEndOffset(40L);
-        assertThat(logTablet.logStorageStartOffset()).isEqualTo(40L);
+        assertThat(logTablet.logStartOffsetExcludingLake()).isEqualTo(40L);
         assertThat(logTablet.canFetchFromLakeLog(35L)).isTrue();
 
         // A fetch for an offset that only the lake has is answered empty, without an error. A
@@ -237,7 +237,10 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
             long maxWaitMs) {
         CompletableFuture<FetchLogResultForBucket> future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE, 1, maxWaitMs),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(maxWaitMs)
+                        .build(),
                 Collections.singletonMap(
                         tb,
                         new FetchReqInfo(
@@ -245,6 +248,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
                                 offset,
                                 Integer.MAX_VALUE,
                                 projection,
+                                Collections.emptyMap(),
                                 Collections.emptyMap(),
                                 baseHeldEndOffset,
                                 groupHeldEndOffsets)),
@@ -286,7 +290,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
         addMultiSegmentsToLogTablet(logTablet, 5);
         logTablet.updateHighWatermark(logTablet.localLogEndOffset());
         remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
-        logTablet.updateRemoteLogEndOffset(40L);
+        logTablet.updateRemoteLogOffsets(0L, 40L, 40L);
 
         // base rows alone are answered from remote storage at once
         FetchLogResultForBucket baseOnly =
@@ -341,16 +345,19 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
             long offset, int[] projection, long maxWaitMs) {
         CompletableFuture<FetchLogResultForBucket> future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        -1,
-                        true,
-                        Integer.MAX_VALUE,
-                        1,
-                        maxWaitMs,
-                        null,
-                        FetchLogReadPreference.REMOTE_FIRST),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(maxWaitMs)
+                        .withReadPreference(FetchLogReadPreference.REMOTE_FIRST)
+                        .build(),
                 Collections.singletonMap(
-                        tb, new FetchReqInfo(TABLE_ID, offset, Integer.MAX_VALUE, projection)),
+                        tb,
+                        new FetchReqInfo(
+                                TABLE_ID,
+                                offset,
+                                Integer.MAX_VALUE,
+                                projection,
+                                Collections.emptyMap())),
                 null,
                 results -> {
                     FetchLogResultForBucket result = results.get(tb);

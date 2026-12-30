@@ -123,6 +123,11 @@ class FlussConfigUtilsTest {
         matchedWeightsConf.set(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(0, 2));
         validateCoordinatorConfigs(matchedWeightsConf);
 
+        // Both weights are valid even though their sum exceeds Integer.MAX_VALUE.
+        matchedWeightsConf.set(
+                ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS, Arrays.asList(Integer.MAX_VALUE, 1));
+        validateCoordinatorConfigs(matchedWeightsConf);
+
         // Test negative weight
         Configuration negativeWeightConf = new Configuration();
         negativeWeightConf.set(ConfigOptions.REMOTE_DATA_DIR, "s3://bucket/path");
@@ -189,6 +194,13 @@ class FlussConfigUtilsTest {
                 .isInstanceOf(IllegalConfigurationException.class)
                 .hasMessageContaining(ConfigOptions.TABLET_SERVER_ID.key())
                 .hasMessageContaining("it must be greater than or equal 0");
+
+        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
+        conf.set(ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM, 0);
+        assertThatThrownBy(() -> validateTabletConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM.key())
+                .hasMessageContaining("it must be greater than or equal 1");
     }
 
     @Test
@@ -212,6 +224,28 @@ class FlussConfigUtilsTest {
                 .hasMessageContaining("must be greater than or equal 1 ms");
 
         conf.set(ConfigOptions.LOG_RETENTION_CHECK_INTERVAL, Duration.ofMillis(1));
+        validateCoordinatorConfigs(conf);
+    }
+
+    @Test
+    void testValidateCoordinatorRequestDurations() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, "s3://bucket/path");
+
+        conf.set(ConfigOptions.COORDINATOR_CONTROL_REQUEST_RETRY_BACKOFF, Duration.ZERO);
+        assertThatThrownBy(() -> validateCoordinatorConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.COORDINATOR_CONTROL_REQUEST_RETRY_BACKOFF.key())
+                .hasMessageContaining("must be greater than or equal 1 ms");
+
+        conf.set(ConfigOptions.COORDINATOR_CONTROL_REQUEST_RETRY_BACKOFF, Duration.ofMillis(1));
+        conf.set(ConfigOptions.COORDINATOR_CONTROL_REQUEST_TIMEOUT, Duration.ZERO);
+        assertThatThrownBy(() -> validateCoordinatorConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.COORDINATOR_CONTROL_REQUEST_TIMEOUT.key())
+                .hasMessageContaining("must be greater than or equal 1 ms");
+
+        conf.set(ConfigOptions.COORDINATOR_CONTROL_REQUEST_TIMEOUT, Duration.ofMillis(1));
         validateCoordinatorConfigs(conf);
     }
 

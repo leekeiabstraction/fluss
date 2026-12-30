@@ -24,6 +24,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -52,6 +53,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -66,6 +68,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -114,6 +117,88 @@ class AutoPartitionManagerTest {
     @AfterEach
     void afterEach() {
         ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().cleanupRoot();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testTableDroppedAfterAutoPartitionValidation(boolean recreateTable) throws Exception {
+        TableInfo table = createPartitionedTable(2, 4, AutoPartitionTimeUnit.DAY);
+        AtomicBoolean dropped = new AtomicBoolean();
+        MetadataManager interleavingMetadataManager =
+                new MetadataManager(
+                        zookeeperClient,
+                        new Configuration(),
+                        new LakeCatalogDynamicLoader(new Configuration(), null, true)) {
+                    @Override
+                    public void createPartition(
+                            TablePath tablePath,
+                            long tableId,
+                            String remoteDir,
+                            PartitionAssignment assignment,
+                            ResolvedPartitionSpec partition,
+                            boolean ignoreIfExists,
+                            int bucketCount) {
+                        // The scheduler already validated this table. Force DDL to finish before
+                        // its delayed partition registration, without relying on timing.
+                        if (dropped.compareAndSet(false, true)) {
+                            dropTable(tablePath, false);
+                            if (recreateTable) {
+                                createTable(
+                                        tablePath,
+                                        remoteDir,
+                                        table.toTableDescriptor(),
+                                        null,
+                                        false);
+                            }
+                        }
+                        super.createPartition(
+                                tablePath,
+                                tableId,
+                                remoteDir,
+                                assignment,
+                                partition,
+                                ignoreIfExists,
+                                bucketCount);
+                    }
+                };
+        ManuallyTriggeredScheduledExecutorService executor =
+                new ManuallyTriggeredScheduledExecutorService();
+        AutoPartitionManager manager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        interleavingMetadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        new ManualClock(),
+                        executor);
+        manager.start();
+        try {
+            manager.addAutoPartitionTable(table, true);
+            executor.triggerNonPeriodicScheduledTask();
+
+            assertThat(dropped).isTrue();
+            assertThat(zookeeperClient.getPartitions(table.getTablePath())).isEmpty();
+            Optional<TableRegistration> current = zookeeperClient.getTable(table.getTablePath());
+            if (recreateTable) {
+                assertThat(current).isPresent();
+                assertThat(current.get().tableId).isNotEqualTo(table.getTableId());
+                // The replacement table can still create its own partitions.
+                manager.addAutoPartitionTable(
+                        interleavingMetadataManager.getTable(table.getTablePath()), true);
+                executor.triggerNonPeriodicScheduledTask();
+                assertThat(zookeeperClient.getPartitionRegistrations(table.getTablePath()).values())
+                        .isNotEmpty()
+                        .allSatisfy(
+                                partition ->
+                                        assertThat(partition.getTableId())
+                                                .isEqualTo(current.get().tableId));
+            } else {
+                assertThat(current).isEmpty();
+            }
+        } finally {
+            manager.close();
+        }
     }
 
     static Stream<Arguments> parameters() {
@@ -370,7 +455,8 @@ class AutoPartitionManagerTest {
                     remoteDataDir,
                     partitionAssignment,
                     fromPartitionName(table.getPartitionKeys(), partitionName),
-                    false);
+                    false,
+                    table.getNumBuckets());
             // mock the partition is created in zk.
             autoPartitionManager.addPartition(tableId, partitionName);
         }
@@ -378,7 +464,7 @@ class AutoPartitionManagerTest {
         // manually drop partitions.
         for (String partitionName : params.manualDroppedPartitions) {
             metadataManager.dropPartition(
-                    tablePath, fromPartitionName(table.getPartitionKeys(), partitionName), false);
+                    table, fromPartitionName(table.getPartitionKeys(), partitionName), false);
             // mock the partition is dropped in zk.
             autoPartitionManager.removePartition(tableId, partitionName);
         }
@@ -400,6 +486,51 @@ class AutoPartitionManagerTest {
         periodicExecutor.triggerPeriodicScheduledTasks();
         partitions = zookeeperClient.getPartitionRegistrations(tablePath);
         assertThat(partitions.keySet()).containsExactlyInAnyOrder(params.expectedPartitionsFinal);
+    }
+
+    @Test
+    void testPreCreateSkipsValuesIncompatibleWithPartitionType() throws Exception {
+        TablePath path = TablePath.of("db", "invalid_auto_partition");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("dt", DataTypes.TINYINT())
+                                        .build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 1)
+                        .build();
+        zookeeperClient.registerTable(
+                path, TableRegistration.newTable(1L, remoteDataDir, descriptor));
+        zookeeperClient.registerSchema(path, descriptor.getSchema(), 1);
+        TableInfo table = metadataManager.getTable(path);
+        ManuallyTriggeredScheduledExecutorService executor =
+                new ManuallyTriggeredScheduledExecutorService();
+        try (AutoPartitionManager manager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        metadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        new ManualClock(),
+                        executor)) {
+            manager.start();
+            manager.addAutoPartitionTable(table, true);
+            executor.triggerNonPeriodicScheduledTask();
+            // The four digit year can not fit in TINYINT. The system partition has no typed value.
+            assertThat(zookeeperClient.getPartitions(path)).isEmpty();
+            manager.createHistoricalPartition(table);
+            assertThat(zookeeperClient.getPartitions(path))
+                    .containsExactly(HISTORICAL_PARTITION_VALUE);
+        }
     }
 
     @Test
@@ -454,11 +585,12 @@ class AutoPartitionManagerTest {
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2024-09-15"),
-                false);
+                false,
+                table.getNumBuckets());
         autoPartitionManager.addPartition(table.getTableId(), "2024-09-15");
 
         metadataManager.dropPartition(
-                tablePath, fromPartitionName(table.getPartitionKeys(), "2024-09-10"), false);
+                table, fromPartitionName(table.getPartitionKeys(), "2024-09-10"), false);
         autoPartitionManager.removePartition(table.getTableId(), "2024-09-10");
 
         clock.advanceTime(Duration.ofDays(3).plus(Duration.ofHours(23)));
@@ -551,7 +683,8 @@ class AutoPartitionManagerTest {
                     remoteDataDir,
                     partitionAssignment,
                     fromPartitionName(table.getPartitionKeys(), i + ""),
-                    false);
+                    false,
+                    table.getNumBuckets());
             // mock the partition is created in zk.
             autoPartitionManager.addPartition(tableId, i + "");
         }
@@ -677,6 +810,41 @@ class AutoPartitionManagerTest {
         assertThat(partitions.keySet()).contains("20250420", "20250421", "20250422");
     }
 
+    @Test
+    void testRemovePartitionFromMultiplePartitionKeysTable() throws Exception {
+        ManuallyTriggeredScheduledExecutorService periodicExecutor =
+                new ManuallyTriggeredScheduledExecutorService();
+        AutoPartitionManager autoPartitionManager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        metadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        new ManualClock(0L),
+                        periodicExecutor);
+
+        TableInfo table = createPartitionedTable(2, 0, AutoPartitionTimeUnit.DAY, true);
+        long tableId = table.getTableId();
+        autoPartitionManager.addAutoPartitionTable(table, false);
+        autoPartitionManager.addPartition(tableId, "20250419$A");
+        autoPartitionManager.addPartition(tableId, "20250419$B");
+
+        assertThat(autoPartitionManager.getPartitionsByTable(tableId))
+                .containsEntry(
+                        "20250419", new HashSet<>(Arrays.asList("20250419$A", "20250419$B")));
+
+        autoPartitionManager.removePartition(tableId, "20250419$A");
+
+        assertThat(autoPartitionManager.getPartitionsByTable(tableId))
+                .containsEntry("20250419", new HashSet<>(Arrays.asList("20250419$B")));
+
+        autoPartitionManager.removePartition(tableId, "20250419$B");
+
+        assertThat(autoPartitionManager.getPartitionsByTable(tableId))
+                .doesNotContainKey("20250419");
+    }
+
     /**
      * Test if AutoPartitionManager.createPartition applies maxBucketLimit per partition while
      * adding new partition automatically.
@@ -732,6 +900,69 @@ class AutoPartitionManagerTest {
 
         partitionsNum = zookeeperClient.getPartitionNumber(tablePath);
         assertThat(partitionsNum).isEqualTo(5);
+    }
+
+    /**
+     * Verifies that the cached {@link TableInfo} update is the eventual-consistency boundary for
+     * auto-created partition bucket counts: partitions created before the refresh keep the old
+     * count, while later partitions use the new count.
+     */
+    @Test
+    void testAutoCreatedPartitionUsesCachedBucketCount() throws Exception {
+        ZonedDateTime startTime =
+                LocalDateTime.parse("2024-09-10T00:00:00").atZone(ZoneId.systemDefault());
+        long startMs = startTime.toInstant().toEpochMilli();
+        ManualClock clock = new ManualClock(startMs);
+        ManuallyTriggeredScheduledExecutorService periodicExecutor =
+                new ManuallyTriggeredScheduledExecutorService();
+
+        AutoPartitionManager autoPartitionManager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        metadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        clock,
+                        periodicExecutor);
+        autoPartitionManager.start();
+
+        // DAY-partitioned table with 4 buckets per partition, never auto-drop, pre-create 4
+        TableInfo table = createPartitionedTableWithBuckets(-1, 4, AutoPartitionTimeUnit.DAY, 4);
+        TablePath tablePath = table.getTablePath();
+        autoPartitionManager.addAutoPartitionTable(table, true);
+        periodicExecutor.triggerNonPeriodicScheduledTask();
+
+        Map<String, PartitionRegistration> partitions =
+                zookeeperClient.getPartitionRegistrations(tablePath);
+        assertThat(partitions.keySet())
+                .containsExactlyInAnyOrder("20240910", "20240911", "20240912", "20240913");
+        // all pre-created partitions carry the original bucket count 4
+        for (PartitionRegistration reg : partitions.values()) {
+            assertThat(reg.getBucketCount()).isEqualTo(4);
+        }
+
+        // Simulate the first half of ALTER bucket.num 4 -> 8: ZK is updated, but the coordinator
+        // event has not refreshed AutoPartitionManager's cached TableInfo yet.
+        TableRegistration reg = zookeeperClient.getTable(tablePath).get();
+        zookeeperClient.updateTable(tablePath, reg.newBucketCount(8));
+        clock.advanceTime(Duration.ofDays(1).plusHours(23));
+        periodicExecutor.triggerPeriodicScheduledTasks();
+
+        partitions = zookeeperClient.getPartitionRegistrations(tablePath);
+        assertThat(partitions.get("20240914").getBucketCount()).isEqualTo(4);
+
+        // Complete event propagation and create the next partition from the refreshed cache.
+        TableInfo updatedTable = createUpdatedBucketCountTableInfo(table, 8);
+        autoPartitionManager.updateAutoPartitionTables(updatedTable);
+        periodicExecutor.triggerNonPeriodicScheduledTask();
+        clock.advanceTime(Duration.ofDays(1));
+        periodicExecutor.triggerPeriodicScheduledTasks();
+
+        partitions = zookeeperClient.getPartitionRegistrations(tablePath);
+        assertThat(partitions.get("20240910").getBucketCount()).isEqualTo(4);
+        assertThat(partitions.get("20240914").getBucketCount()).isEqualTo(4);
+        assertThat(partitions.get("20240915").getBucketCount()).isEqualTo(8);
     }
 
     @Test
@@ -795,14 +1026,16 @@ class AutoPartitionManagerTest {
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2025042600"),
-                false);
+                false,
+                table.getNumBuckets());
         metadataManager.createPartition(
                 tablePath,
                 table.getTableId(),
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(table.getPartitionKeys(), "2025042601"),
-                false);
+                false,
+                table.getNumBuckets());
         autoPartitionManager.addPartition(table.getTableId(), "2025042600");
         autoPartitionManager.addPartition(table.getTableId(), "2025042601");
         capacityController.updateObservedKvLeaderReplicaCount((long) table.getNumBuckets() * 2);
@@ -1218,7 +1451,8 @@ class AutoPartitionManagerTest {
                 remoteDataDir,
                 partitionAssignment,
                 fromPartitionName(tableInfo.getPartitionKeys(), partitionName),
-                false);
+                false,
+                bucketAssignments.size());
         autoPartitionManager.addPartition(tableInfo.getTableId(), partitionName);
     }
 
@@ -1342,6 +1576,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerSchema(tablePath, descriptor.getSchema(), tableInfo.getSchemaId());
         return tableInfo;
     }
 
@@ -1392,6 +1627,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerSchema(tablePath, descriptor.getSchema(), tableInfo.getSchemaId());
         return tableInfo;
     }
 
@@ -1418,6 +1654,24 @@ class AutoPartitionManagerTest {
                 ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED,
                 historicalPartitionEnabled);
         return createUpdatedTableInfo(original, newProperties);
+    }
+
+    /** Creates a new TableInfo with an updated table-level bucket count, reusing the original. */
+    private TableInfo createUpdatedBucketCountTableInfo(TableInfo original, int newNumBuckets) {
+        return new TableInfo(
+                original.getTablePath(),
+                original.getTableId(),
+                original.getSchemaId(),
+                original.getSchema(),
+                original.getBucketKeys(),
+                original.getPartitionKeys(),
+                newNumBuckets,
+                original.getProperties(),
+                original.getCustomProperties(),
+                original.getRemoteDataDir(),
+                original.getComment().orElse(null),
+                original.getCreatedTime(),
+                System.currentTimeMillis());
     }
 
     private TableInfo createUpdatedTableInfo(TableInfo original, Configuration newProperties) {

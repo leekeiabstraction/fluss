@@ -31,6 +31,7 @@ import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
@@ -58,6 +59,10 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
     /** The max fetch size for a bucket in bytes. */
     private final int maxFetchSizeForBucket;
 
+    private final int minFetchBytes;
+    private final int maxFetchWaitMs;
+    private volatile boolean longPollingEnabled;
+
     /**
      * If set, fetchLog will return a future that completes after the specified delay, simulating a
      * slow leader. The response will carry a pooled ByteBuf to track buffer release.
@@ -77,6 +82,9 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
         this.maxFetchSize = (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES).getBytes();
         this.maxFetchSizeForBucket =
                 (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES_FOR_BUCKET).getBytes();
+        this.minFetchBytes = (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES).getBytes();
+        this.maxFetchWaitMs =
+                (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME).toMillis();
     }
 
     @Override
@@ -108,8 +116,12 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
         FetchLogRequest fetchLogRequest = fetchLogContext.getFetchLogRequest();
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(fetchLogRequest);
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        fetchLogRequest.getFollowerServerId(), fetchLogRequest.getMaxBytes()),
+                new FetchParamsBuilder(
+                                fetchLogRequest.getFollowerServerId(),
+                                fetchLogRequest.getMaxBytes())
+                        .withMinFetchBytes(fetchLogRequest.getMinBytes())
+                        .withMaxWaitMs(fetchLogRequest.getMaxWaitMs())
+                        .build(),
                 fetchLogData,
                 null,
                 result -> {
@@ -140,6 +152,11 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
     public void clearFetchDelay() {
         this.delayExecutor = null;
         this.delayMs = 0;
+    }
+
+    /** Enables the configured follower fetch long-poll settings for tests. */
+    public void enableLongPolling() {
+        longPollingEnabled = true;
     }
 
     /** Returns all pooled ByteBufs allocated for delayed fetch responses. */
@@ -174,8 +191,8 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                 localNode.id(),
                 maxFetchSize,
                 maxFetchSizeForBucket,
-                -1,
-                -1,
+                longPollingEnabled ? minFetchBytes : FetchParams.DEFAULT_MIN_FETCH_BYTES,
+                longPollingEnabled ? maxFetchWaitMs : (int) FetchParams.DEFAULT_MAX_WAIT_MS,
                 columnGroupFetchOffsets);
     }
 
@@ -198,9 +215,17 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                         ByteBuffer buffer = ByteBuffer.allocate(fileRecords.sizeInBytes());
                         unchecked(() -> fileRecords.readInto(buffer, 0)).run();
                         MemoryLogRecords memRecords = MemoryLogRecords.pointToByteBuffer(buffer);
+                        long filteredEndOffset =
+                                value.hasFilteredEndOffset() ? value.getFilteredEndOffset() : -1L;
                         converted =
-                                new FetchLogResultForBucket(
-                                        tb, memRecords, value.getHighWatermark());
+                                FetchLogResultForBucket.records(
+                                        tb,
+                                        memRecords,
+                                        value.getHighWatermark(),
+                                        filteredEndOffset,
+                                        value.getMinRetainOffset(),
+                                        value.getAllIndexAckedOffset(),
+                                        null);
                     }
                     if (!value.columnGroups().isEmpty()) {
                         // column-group records are file slices too: bring them into memory like

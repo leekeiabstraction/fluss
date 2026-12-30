@@ -20,13 +20,17 @@ package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
-import org.apache.fluss.flink.tiering.source.split.TieringLogSplit;
+import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
+import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -38,21 +42,74 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link TieringSourceReader}. */
 class TieringSourceReaderTest extends FlinkTestBase {
 
     @Test
+    void testRejectNullReaderMetricsRegistrar() {
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        new Configuration(),
+                        new Configuration(),
+                        new TestingLakeTieringFactory(),
+                        TestingValuesLakeStorage::new);
+
+        assertThatThrownBy(() -> builder.addReaderMetricsRegistrar(null))
+                .isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void testReaderUsesRegistrarsPresentAtBuildTime() throws Exception {
+        List<String> registrations = new ArrayList<>();
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        new Configuration(),
+                        new TestingLakeTieringFactory(),
+                        TestingValuesLakeStorage::new);
+        builder.addReaderMetricsRegistrar(group -> registrations.add("first"));
+        builder.addReaderMetricsRegistrar(group -> registrations.add("second"));
+        TieringSource<TestingWriteResult> source = builder.build();
+        builder.addReaderMetricsRegistrar(group -> registrations.add("late"));
+
+        source.createReader(new TestingReaderContext()).close();
+
+        assertThat(registrations).containsExactlyInAnyOrder("first", "second");
+    }
+
+    @Test
+    void testReaderMetricsRegistrationFailure() {
+        IllegalStateException failure = new IllegalStateException("Failed to register metrics");
+        TieringSource<TestingWriteResult> source =
+                new TieringSource.Builder<>(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                new Configuration(),
+                                new TestingLakeTieringFactory(),
+                                TestingValuesLakeStorage::new)
+                        .addReaderMetricsRegistrar(
+                                group -> {
+                                    throw failure;
+                                })
+                        .build();
+
+        assertThatThrownBy(() -> source.createReader(new TestingReaderContext())).isSameAs(failure);
+    }
+
+    @Test
     void testHandleTieringReachMaxDurationEvent() throws Exception {
-        TablePath tablePath = TablePath.of("fluss", "test_tiering_reach_max_duration");
+        TablePath tablePath = tableNames.tablePath("fluss", "test_tiering_reach_max_duration");
         long tableId = createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
         Configuration conf = new Configuration(FLUSS_CLUSTER_EXTENSION.getClientConfig());
         conf.set(
@@ -69,7 +126,10 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             readerContext,
                             connection,
                             new TestingLakeTieringFactory(),
-                            Duration.ofMillis(500))) {
+                            new TestingValuesLakeStorage(),
+                            new TieringMetrics(readerContext.metricGroup()),
+                            Duration.ofMillis(500),
+                            new String[0])) {
 
                 reader.start();
 
@@ -77,8 +137,13 @@ class TieringSourceReaderTest extends FlinkTestBase {
                 // should be force be complete after reach max duration
                 TieringLogSplit split =
                         new TieringLogSplit(
-                                tablePath, new TableBucket(tableId, 0), null, EARLIEST_OFFSET, 100);
-                reader.addSplits(Collections.singletonList(split));
+                                tablePath,
+                                new TableBucket(tableId, 0),
+                                null,
+                                EARLIEST_OFFSET,
+                                100L,
+                                1);
+                reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
 
                 // send TieringReachMaxDurationEvent
                 TieringReachMaxDurationEvent event = new TieringReachMaxDurationEvent(tableId);
@@ -111,9 +176,10 @@ class TieringSourceReaderTest extends FlinkTestBase {
                                 EARLIEST_OFFSET,
                                 // use 100L as end offset, so that
                                 // tiering won't be finished if no tiering reach max duration logic
-                                100L);
+                                100L,
+                                1);
 
-                reader.addSplits(Collections.singletonList(split));
+                reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
 
                 // wait to run one round of tiering to do some tiering
                 FutureCompletingBlockingQueue<
@@ -155,9 +221,10 @@ class TieringSourceReaderTest extends FlinkTestBase {
                                 new TableBucket(tableId, 1),
                                 null,
                                 EARLIEST_OFFSET,
-                                100L);
+                                100L,
+                                1);
                 split.skipCurrentRound();
-                reader.addSplits(Collections.singletonList(split));
+                reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
                 // should skip tiering for this split
                 retry(
                         Duration.ofMinutes(1),

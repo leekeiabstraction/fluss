@@ -35,9 +35,9 @@ class RemotePendingFetch implements PendingFetch {
     private final RemoteLogDownloadFuture downloadFuture;
     private final TablePath tablePath;
 
-    private final int posInLogSegment;
     private final long fetchOffset;
     private final long highWatermark;
+    @Nullable private final Long readBoundary;
     private final LogRecordReadContext readContext;
     private final LogScannerStatus logScannerStatus;
     private final boolean isCheckCrc;
@@ -47,9 +47,9 @@ class RemotePendingFetch implements PendingFetch {
             RemoteLogSegment remoteLogSegment,
             RemoteLogDownloadFuture downloadFuture,
             TablePath tablePath,
-            int posInLogSegment,
             long fetchOffset,
             long highWatermark,
+            @Nullable Long readBoundary,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
             boolean isCheckCrc,
@@ -58,9 +58,9 @@ class RemotePendingFetch implements PendingFetch {
         this.remoteLogSegment = remoteLogSegment;
         this.downloadFuture = downloadFuture;
         this.tablePath = tablePath;
-        this.posInLogSegment = posInLogSegment;
         this.fetchOffset = fetchOffset;
         this.highWatermark = highWatermark;
+        this.readBoundary = readBoundary;
         this.readContext = readContext;
         this.logScannerStatus = logScannerStatus;
         this.isCheckCrc = isCheckCrc;
@@ -78,12 +78,13 @@ class RemotePendingFetch implements PendingFetch {
 
     @Override
     public CompletedFetch toCompletedFetch() {
-        FileLogRecords fileLogRecords = downloadFuture.getFileLogRecords(posInLogSegment);
+        FileLogRecords fileLogRecords = downloadFuture.getFileLogRecords();
         return new RemoteCompletedFetch(
                 remoteLogSegment.tableBucket(),
                 tablePath,
                 fileLogRecords,
                 highWatermark,
+                readBoundary,
                 readContext,
                 logScannerStatus,
                 isCheckCrc,
@@ -107,8 +108,6 @@ class RemotePendingFetch implements PendingFetch {
                 + remoteLogSegment
                 + ", fetchOffset="
                 + fetchOffset
-                + ", posInLogSegment="
-                + posInLogSegment
                 + ", highWatermark="
                 + highWatermark
                 + '}';

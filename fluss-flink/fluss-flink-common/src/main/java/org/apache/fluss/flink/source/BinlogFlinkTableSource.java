@@ -42,6 +42,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
+
 /** A Flink table source for the $binlog virtual table. */
 public class BinlogFlinkTableSource
         implements ScanTableSource, SupportsProjectionPushDown, SupportsFilterPushDown {
@@ -54,6 +57,7 @@ public class BinlogFlinkTableSource
     private final org.apache.flink.table.types.logical.RowType dataColumnsType;
     private final boolean isPartitioned;
     private final boolean streaming;
+    private final FlinkConnectorOptions.ScanReadMode scanReadMode;
     private final FlinkConnectorOptionsUtils.StartupOptions startupOptions;
     private final FlinkConnectorOptionsUtils.BoundedOptions boundedOptions;
     private final long scanPartitionDiscoveryIntervalMs;
@@ -100,6 +104,7 @@ public class BinlogFlinkTableSource
                 binlogOutputType,
                 isPartitioned,
                 streaming,
+                FlinkConnectorOptions.ScanReadMode.AUTO,
                 startupOptions,
                 FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                 scanPartitionDiscoveryIntervalMs,
@@ -113,6 +118,7 @@ public class BinlogFlinkTableSource
             org.apache.flink.table.types.logical.RowType binlogOutputType,
             boolean isPartitioned,
             boolean streaming,
+            FlinkConnectorOptions.ScanReadMode scanReadMode,
             FlinkConnectorOptionsUtils.StartupOptions startupOptions,
             FlinkConnectorOptionsUtils.BoundedOptions boundedOptions,
             long scanPartitionDiscoveryIntervalMs,
@@ -123,6 +129,7 @@ public class BinlogFlinkTableSource
         this.binlogOutputType = binlogOutputType;
         this.isPartitioned = isPartitioned;
         this.streaming = streaming;
+        this.scanReadMode = checkNotNull(scanReadMode, "scanReadMode must not be null");
         this.startupOptions = startupOptions;
         this.boundedOptions = boundedOptions;
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
@@ -162,6 +169,11 @@ public class BinlogFlinkTableSource
                 offsetsInitializer =
                         OffsetsInitializer.timestamp(startupOptions.startupTimestampMs);
                 break;
+            case GROUP_OFFSETS:
+                offsetsInitializer =
+                        OffsetsInitializer.committed(
+                                startupOptions.groupId, startupOptions.consumerOffsetReset);
+                break;
             default:
                 throw new IllegalArgumentException(
                         "Unsupported startup mode: " + startupOptions.startupMode);
@@ -170,13 +182,19 @@ public class BinlogFlinkTableSource
         // Create the source with the binlog deserialization schema
         OffsetsInitializer stoppingOffsetsInitializer =
                 FlinkConnectorOptionsUtils.toStoppingOffsetsInitializer(streaming, boundedOptions);
+        Configuration sourceConf = new Configuration(flussConfig);
+        // Preserve change history even when projected values are unchanged.
+        sourceConf.setBoolean(SCAN_FILTER_UNCHANGED_ROW_ENABLED.key(), false);
         FlinkSource<RowData> source =
                 new FlinkSource<>(
-                        flussConfig,
+                        sourceConf,
                         tablePath,
+                        FlinkConnectorOptionsUtils.resolveLogReadMode(
+                                scanReadMode, streaming, tablePath),
                         false,
                         isPartitioned,
                         flussRowType,
+                        null,
                         null,
                         null,
                         offsetsInitializer,
@@ -191,7 +209,8 @@ public class BinlogFlinkTableSource
                         // top-level partition filter is pushable; always scan without one.
                         null,
                         null,
-                        LeaseContext.DEFAULT);
+                        LeaseContext.DEFAULT,
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
 
         return SourceProvider.of(source);
     }
@@ -205,6 +224,7 @@ public class BinlogFlinkTableSource
                         binlogOutputType,
                         isPartitioned,
                         streaming,
+                        scanReadMode,
                         startupOptions,
                         boundedOptions,
                         scanPartitionDiscoveryIntervalMs,

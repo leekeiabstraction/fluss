@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::error::Error;
 use crate::rpc::api_key::ApiKey;
+use crate::rpc::api_version::ApiVersion;
 use crate::rpc::frame::{ReadError, WriteError};
 use bytes::{Buf, BufMut};
 
@@ -136,12 +138,21 @@ pub trait RequestBody {
     type ResponseBody;
 
     const API_KEY: ApiKey;
+
+    /// Fails when this request needs something the negotiated `version` lacks.
+    fn check_version(&self, _version: ApiVersion) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 impl<T: RequestBody> RequestBody for &T {
     type ResponseBody = T::ResponseBody;
 
     const API_KEY: ApiKey = T::API_KEY;
+
+    fn check_version(&self, version: ApiVersion) -> Result<(), Error> {
+        (**self).check_version(version)
+    }
 }
 
 pub trait WriteType<W>: Sized
@@ -149,6 +160,21 @@ where
     W: BufMut,
 {
     fn write(&self, writer: &mut W) -> Result<(), WriteError>;
+
+    /// Encode for the peer selected for this request attempt.
+    fn write_versioned(&self, writer: &mut W, _version: ApiVersion) -> Result<(), WriteError> {
+        self.write(writer)
+    }
+}
+
+impl<T: WriteType<W>, W: BufMut> WriteType<W> for &T {
+    fn write(&self, writer: &mut W) -> Result<(), WriteError> {
+        (**self).write(writer)
+    }
+
+    fn write_versioned(&self, writer: &mut W, version: ApiVersion) -> Result<(), WriteError> {
+        (**self).write_versioned(writer, version)
+    }
 }
 
 pub trait ReadType<R>: Sized
@@ -185,3 +211,6 @@ macro_rules! impl_read_type {
         }
     };
 }
+
+mod consumer_offsets;
+pub(crate) use consumer_offsets::*;

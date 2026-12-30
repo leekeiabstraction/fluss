@@ -20,6 +20,7 @@ package org.apache.fluss.server.log.remote;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.remote.RemoteLogSegment;
@@ -29,6 +30,7 @@ import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.utils.FlussPaths;
 
 import org.junit.jupiter.api.BeforeEach;
 
@@ -88,18 +90,15 @@ public class RemoteLogTestBase extends ReplicaTestBase {
                         tb,
                         Collections.singletonList(0),
                         new LeaderAndIsr(
-                                0,
-                                0,
-                                Collections.singletonList(0),
-                                Collections.emptyList(),
-                                0,
-                                0)));
+                                0, 0, Collections.singletonList(0), Collections.emptyList(), 0, 0),
+                        3,
+                        0L));
         addMultiSegmentsToLogTablet(replica.getLogTablet(), segmentSize);
         return replica;
     }
 
-    protected static RemoteLogSegment copyLogSegmentToRemote(
-            LogTablet logTablet, RemoteLogStorage remoteLogStorage, int segmentIndex)
+    protected RemoteLogSegment copyLogSegmentToRemote(
+            LogTablet logTablet, DefaultRemoteLogStorage remoteLogStorage, int segmentIndex)
             throws Exception {
         PhysicalTablePath tp = logTablet.getPhysicalTablePath();
         TableBucket tb = logTablet.getTableBucket();
@@ -128,15 +127,26 @@ public class RemoteLogTestBase extends ReplicaTestBase {
                         .physicalTablePath(tp)
                         .build();
 
-        remoteLogStorage.copyLogSegmentFiles(remoteLogSegment, logSegmentFiles);
+        remoteLogStorage.copyLogSegmentFiles(
+                getRemoteLogTabletDir(logTablet), remoteLogSegment, logSegmentFiles);
         return remoteLogSegment;
     }
 
     protected RemoteLogTablet buildRemoteLogTablet(LogTablet logTablet) {
-        return new RemoteLogTablet(logTablet.getPhysicalTablePath(), logTablet.getTableBucket());
+        return new RemoteLogTablet(
+                logTablet.getPhysicalTablePath(),
+                logTablet.getTableBucket(),
+                getRemoteLogTabletDir(logTablet));
     }
 
-    protected static List<RemoteLogSegment> createRemoteLogSegmentList(LogTablet logTablet) {
+    protected FsPath getRemoteLogTabletDir(LogTablet logTablet) {
+        return FlussPaths.remoteLogTabletDir(
+                FlussPaths.remoteLogDir(conf),
+                logTablet.getPhysicalTablePath(),
+                logTablet.getTableBucket());
+    }
+
+    protected List<RemoteLogSegment> createRemoteLogSegmentList(LogTablet logTablet) {
         return logTablet.getSegments().stream()
                 .map(
                         segment -> {

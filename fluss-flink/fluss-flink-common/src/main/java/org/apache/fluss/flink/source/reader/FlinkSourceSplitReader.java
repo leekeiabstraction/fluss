@@ -20,11 +20,15 @@ package org.apache.fluss.flink.source.reader;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.KvSnapshotAndLogBatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
+import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.PartitionNotExistException;
@@ -40,8 +44,16 @@ import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.VariantType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExceptionUtils;
 
@@ -66,11 +78,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -93,8 +108,10 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
     private final Map<TableBucket, String> subscribedBuckets;
 
     @Nullable private final int[] projectedFields;
+    @Nullable private final BiPredicate<InternalRow, InternalRow> projectedRowEquals;
 
     private final FlinkSourceReaderMetrics flinkSourceReaderMetrics;
+    private final Gauge<Long> recordsLagMetric;
 
     @Nullable private BoundedSplitReader currentBoundedSplitReader;
     @Nullable private SourceSplitBase currentBoundedSplit;
@@ -121,13 +138,17 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
     public FlinkSourceSplitReader(
             Configuration flussConf,
             TablePath tablePath,
+            ReadMode readMode,
             RowType sourceOutputType,
             @Nullable int[] projectedFields,
+            @Nullable ScanProjection[] variantProjections,
             @Nullable Predicate logRecordBatchFilter,
             @Nullable LakeSource<LakeSplit> lakeSource,
             FlinkSourceReaderMetrics flinkSourceReaderMetrics) {
         this.flinkMetricRegistry =
-                new FlinkMetricRegistry(flinkSourceReaderMetrics.getSourceReaderMetricGroup());
+                new FlinkMetricRegistry(
+                        flinkSourceReaderMetrics.getSourceReaderMetricGroup(),
+                        Collections.singleton(MetricNames.SCANNER_RECORDS_LAG));
         this.connection = ConnectionFactory.createConnection(flussConf, flinkMetricRegistry);
         this.table = connection.getTable(tablePath);
         this.tableId = table.getTableInfo().getTableId();
@@ -135,17 +156,49 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         this.boundedSplits = new ArrayDeque<>();
         this.subscribedBuckets = new HashMap<>();
         this.projectedFields = projectedFields;
+        this.projectedRowEquals =
+                org.apache.flink.configuration.Configuration.fromMap(flussConf.toMap())
+                                        .get(SCAN_FILTER_UNCHANGED_ROW_ENABLED)
+                                && table.getTableInfo().hasPrimaryKey()
+                        ? ProjectedRowEquality.create(sourceOutputType)
+                        : null;
 
         this.flinkSourceReaderMetrics = flinkSourceReaderMetrics;
-        sanityCheck(table.getTableInfo().getRowType(), projectedFields);
-        this.logScanner =
-                table.newScan()
-                        .project(projectedFields)
-                        .filter(logRecordBatchFilter)
-                        .createLogScanner();
+        Scan scan = table.newScan();
+        RowType tableRowType = table.getTableInfo().getRowType();
+        if (variantProjections == null) {
+            sanityCheck(tableRowType, projectedFields);
+            if (projectedRowEquals != null
+                    && projectedFields == null
+                    && tableRowType.getFieldCount() > sourceOutputType.getFieldCount()) {
+                // Columns added after SELECT * was planned must not affect update comparisons.
+                scan = scan.project(sourceOutputType.getFieldNames());
+            } else {
+                scan = scan.project(projectedFields);
+            }
+        } else {
+            checkArgument(
+                    projectedFields == null
+                            && lakeSource == null
+                            && !table.getTableInfo().hasPrimaryKey(),
+                    "Variant field projection only supports log scans without lake union reads.");
+            validateVariantProjection(tableRowType, sourceOutputType, variantProjections);
+            scan = scan.projectFields(variantProjections);
+        }
+        this.logScanner = scan.filter(logRecordBatchFilter).createLogScanner(readMode);
         this.stoppingOffsets = new HashMap<>();
         this.emptyLogSplits = new HashSet<>();
         this.lakeSource = lakeSource;
+
+        @SuppressWarnings("unchecked")
+        Gauge<Long> recordsLagMetric =
+                (Gauge<Long>)
+                        checkNotNull(
+                                flinkMetricRegistry.getFlussMetric(MetricNames.SCANNER_RECORDS_LAG),
+                                "The gauge %s should have been registered by the log scanner.",
+                                MetricNames.SCANNER_RECORDS_LAG);
+        this.recordsLagMetric = recordsLagMetric;
+        flinkSourceReaderMetrics.maybeAddRecordsLagMetric(recordsLagMetric);
     }
 
     @Override
@@ -323,6 +376,12 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         }
     }
 
+    /** Commits the given offsets to the consumer group backing the log scanner. */
+    public void notifyCheckpointComplete(
+            Map<TableBucket, OffsetMetadata> offsetsToCommit, OffsetCommitCallback callback) {
+        logScanner.commitAsync(offsetsToCommit, callback);
+    }
+
     public Set<TableBucket> removePartitions(Map<Long, String> removedPartitions) {
         // First, if the current active bounded split belongs to a removed partition and is not
         // LakeSnapshotSplit, finish it so it will not be restored.
@@ -396,7 +455,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         return currentUnsubscribedTableBuckets;
     }
 
-    private void checkSnapshotSplitOrStartNext() {
+    private void checkSnapshotSplitOrStartNext() throws IOException {
         if (currentBoundedSplitReader != null) {
             return;
         }
@@ -497,7 +556,8 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
                     finishedSplits.add(splitId);
                 }
             }
-            splitRecords.put(splitId, toRecordAndPos(bucketScanRecords.iterator()));
+            splitRecords.put(
+                    splitId, toRecordAndPos(bucketScanRecords, stoppingOffset, projectedRowEquals));
         }
         Iterator<TableBucket> buckets = tableScanBuckets.iterator();
         Iterator<String> splitIterator =
@@ -551,24 +611,39 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         }
     }
 
-    private CloseableIterator<RecordAndPos> toRecordAndPos(
-            Iterator<ScanRecord> recordAndPosIterator) {
+    @VisibleForTesting
+    static CloseableIterator<RecordAndPos> toRecordAndPos(
+            List<ScanRecord> records,
+            long stoppingOffset,
+            @Nullable BiPredicate<InternalRow, InternalRow> projectedRowEquals) {
+        ListIterator<ScanRecord> iterator = records.listIterator();
         return new CloseableIterator<RecordAndPos>() {
 
             @Override
             public boolean hasNext() {
-                return recordAndPosIterator.hasNext();
+                return iterator.hasNext();
             }
 
             @Override
             public RecordAndPos next() {
-                return new RecordAndPos(recordAndPosIterator.next());
+                ScanRecord record = iterator.next();
+                if (projectedRowEquals != null
+                        && record.getChangeType() == ChangeType.UPDATE_BEFORE
+                        && iterator.hasNext()) {
+                    ScanRecord next = records.get(iterator.nextIndex());
+                    if (next.getChangeType() == ChangeType.UPDATE_AFTER
+                            && next.logOffset() == record.logOffset() + 1
+                            && next.logOffset() < stoppingOffset
+                            && projectedRowEquals.test(record.getRow(), next.getRow())) {
+                        // One marker makes filtering the pair and checkpointing its offset atomic.
+                        return RecordAndPos.filteredUpdate(iterator.next());
+                    }
+                }
+                return new RecordAndPos(record);
             }
 
             @Override
-            public void close() {
-                // do nothing
-            }
+            public void close() {}
         };
     }
 
@@ -630,6 +705,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
 
     @Override
     public void close() throws Exception {
+        flinkSourceReaderMetrics.removeRecordsLagMetric(recordsLagMetric);
         if (currentBoundedSplitReader != null) {
             currentBoundedSplitReader.close();
         }
@@ -639,6 +715,37 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         table.close();
         connection.close();
         flinkMetricRegistry.close();
+    }
+
+    @VisibleForTesting
+    static void validateVariantProjection(
+            RowType tableType, RowType outputType, ScanProjection[] selections) {
+        checkArgument(
+                selections.length == outputType.getFieldCount(),
+                "Projection arity must match the output type.");
+        for (int i = 0; i < selections.length; i++) {
+            ScanProjection selection = selections[i];
+            int column = tableType.getFieldNames().indexOf(selection.getColumnName());
+            if (column < 0) {
+                throw new ValidationException(
+                        "Missing projected column: " + selection.getColumnName());
+            }
+            DataType actualType = tableType.getTypeAt(column);
+            if (selection.getFieldName() != null) {
+                if (!(actualType instanceof VariantType)) {
+                    throw new ValidationException(
+                            "Projected column is no longer VARIANT: " + selection.getColumnName());
+                }
+                actualType =
+                        selection.getTargetType() == null
+                                ? DataTypes.VARIANT()
+                                : selection.getTargetType();
+            }
+            if (!actualType.equals(outputType.getTypeAt(i))) {
+                throw new ValidationException(
+                        "Projected type changed for column: " + selection.getColumnName());
+            }
+        }
     }
 
     private void sanityCheck(RowType flussTableRowType, @Nullable int[] projectedFields) {

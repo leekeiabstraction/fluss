@@ -23,8 +23,6 @@ import org.apache.fluss.exception.RemoteStorageException;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.remote.RemoteLogManifest;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.utils.CloseableRegistry;
@@ -66,42 +64,34 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
 
     private static final int READ_BUFFER_SIZE = 16 * 1024;
 
-    private final FsPath remoteLogDir;
-    private final FileSystem fileSystem;
     private final ExecutorService ioExecutor;
     private final int writeBufferSize;
 
-    public DefaultRemoteLogStorage(Configuration conf, ExecutorService ioExecutor)
-            throws IOException {
-        this.remoteLogDir = FlussPaths.remoteLogDir(conf);
-        this.fileSystem = remoteLogDir.getFileSystem();
+    public DefaultRemoteLogStorage(Configuration conf, ExecutorService ioExecutor) {
         this.writeBufferSize = (int) conf.get(ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE).getBytes();
         this.ioExecutor = ioExecutor;
-    }
-
-    @Override
-    public FsPath getRemoteLogDir() {
-        return remoteLogDir;
     }
 
     /**
      * Copy log segments to remote path.
      *
      * <pre>
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.log
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.index
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.timeindex
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_end_offset}.writer_snapshot
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.log
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.index
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.timeindex
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_end_offset}.writer_snapshot
      * </pre>
      */
     @Override
     public void copyLogSegmentFiles(
-            RemoteLogSegment remoteLogSegment, LogSegmentFiles logSegmentFiles)
+            FsPath remoteLogTabletDir,
+            RemoteLogSegment remoteLogSegment,
+            LogSegmentFiles logSegmentFiles)
             throws RemoteStorageException {
         LOG.debug("copying log segment and indexes for remoteLogSegment: {}", remoteLogSegment);
         try {
             List<CompletableFuture<Void>> futures =
-                    createUploadFutures(remoteLogSegment, logSegmentFiles);
+                    createUploadFutures(remoteLogTabletDir, remoteLogSegment, logSegmentFiles);
             FutureUtils.waitForAll(futures).get();
         } catch (ExecutionException e) {
             Throwable throwable = ExceptionUtils.stripExecutionException(e);
@@ -128,21 +118,22 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
      * Delete log segments from remote path. Currently, these files need to be deleted:
      *
      * <pre>
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.log
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.index
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_start_offset}.timeindex
-     * {$remote.data.dir}/log/{db}/{tableName}_{tableId}/{bucketId}/{segment_uuid}/{remote_log_end_offset}.writer_snapshot
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.log
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.index
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_start_offset}.timeindex
+     * {remoteLogTabletDir}/{segment_uuid}/{remote_log_end_offset}.writer_snapshot
      * </pre>
      *
      * <p>Note: We need to delete specify remote file instead of delete the whole directory
      * recursive because the list files operation in object storage is a heavy operation.
      */
     @Override
-    public void deleteLogSegmentFiles(RemoteLogSegment remoteLogSegment)
+    public void deleteLogSegmentFiles(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment)
             throws RemoteStorageException {
         LOG.debug("Deleting log segment and indexes for : {}", remoteLogSegment);
         try {
-            FsPath segmentDir = remoteLogSegmentDir(remoteLogDir, remoteLogSegment);
+            FsPath segmentDir =
+                    remoteLogSegmentDir(remoteLogTabletDir, remoteLogSegment.remoteLogSegmentId());
             long baseOffset = remoteLogSegment.remoteLogStartOffset();
             FsPath logFile = remoteLogSegmentFile(segmentDir, baseOffset);
             FsPath offsetIndex = remoteLogIndexFile(segmentDir, baseOffset, INDEX_FILE_SUFFIX);
@@ -155,7 +146,7 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
             // delete dir at last
             for (FsPath path :
                     Arrays.asList(logFile, offsetIndex, timeIndex, writerSnapshot, segmentDir)) {
-                fileSystem.delete(path, false);
+                remoteLogTabletDir.getFileSystem().delete(path, false);
             }
             LOG.debug("Successful delete log segment and indexes for : {}", remoteLogSegment);
         } catch (IOException e) {
@@ -165,21 +156,22 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
     }
 
     @Override
-    public InputStream fetchIndex(RemoteLogSegment remoteLogSegment, IndexType indexType)
+    public InputStream fetchIndex(
+            FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment, IndexType indexType)
             throws RemoteStorageException {
-        FsPath remoteLogSegmentIndexFile;
-        if (indexType == IndexType.WRITER_ID_SNAPSHOT) {
-            remoteLogSegmentIndexFile =
-                    FlussPaths.remoteWriterSnapshotFile(
-                            remoteLogDir, remoteLogSegment, IndexType.getFileSuffix(indexType));
-        } else {
-            remoteLogSegmentIndexFile =
-                    FlussPaths.remoteOffsetIndexFile(
-                            remoteLogDir, remoteLogSegment, IndexType.getFileSuffix(indexType));
-        }
+
+        FsPath segmentDir =
+                remoteLogSegmentDir(remoteLogTabletDir, remoteLogSegment.remoteLogSegmentId());
+        FsPath remoteLogSegmentIndexFile =
+                remoteLogIndexFile(
+                        segmentDir,
+                        indexType == IndexType.WRITER_ID_SNAPSHOT
+                                ? remoteLogSegment.remoteLogEndOffset()
+                                : remoteLogSegment.remoteLogStartOffset(),
+                        IndexType.getFileSuffix(indexType));
 
         try {
-            return fileSystem.open(remoteLogSegmentIndexFile);
+            return remoteLogTabletDir.getFileSystem().open(remoteLogSegmentIndexFile);
         } catch (IOException e) {
             throw new RemoteStorageException(
                     "Failed to fetch index file type: "
@@ -191,12 +183,13 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
     }
 
     @Override
-    public InputStream fetchLogData(RemoteLogSegment remoteLogSegment)
+    public InputStream fetchLogData(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment)
             throws RemoteStorageException {
-        FsPath segmentDir = remoteLogSegmentDir(remoteLogDir, remoteLogSegment);
+        FsPath segmentDir =
+                remoteLogSegmentDir(remoteLogTabletDir, remoteLogSegment.remoteLogSegmentId());
         FsPath logFile = remoteLogSegmentFile(segmentDir, remoteLogSegment.remoteLogStartOffset());
         try {
-            return fileSystem.open(logFile);
+            return remoteLogTabletDir.getFileSystem().open(logFile);
         } catch (IOException e) {
             throw new RemoteStorageException("Failed to fetch log data from path: " + logFile, e);
         }
@@ -208,7 +201,7 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
         FSDataInputStream inputStream = null;
         ByteArrayOutputStream outputStream = null;
         try {
-            inputStream = fileSystem.open(remoteLogManifestPath);
+            inputStream = remoteLogManifestPath.getFileSystem().open(remoteLogManifestPath);
             outputStream = new ByteArrayOutputStream();
             IOUtils.copyBytes(inputStream, outputStream, false);
             return RemoteLogManifest.fromJsonBytes(outputStream.toByteArray());
@@ -228,7 +221,7 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
             throws RemoteStorageException {
         LOG.debug("Deleting remote log segment manifest: {}", remoteLogManifestPath);
         try {
-            fileSystem.delete(remoteLogManifestPath, false);
+            remoteLogManifestPath.getFileSystem().delete(remoteLogManifestPath, false);
             LOG.debug("Successful delete log segment manifest: {}", remoteLogManifestPath);
         } catch (IOException e) {
             throw new RemoteStorageException(
@@ -238,15 +231,10 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
 
     /** Write log manifest snapshot to remote file system. */
     @Override
-    public FsPath writeRemoteLogManifestSnapshot(RemoteLogManifest manifest)
-            throws RemoteStorageException {
+    public FsPath writeRemoteLogManifestSnapshot(
+            FsPath remoteLogTabletDir, RemoteLogManifest manifest) throws RemoteStorageException {
         FsPath manifestFile =
-                FlussPaths.remoteLogManifestFile(
-                        FlussPaths.remoteLogTabletDir(
-                                remoteLogDir,
-                                manifest.getPhysicalTablePath(),
-                                manifest.getTableBucket()),
-                        UUID.randomUUID());
+                FlussPaths.remoteLogManifestFile(remoteLogTabletDir, UUID.randomUUID());
         try {
             return writeToRemote(
                     new ByteArrayInputStream(manifest.toJsonBytes()),
@@ -262,11 +250,9 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
     }
 
     @Override
-    public void deleteTableBucket(PhysicalTablePath physicalTablePath, TableBucket tableBucket)
-            throws RemoteStorageException {
-        FsPath remoteLogTabletDir =
-                FlussPaths.remoteLogTabletDir(remoteLogDir, physicalTablePath, tableBucket);
+    public void deleteTableBucket(FsPath remoteLogTabletDir) throws RemoteStorageException {
         try {
+            FileSystem fileSystem = remoteLogTabletDir.getFileSystem();
             if (fileSystem.exists(remoteLogTabletDir)) {
                 fileSystem.delete(remoteLogTabletDir, true);
             }
@@ -277,8 +263,11 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
     }
 
     private List<CompletableFuture<Void>> createUploadFutures(
-            RemoteLogSegment remoteLogSegment, LogSegmentFiles logSegmentFiles) throws IOException {
-        FsPath rlsPath = createRemoteLogSegmentDir(remoteLogSegment);
+            FsPath remoteLogTabletDir,
+            RemoteLogSegment remoteLogSegment,
+            LogSegmentFiles logSegmentFiles)
+            throws IOException {
+        FsPath rlsPath = createRemoteLogSegmentDir(remoteLogTabletDir, remoteLogSegment);
         List<Path> localFiles = logSegmentFiles.getAllPaths();
         List<CompletableFuture<Void>> list = new ArrayList<>();
         for (Path localFile : localFiles) {
@@ -334,9 +323,11 @@ public class DefaultRemoteLogStorage implements RemoteLogStorage {
         }
     }
 
-    private FsPath createRemoteLogSegmentDir(RemoteLogSegment remoteLogSegment) throws IOException {
-        FsPath remoteLogSegmentDir = remoteLogSegmentDir(remoteLogDir, remoteLogSegment);
-        fileSystem.mkdirs(remoteLogSegmentDir);
+    private FsPath createRemoteLogSegmentDir(
+            FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment) throws IOException {
+        FsPath remoteLogSegmentDir =
+                remoteLogSegmentDir(remoteLogTabletDir, remoteLogSegment.remoteLogSegmentId());
+        remoteLogTabletDir.getFileSystem().mkdirs(remoteLogSegmentDir);
         return remoteLogSegmentDir;
     }
 

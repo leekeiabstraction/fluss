@@ -17,36 +17,6 @@
 #
 
 {{/*
-Expand the name of the chart.
-*/}}
-{{- define "fluss.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
-{{- end }}
-
-{{/*
-Create a default fully qualified app name.
-*/}}
-{{- define "fluss.fullname" -}}
-{{- if .Values.fullnameOverride -}}
-{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
-{{- else -}}
-{{- $name := default .Chart.Name .Values.nameOverride -}}
-{{- if contains $name .Release.Name -}}
-{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- else -}}
-{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Create chart name and version as used by the chart label.
-*/}}
-{{- define "fluss.chart" -}}
-{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{- end }}
-
-{{/*
 Common labels
 */}}
 {{- define "fluss.labels" -}}
@@ -63,6 +33,19 @@ Selector labels
 {{- define "fluss.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "fluss.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+Checksum of the ConfigMap data the servers read at startup. Set as a pod
+annotation so that an upgrade changing only configuration still changes the pod
+template and rolls the servers.
+*/}}
+{{- define "fluss.configChecksum" -}}
+{{- $data := include "fluss.config.data" . -}}
+{{- if include "fluss.security.jaas.required" . -}}
+{{- $data = print $data (include "fluss.security.jaas.configData" .) -}}
+{{- end -}}
+{{- sha256sum $data -}}
 {{- end }}
 
 {{/*
@@ -131,3 +114,59 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
+{{/*
+Data of the server ConfigMap. Shared with fluss.configChecksum, so the pod
+annotation tracks exactly what the ConfigMap renders.
+*/}}
+{{- define "fluss.config.data" }}
+  server.yaml: |
+    {{- range $key, $val := .Values.configurationOverrides }}
+    {{ $key }}: {{ tpl (printf "%v" $val) $ }}
+    {{- end }}
+
+    {{- if .Values.tablet.storage.volumes }}
+
+    ### Storage
+
+    data.dirs: {{ include "fluss.tablet.storage.dataDirs" . }}
+    {{- end }}
+
+    ### Security
+
+    {{- $enabledMechanisms := include "fluss.security.sasl.enabledMechanisms" . | trim -}}
+    {{- $internalMechanism := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
+    {{- $model := include "fluss.listeners.model" . | fromYaml }}
+    {{- if $model.protocolMap }}
+    security.protocol.map: {{ $model.protocolMap }}
+    {{- end }}
+    {{- if (include "fluss.security.sasl.enabled" .) }}
+    security.sasl.enabled.mechanisms: {{ $enabledMechanisms }}
+    {{- if ne $internalMechanism "" }}
+    client.security.protocol: SASL
+    client.security.sasl.mechanism: {{ upper $internalMechanism }}
+    {{- end }}
+
+    {{- end }}
+
+    {{- if include "fluss.metrics.enabled" . }}
+    ### Metrics
+
+    metrics.reporters: {{ .Values.metrics.reporters }}
+    {{- range $name := (include "fluss.metrics.reporterNames" . | fromYamlArray) }}
+    {{ printf "metrics.reporter.%s.port" $name }}: {{ (index $.Values.metrics $name).port }}
+    {{- end }}
+
+    {{- end }}
+
+    ### Zookeeper
+
+    {{- if (include "fluss.security.zookeeper.sasl.enabled" .) }}
+    zookeeper.client.config-path: /etc/fluss/conf/zookeeper-client.properties
+    {{- end }}
+
+    {{- if include "fluss.secrets.enabled" . }}
+    ### Secrets
+
+    {{- include "fluss.secrets.configLines" . | nindent 4 }}
+    {{- end }}
+{{- end }}

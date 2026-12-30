@@ -19,10 +19,12 @@ package org.apache.fluss.client.admin;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.metadata.RemoteLogManifestInfo;
+import org.apache.fluss.client.utils.ClientUtils;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.rebalance.GoalType;
 import org.apache.fluss.cluster.rebalance.RebalanceProgress;
@@ -34,13 +36,16 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidReplicationFactorException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
@@ -50,11 +55,14 @@ import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
 import org.apache.fluss.exception.ServerTagNotExistException;
+import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.exception.TooManyPartitionsException;
+import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseInfo;
@@ -69,8 +77,11 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
+import org.apache.fluss.utils.PartitionUtils;
 
 import javax.annotation.Nullable;
 
@@ -78,6 +89,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -89,7 +101,10 @@ import java.util.concurrent.CompletableFuture;
 @PublicEvolving
 public interface Admin extends AutoCloseable {
 
-    /** Get the current server node information. asynchronously. */
+    /**
+     * Get the current server node information asynchronously: the coordinator server, followed by
+     * the alive tablet servers.
+     */
     CompletableFuture<List<ServerNode>> getServerNodes();
 
     /**
@@ -241,6 +256,28 @@ public interface Admin extends AutoCloseable {
             throws InvalidTableException, InvalidDatabaseException;
 
     /**
+     * Creates a Fluss table from an existing lake table asynchronously.
+     *
+     * <p>The returned future completes after the Fluss metadata has been created. The operation
+     * does not enable datalake or initialize historical data. If the target Fluss database does not
+     * exist, it is created with the default database descriptor.
+     *
+     * <p>If a Fluss table already exists, its definition is checked against the lake table and
+     * requested options.
+     *
+     * @param tablePath path of the existing lake table
+     * @param options Fluss table options to apply to the derived table definition
+     * @return a future containing the created Fluss table metadata
+     * @throws InvalidTableException if the table definition or options are invalid, or an existing
+     *     Fluss table is incompatible with the lake table and requested options
+     * @throws TableAlreadyExistException if a compatible Fluss table already exists
+     * @throws InvalidDatabaseException if the database name is invalid
+     */
+    CompletableFuture<TableInfo> createTableFromLake(
+            TablePath tablePath, Map<String, String> options)
+            throws InvalidTableException, InvalidDatabaseException;
+
+    /**
      * Get the table with the given table path asynchronously.
      *
      * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
@@ -252,6 +289,46 @@ public interface Admin extends AutoCloseable {
      * @param tablePath The table path of the table.
      */
     CompletableFuture<TableInfo> getTableInfo(TablePath tablePath);
+
+    /**
+     * Describes the buckets of the given table asynchronously.
+     *
+     * <p>For a non-partitioned table, this returns the table buckets. For a partitioned table, this
+     * returns the buckets of all partitions. For a partitioned table with many partitions, prefer
+     * {@link #describeBuckets(TablePath, PartitionSpec)} to limit the result.
+     *
+     * <p>The following exceptions can be anticipated when calling {@code get()} on the returned
+     * future.
+     *
+     * <ul>
+     *   <li>{@link TableNotExistException} if the table does not exist.
+     * </ul>
+     *
+     * @param tablePath The table path of the table.
+     * @since 1.0
+     */
+    CompletableFuture<List<BucketInfo>> describeBuckets(TablePath tablePath);
+
+    /**
+     * Describes the buckets matching the given partition spec asynchronously.
+     *
+     * <p>The partition spec may contain all partition keys or a subset of them.
+     *
+     * <p>The following exceptions can be anticipated when calling {@code get()} on the returned
+     * future.
+     *
+     * <ul>
+     *   <li>{@link TableNotExistException} if the table does not exist.
+     *   <li>{@link TableNotPartitionedException} if the table is not partitioned.
+     *   <li>{@link InvalidPartitionException} if the partition spec is invalid.
+     * </ul>
+     *
+     * @param tablePath The table path of the table.
+     * @param partitionSpec The complete or partial partition spec.
+     * @since 1.0
+     */
+    CompletableFuture<List<BucketInfo>> describeBuckets(
+            TablePath tablePath, PartitionSpec partitionSpec);
 
     /**
      * Drop the table with the given table path asynchronously.
@@ -325,6 +402,30 @@ public interface Admin extends AutoCloseable {
     CompletableFuture<List<PartitionInfo>> listPartitionInfos(TablePath tablePath);
 
     /**
+     * List partitions in the given table asynchronously, optionally including coordinator-managed
+     * system partitions.
+     *
+     * <p>System partitions are created and managed by the coordinator to support internal table
+     * functionality. For example, the {@code __historical__} partition is created when {@link
+     * ConfigOptions#TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED} is enabled. It provides a shared
+     * routing target for writes to expired partitions and, for primary-key tables, lookups of
+     * expired partition data in lake storage.
+     *
+     * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
+     *
+     * <ul>
+     *   <li>{@link TableNotExistException} if the table does not exist.
+     *   <li>{@link TableNotPartitionedException} if the table is not partitioned.
+     * </ul>
+     *
+     * @param tablePath The path of the table.
+     * @param includeSystemPartitions If true, also include system partitions such as {@code
+     *     __historical__}; otherwise, return only regular partitions.
+     */
+    CompletableFuture<List<PartitionInfo>> listPartitionInfos(
+            TablePath tablePath, boolean includeSystemPartitions);
+
+    /**
      * List all partitions in fluss cluster that are under the given table and the given partial
      * PartitionSpec asynchronously.
      *
@@ -341,6 +442,48 @@ public interface Admin extends AutoCloseable {
      */
     CompletableFuture<List<PartitionInfo>> listPartitionInfos(
             TablePath tablePath, PartitionSpec partialPartitionSpec);
+
+    /**
+     * Lists regular partitions that match a predicate asynchronously, optionally including system
+     * partitions.
+     *
+     * <p>The predicate fields must correspond to the table's partition keys, in the order returned
+     * by {@link TableInfo#getPartitionKeys()}, with their types defined by the table schema. System
+     * partitions are included regardless of the predicate when requested.
+     *
+     * @param tablePath The path of the partitioned table.
+     * @param predicate The predicate on partition keys.
+     * @param includeSystemPartitions Whether to include system partitions.
+     */
+    default CompletableFuture<List<PartitionInfo>> listPartitionInfosByPredicate(
+            TablePath tablePath, Predicate predicate, boolean includeSystemPartitions) {
+        return getTableInfo(tablePath)
+                .thenCompose(
+                        tableInfo ->
+                                listPartitionInfosByPredicate(
+                                        tableInfo, predicate, includeSystemPartitions));
+    }
+
+    /**
+     * Lists regular partitions that match a predicate using already resolved table metadata,
+     * optionally including system partitions.
+     *
+     * @param tableInfo Current metadata for the partitioned table.
+     * @param predicate The predicate on the partition row type of the table.
+     * @param includeSystemPartitions Whether to include system partitions.
+     * @see #listPartitionInfosByPredicate(TablePath, Predicate, boolean)
+     */
+    default CompletableFuture<List<PartitionInfo>> listPartitionInfosByPredicate(
+            TableInfo tableInfo, Predicate predicate, boolean includeSystemPartitions) {
+        return listPartitionInfos(tableInfo.getTablePath(), includeSystemPartitions)
+                .thenApply(
+                        partitions ->
+                                ClientUtils.filterPartitionInfos(
+                                        partitions,
+                                        PartitionUtils.partitionRowType(tableInfo),
+                                        predicate,
+                                        includeSystemPartitions));
+    }
 
     /**
      * Create a new partition for a partitioned table.
@@ -395,6 +538,9 @@ public interface Admin extends AutoCloseable {
      * a bucket of a primary key table at a certain point in time. Therefore, there are at-most
      * {@code N} snapshots for a primary key table, {@code N} is the number of buckets.
      *
+     * <p>Each bucket uses its designated recovery snapshot when present. Its ID need not be the
+     * largest retained snapshot ID. Buckets without a designation use the largest registered ID.
+     *
      * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
      *
      * <ul>
@@ -416,6 +562,8 @@ public interface Admin extends AutoCloseable {
      * at-most {@code N} snapshots for a partition of a primary key table, {@code N} is the number
      * of buckets.
      *
+     * <p>Uses the same recovery snapshot selection as {@link #getLatestKvSnapshots(TablePath)}.
+     *
      * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
      *
      * <ul>
@@ -432,6 +580,13 @@ public interface Admin extends AutoCloseable {
      *     for the format of the partition name.
      */
     CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath tablePath, String partitionName);
+
+    /**
+     * Returns startup snapshots for the log scanner's read mode. Pass {@code null} as the partition
+     * name for a non-partitioned table.
+     */
+    CompletableFuture<KvSnapshots> getLatestKvSnapshots(
+            TablePath tablePath, @Nullable String partitionName, ReadMode readMode);
 
     /**
      * Get the kv snapshot metadata of the given kv snapshot asynchronously. The kv snapshot
@@ -529,6 +684,31 @@ public interface Admin extends AutoCloseable {
     CompletableFuture<LakeSnapshot> getReadableLakeSnapshot(TablePath tablePath);
 
     /**
+     * Gets the deletion vectors of a bucket of a primary key table with deletion vectors from the
+     * bucket's leader: the log deletion vector, and the lake deletion vectors of the data files of
+     * a lake snapshot (see {@link DeletionVectors}).
+     *
+     * <p>Exceptions expected when calling {@code get()} on the returned future:
+     *
+     * <ul>
+     *   <li>{@link DeletionVectorsNotReadyException}: If the leader cannot serve them yet, for
+     *       example while it rebuilds its position index.
+     *   <li>{@link StaleSnapshotException}: If the leader is on a newer lake snapshot.
+     *   <li>{@link InvalidTableException}: If the table has no deletion vectors.
+     *   <li>{@link LeaderNotAvailableException}: If the bucket's leader is unknown.
+     * </ul>
+     *
+     * @param tablePath the path of the table
+     * @param tableBucket the bucket
+     * @param snapshotId the lake snapshot the deletion vectors are on, -1 for the empty lake, or
+     *     null for the snapshot the leader serves
+     * @return a future returning the bucket's deletion vectors
+     * @since 1.1
+     */
+    CompletableFuture<DeletionVectors> getDeletionVectors(
+            TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId);
+
+    /**
      * List offset for the specified buckets. This operation enables to find the beginning offset,
      * end offset as well as the offset matching a timestamp in buckets.
      *
@@ -554,6 +734,76 @@ public interface Admin extends AutoCloseable {
             String partitionName,
             Collection<Integer> buckets,
             OffsetSpec offsetSpec);
+
+    /**
+     * Alters the committed offsets of a consumer group for the given table buckets.
+     *
+     * <p>This method is useful for resetting offsets, e.g. re-playing or skipping records. The
+     * first successful offset commit for a new group ID also creates its group metadata. If the
+     * group owner is unavailable, the returned futures can complete exceptionally.
+     *
+     * @param groupId the consumer group id
+     * @param newOffsets the non-negative offsets (and optional metadata) to commit, keyed by table
+     *     bucket
+     * @return a result exposing per-bucket futures and an aggregate future
+     */
+    AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
+            String groupId, Map<TableBucket, OffsetMetadata> newOffsets);
+
+    /**
+     * Lists all committed offsets of a consumer group.
+     *
+     * @param groupId the consumer group id
+     * @return a future completed with the committed offsets keyed by table bucket
+     */
+    CompletableFuture<Map<TableBucket, OffsetMetadata>> listConsumerGroupOffsets(String groupId);
+
+    /**
+     * Lists the committed offsets of a consumer group for the given table buckets.
+     *
+     * <p>An empty set selects no buckets and returns a completed future containing an empty map.
+     *
+     * @param groupId the consumer group id
+     * @param buckets the table buckets whose committed offsets are listed
+     * @return a future completed with the committed offsets keyed by table bucket
+     */
+    CompletableFuture<Map<TableBucket, OffsetMetadata>> listConsumerGroupOffsets(
+            String groupId, Set<TableBucket> buckets);
+
+    /**
+     * Lists all consumer groups hosted across the tablet servers of the cluster.
+     *
+     * <p>The result aggregates groups from every alive tablet server and de-duplicates them by
+     * group id. If any tablet server request fails, the returned future completes exceptionally.
+     *
+     * @return a future completed with the ids of the consumer groups
+     */
+    CompletableFuture<Collection<String>> listConsumerGroups();
+
+    /**
+     * Deletes the given consumer groups.
+     *
+     * <p>All group IDs are validated before any deletion starts. Deleting a group removes its
+     * committed offsets. Each distinct group ID is deleted once and has its own result future.
+     *
+     * @param groupIds the consumer group ids to delete
+     * @return a result exposing per-group futures and an aggregate future
+     * @throws InvalidConsumerGroupIdException if any group ID is null or invalid
+     */
+    DeleteConsumerGroupsResult deleteConsumerGroups(Collection<String> groupIds);
+
+    /**
+     * Deletes the committed offsets of the selected table buckets for a consumer group.
+     *
+     * <p>The returned result exposes a future per bucket, so callers can inspect which deletions
+     * succeeded and which failed.
+     *
+     * @param groupId the consumer group id
+     * @param buckets the table buckets whose committed offsets should be deleted
+     * @return a result exposing per-bucket futures and an aggregate future
+     */
+    DeleteConsumerGroupOffsetsResult deleteConsumerGroupOffsets(
+            String groupId, Set<TableBucket> buckets);
 
     /**
      * Asynchronously gets the statistics of this table.
@@ -653,6 +903,41 @@ public interface Admin extends AutoCloseable {
      * @param tabletServers the tabletServers we want to remove server tags.
      */
     CompletableFuture<Void> removeServerTag(List<Integer> tabletServers, ServerTag serverTag);
+
+    /**
+     * Add a server tag to all currently registered tabletServers in the specified racks.
+     *
+     * <p>Rack membership is resolved once to a snapshot of server IDs. TabletServers registered in
+     * those racks later do not inherit the tag. Callers must cordon the racks before invoking this
+     * method if new tabletServers must not enter them.
+     *
+     * <p>If no registered tabletServer matches, authorization is still checked and the operation
+     * completes successfully without making changes.
+     *
+     * @param racks the rack identifiers to match. Must not be null or empty and must not contain
+     *     null, empty, or whitespace-only elements.
+     * @param serverTag the server tag to add. Must not be null.
+     * @throws IllegalArgumentException if {@code racks} is empty or contains a null, empty, or
+     *     whitespace-only element.
+     */
+    CompletableFuture<Void> addServerTagByRack(List<String> racks, ServerTag serverTag);
+
+    /**
+     * Remove a server tag from all currently registered tabletServers in the specified racks.
+     *
+     * <p>Only current rack membership is considered. Tags on offline tabletServers or tabletServers
+     * that moved to another rack must be removed by ID with {@link #removeServerTag}.
+     *
+     * <p>If no registered tabletServer matches, authorization is still checked and the operation
+     * completes successfully without making changes.
+     *
+     * @param racks the rack identifiers to match. Must not be null or empty and must not contain
+     *     null, empty, or whitespace-only elements.
+     * @param serverTag the server tag to remove. Must not be null.
+     * @throws IllegalArgumentException if {@code racks} is empty or contains a null, empty, or
+     *     whitespace-only element.
+     */
+    CompletableFuture<Void> removeServerTagByRack(List<String> racks, ServerTag serverTag);
 
     /**
      * Based on the provided {@code priorityGoals}, Fluss performs load balancing on the cluster's
@@ -800,6 +1085,42 @@ public interface Admin extends AutoCloseable {
     CompletableFuture<ClusterHealth> getClusterHealth();
 
     /**
+     * Describe the coordinators, live tablet servers and per-server replica loads asynchronously.
+     *
+     * <p>The returned {@link ClusterDescription} provides node addresses, racks, server tags and
+     * reported software versions, together with replica loads keyed by server ID. Besides the
+     * active coordinator, it lists the currently live standby coordinators of a high-availability
+     * deployment. Live servers have explicit loads even when they host no replicas. Loads also
+     * include offline servers with assigned replicas. A missing load means statistics are
+     * unavailable and must never be interpreted as zero replicas.
+     *
+     * <p>This API requires DESCRIBE permission on the cluster resource. Retriable failures trigger
+     * a metadata refresh and one retry to handle coordinator address changes. Servers that do not
+     * support this API fail with {@link UnsupportedVersionException}.
+     *
+     * <p>Requests currently go directly to the coordinator, which aggregates replica loads on its
+     * event thread. Avoid high request volumes or frequent polling, as these can delay other
+     * coordinator work. A future implementation may route requests to a randomly selected tablet
+     * server to reduce coordinator load.
+     *
+     * <p>This API is designed for operational tooling (e.g., a Kubernetes operator):
+     *
+     * <ul>
+     *   <li>scale-in safety gate - a tablet server may only be removed once its {@code numReplicas}
+     *       is {@code 0}, since terminating a non-empty server causes under-replication or data
+     *       unavailability;
+     *   <li>rolling-upgrade gate - only proceed to the next server when the previous one is green
+     *       again ({@code inSyncReplicas == numReplicas && activeLeaderReplicas ==
+     *       numLeaderReplicas && leaderlessReplicas == 0}, see {@link TabletServerDescription});
+     *   <li>reporting per-server tablet load in cluster status.
+     * </ul>
+     *
+     * @return a {@link CompletableFuture} that completes with the cluster description.
+     * @since 1.1
+     */
+    CompletableFuture<ClusterDescription> describeCluster();
+
+    /**
      * List per-bucket remote log manifest entries for a table or partition scope.
      *
      * @param tableId the table to query
@@ -817,4 +1138,13 @@ public interface Admin extends AutoCloseable {
      * @return per-bucket active snapshot ids grouped by bucket
      */
     CompletableFuture<ActiveKvSnapshots> listKvSnapshots(long tableId, @Nullable Long partitionId);
+
+    /**
+     * Returns the position index delta manifest registered for the given lake snapshot.
+     *
+     * @throws LakeTableSnapshotNotExistException through the future if the snapshot has no
+     *     registered position index delta
+     * @since 1.1
+     */
+    CompletableFuture<String> getPositionIndexDeltaManifestPath(long tableId, long snapshotId);
 }

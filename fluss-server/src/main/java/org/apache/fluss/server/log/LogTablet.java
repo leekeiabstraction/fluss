@@ -23,6 +23,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -30,6 +31,7 @@ import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.InvalidTimestampException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -71,9 +73,14 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /* This file is based on source code of Apache Kafka Project (https://kafka.apache.org/), licensed by the Apache
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
@@ -114,6 +121,7 @@ public final class LogTablet {
     private volatile int tieredLogLocalSegments;
     private volatile long effectiveLocalLogTtlMs;
     private volatile boolean isDataLakeEnabled;
+    @Nullable private volatile DataLakeFormat dataLakeFormat;
     private final Clock clock;
     private final boolean isChangeLog;
 
@@ -126,9 +134,9 @@ public final class LogTablet {
     /** The leader end offset snapshot when become leader. */
     private volatile long leaderEndOffsetSnapshot = -1L;
 
-    // The minimum offset that should be retained in the local log. This is used to ensure that,
-    // the offset of kv snapshot should be retained, otherwise, kv recovery will fail.
-    private volatile long minRetainOffset;
+    // The earliest WAL offset needed for KV recovery and secondary index replay.
+    // Historical partitions use the lake log end offset.
+    private final AtomicLong minRetainOffset;
     // tracking the log start offset in remote storage
     private volatile long remoteLogStartOffset = Long.MAX_VALUE;
     // tracking the log end offset in remote storage
@@ -185,19 +193,19 @@ public final class LogTablet {
         this.logFormat = tableConfig.getLogFormat();
 
         this.scheduler = scheduler;
+        this.clock = clock;
         // scheduler the writer expiration interval check.
         writerExpireCheck =
                 scheduler.schedule(
                         "PeriodicWriterIdExpirationCheck",
-                        () -> removeExpiredWriter(System.currentTimeMillis()),
+                        () -> removeExpiredWriter(clock.milliseconds()),
                         writerExpirationCheckIntervalMs,
                         writerExpirationCheckIntervalMs);
-        this.clock = clock;
         this.isChangeLog = isChangelog;
         // Default value to 0L for changelog to avoid cleaning up any segments in case of not
         // updating this value in time. Default value to Long.MAX_VALUE for normal log table,
         // as we don't need to retain logs for kv recovery.
-        this.minRetainOffset = isChangelog ? 0L : Long.MAX_VALUE;
+        this.minRetainOffset = new AtomicLong(isChangelog ? 0L : Long.MAX_VALUE);
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
@@ -228,20 +236,22 @@ public final class LogTablet {
         return remoteLogStartOffset <= fetchOffset && fetchOffset < remoteLogEndOffset;
     }
 
-    /** The available start offset of the log tablet, maybe on local log or remote log. */
+    /** Returns the earliest start offset across local log, remote log, and lake storage. */
     public long logStartOffset() {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
     }
 
     /**
-     * The first offset whose rows this log still stores itself, locally or in remote log storage.
-     * Unlike {@link #logStartOffset()} it ignores the lake: rows that only survive in the lake
-     * cannot be enriched or stitched any more, and the lake start offset is loaded best effort, so
-     * it must not move the column groups (FIP-45). Only meaningful on the leader, which has loaded
-     * the remote log manifest.
+     * Returns the earliest start offset across local and remote logs, excluding lake storage. If
+     * the local log is empty and a remote log is available, returns the remote start offset.
      */
-    public long logStorageStartOffset() {
-        return Math.min(localLogStartOffset(), remoteLogStartOffset);
+    public long logStartOffsetExcludingLake() {
+        long localStart = localLogStartOffset();
+        long remoteStart = remoteLogStartOffset;
+        if (remoteStart != Long.MAX_VALUE && localStart == localLogEndOffset()) {
+            return remoteStart;
+        }
+        return Math.min(localStart, remoteStart);
     }
 
     public long localLogStartOffset() {
@@ -370,6 +380,7 @@ public final class LogTablet {
         this.tieredLogLocalSegments = tieredLogLocalSegments;
         this.effectiveLocalLogTtlMs = effectiveLocalLogTtlMs;
         this.isDataLakeEnabled = isDataLakeEnabled;
+        this.dataLakeFormat = newTableConfig.getDataLakeFormat().orElse(null);
     }
 
     public long getLeaderEndOffsetSnapshot() {
@@ -379,6 +390,30 @@ public final class LogTablet {
     @VisibleForTesting
     public WriterStateManager writerStateManager() {
         return writerStateManager;
+    }
+
+    /**
+     * Looks up an already committed writer batch under the tablet lock.
+     *
+     * <p>Intended only for cold-path duplicate recovery when a batch fails before reaching {@link
+     * #appendAsLeader}; do not call this as a pre-append check on the normal write path.
+     */
+    public Optional<LogAppendInfo> findDuplicateBatch(long writerId, int batchSequence) {
+        if (writerId == NO_WRITER_ID || batchSequence == NO_BATCH_SEQUENCE) {
+            return Optional.empty();
+        }
+        synchronized (lock) {
+            localLog.checkIfMemoryMappedBufferClosed();
+            return writerStateManager
+                    .lastEntry(writerId)
+                    .flatMap(entry -> entry.findDuplicateBatch(batchSequence))
+                    .map(
+                            batch ->
+                                    LogAppendInfo.duplicated(
+                                            batch.firstOffset(),
+                                            batch.lastOffset,
+                                            batch.timestamp));
+        }
     }
 
     public static LogTablet create(
@@ -419,7 +454,8 @@ public final class LogTablet {
                                 recoveryPoint,
                                 logFormat,
                                 writerStateManager,
-                                isCleanShutdown)
+                                isCleanShutdown,
+                                clock)
                         .load();
 
         LocalLog log =
@@ -505,7 +541,7 @@ public final class LogTablet {
      */
     public long getColumnGroupLogEndOffset(String groupName) {
         ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
-        long logStart = logStorageStartOffset();
+        long logStart = logStartOffsetExcludingLake();
         return columnGroupLog == null
                 ? logStart
                 : Math.max(columnGroupLog.logEndOffset(), logStart);
@@ -514,7 +550,7 @@ public final class LogTablet {
     /** The high watermark (committed enrichment watermark) of {@code groupName}. */
     public long getColumnGroupHighWatermark(String groupName) {
         ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
-        long logStart = logStorageStartOffset();
+        long logStart = logStartOffsetExcludingLake();
         return columnGroupLog == null
                 ? logStart
                 : Math.max(columnGroupLog.highWatermark(), logStart);
@@ -543,7 +579,7 @@ public final class LogTablet {
         synchronized (lock) {
             localLog.checkIfMemoryMappedBufferClosed();
             ColumnGroupLog columnGroupLog = getOrCreateColumnGroupLog(groupName);
-            long baseLogStart = logStorageStartOffset();
+            long baseLogStart = logStartOffsetExcludingLake();
             long baseHighWatermark = getHighWatermark();
             if (columnGroupLog.logEndOffset() < baseLogStart) {
                 columnGroupLog.advanceStartOffsetTo(baseLogStart);
@@ -807,7 +843,7 @@ public final class LogTablet {
      * FileLogProjection, FilterContext)} but never past {@code upperBoundOffset} (exclusive). Used
      * to clamp fetches touching column groups at the committed enrichment watermark (FIP-45).
      */
-    public FetchDataInfo read(
+    public FetchDataInfo readWithUpperBound(
             long readOffset,
             int maxLength,
             FetchIsolation fetchIsolation,
@@ -963,12 +999,29 @@ public final class LogTablet {
             @Nullable FileLogProjection projection,
             @Nullable FilterContext filterContext)
             throws IOException {
-        LogOffsetMetadata maxOffsetMetadata = null;
-        if (fetchIsolation == FetchIsolation.LOG_END) {
-            maxOffsetMetadata = localLog.getLocalLogEndOffsetMetadata();
-        } else if (fetchIsolation == FetchIsolation.HIGH_WATERMARK) {
-            maxOffsetMetadata = fetchHighWatermarkMetadata();
-        }
+        return read(
+                readOffset,
+                maxLength,
+                fetchIsolation,
+                minOneMessage,
+                projection,
+                filterContext,
+                Long.MAX_VALUE);
+    }
+
+    public FetchDataInfo read(
+            long readOffset,
+            int maxLength,
+            FetchIsolation fetchIsolation,
+            boolean minOneMessage,
+            @Nullable FileLogProjection projection,
+            @Nullable FilterContext filterContext,
+            long endOffset)
+            throws IOException {
+        LogOffsetMetadata maxOffsetMetadata =
+                fetchIsolation == FetchIsolation.LOG_END
+                        ? localLog.getLocalLogEndOffsetMetadata()
+                        : fetchEndMetadata(endOffset);
 
         return localLog.read(
                 readOffset, maxLength, minOneMessage, maxOffsetMetadata, projection, filterContext);
@@ -1060,46 +1113,77 @@ public final class LogTablet {
         return findOffset;
     }
 
-    public void updateRemoteLogStartOffset(long remoteLogStartOffset) {
+    private void updateRemoteLogStartOffset(long remoteLogStartOffset) {
         long prev = this.remoteLogStartOffset;
         if (prev == Long.MAX_VALUE || remoteLogStartOffset > prev) {
             this.remoteLogStartOffset = remoteLogStartOffset;
         }
     }
 
+    /** Updates the size of the log segments currently retained in remote storage. */
     public void updateRemoteLogSize(long remoteLogSize) {
         this.remoteLogSize = remoteLogSize;
     }
 
-    public void updateRemoteLogEndOffset(long remoteLogEndOffset) {
+    /**
+     * Updates the remote log offsets from one committed manifest.
+     *
+     * <p>The remote-readable start and end offsets are published before advancing the copied
+     * watermark and deleting local segments. This prevents fetches from observing locally deleted
+     * offsets before the corresponding remote range becomes readable. Local segments are cleaned up
+     * at most once.
+     */
+    public void updateRemoteLogOffsets(
+            long newRemoteLogStartOffset, long remoteLogEndOffset, long highestCopiedEndOffset) {
+        updateRemoteLogStartOffset(newRemoteLogStartOffset);
+
+        boolean shouldCleanup = false;
         if ((remoteLogEndOffset == -1L && this.remoteLogEndOffset != -1L)
                 || remoteLogEndOffset > this.remoteLogEndOffset) {
             this.remoteLogEndOffset = remoteLogEndOffset;
-            // Before highestCopiedEndOffset was introduced, remoteLogEndOffset was also the copy
-            // progress watermark. Preserve that behavior for existing callers.
-            if (remoteLogEndOffset >= 0L) {
-                this.highestCopiedEndOffset =
-                        Math.max(this.highestCopiedEndOffset, remoteLogEndOffset);
-            }
-
-            // try to delete these segments already exist in remote storage.
-            deleteSegmentsAlreadyExistsInRemote();
+            shouldCleanup = true;
         }
-    }
-
-    public void updateHighestCopiedEndOffset(long highestCopiedEndOffset) {
         if (highestCopiedEndOffset > this.highestCopiedEndOffset) {
             this.highestCopiedEndOffset = highestCopiedEndOffset;
+            shouldCleanup = true;
+        }
+        // The remote-readable end offset should never trail the copied watermark unless the
+        // manifest is empty (remoteLogEndOffset == -1). A non-empty manifest with a readable end
+        // behind the copied watermark means local segments could be cleaned up beyond the range
+        // that is actually readable from remote, which risks an unreadable offset gap.
+        if (this.remoteLogEndOffset != -1L
+                && this.remoteLogEndOffset < this.highestCopiedEndOffset) {
+            LOG.warn(
+                    "Remote readable end offset {} is behind copied watermark {} for bucket {}; "
+                            + "local cleanup will be bounded by the readable end offset.",
+                    this.remoteLogEndOffset,
+                    this.highestCopiedEndOffset,
+                    getTableBucket());
+        }
+        if (shouldCleanup) {
             deleteSegmentsAlreadyExistsInRemote();
         }
     }
 
+    /**
+     * Advances the minimum retain offset monotonically.
+     *
+     * <p>Updates may arrive concurrently from replica recovery, coordinator snapshot notifications,
+     * and follower fetch processing, while log cleanup reads the value from a different thread.
+     * {@link AtomicLong} provides cross-thread visibility and makes the check-and-update atomic.
+     * The CAS loop implements a monotonic maximum: if another updater changes the value after it
+     * was read, the loop reloads the latest value and retries only when this update is still
+     * larger. This prevents a delayed, smaller offset from overwriting a newer retention boundary.
+     */
     public void updateMinRetainOffset(long minRetainOffset) {
-        if (minRetainOffset > this.minRetainOffset) {
-            this.minRetainOffset = minRetainOffset;
-
-            // try to delete the old segments that are not needed.
-            deleteSegmentsAlreadyExistsInRemote();
+        long currentMinRetainOffset = this.minRetainOffset.get();
+        while (minRetainOffset > currentMinRetainOffset) {
+            if (this.minRetainOffset.compareAndSet(currentMinRetainOffset, minRetainOffset)) {
+                // try to delete the old segments that are not needed.
+                deleteSegmentsAlreadyExistsInRemote();
+                return;
+            }
+            currentMinRetainOffset = this.minRetainOffset.get();
         }
     }
 
@@ -1117,8 +1201,13 @@ public final class LogTablet {
         return effectiveLocalLogTtlMs;
     }
 
+    /** Records the last observed snapshot ID for Iceberg and the highest ID for other formats. */
     public void updateLakeTableSnapshotId(long snapshotId) {
-        if (snapshotId > this.lakeTableSnapshotId) {
+        if (dataLakeFormat == DataLakeFormat.ICEBERG) {
+            // A newer Iceberg snapshot can have a smaller ID. A late notification may leave
+            // this ID stale, but it cannot roll back the independently tracked lake offsets.
+            this.lakeTableSnapshotId = snapshotId;
+        } else if (snapshotId > this.lakeTableSnapshotId) {
             this.lakeTableSnapshotId = snapshotId;
         }
     }
@@ -1133,6 +1222,11 @@ public final class LogTablet {
     public void updateLakeLogEndOffset(long lakeLogEndOffset) {
         if (lakeLogEndOffset > this.lakeLogEndOffset) {
             this.lakeLogEndOffset = lakeLogEndOffset;
+            if (HISTORICAL_PARTITION_VALUE.equals(physicalPath.getPartitionName())) {
+                // Historical replicas recover from lake progress and do not create KV snapshots
+                // that would otherwise advance the WAL retention boundary.
+                updateMinRetainOffset(lakeLogEndOffset);
+            }
             // Lake-tiering progress advanced via the end offset; re-estimate the pending start
             // time so the lag is corrected (and cleared once caught up) even when the lake max
             // timestamp is not updated in the same notification.
@@ -1198,19 +1292,44 @@ public final class LogTablet {
         }
     }
 
+    /**
+     * Deletes eligible local segments that have already been copied to remote storage.
+     *
+     * <p>For a non-empty manifest, cleanup never advances past the remote-readable end offset. An
+     * empty manifest keeps using the copied watermark so retention can continue after all remote
+     * segments have expired.
+     */
     public void deleteSegmentsAlreadyExistsInRemote() {
-        cleanupSegments(highestCopiedEndOffset, this::cleanupTieredSegments);
+        long cleanupToOffset =
+                remoteLogEndOffset == -1L
+                        ? highestCopiedEndOffset
+                        : Math.min(remoteLogEndOffset, highestCopiedEndOffset);
+        cleanupSegments(cleanupToOffset, this::cleanupTieredSegments);
     }
 
     /**
-     * Deletes inactive local segments that have expired according to the local log TTL.
+     * Deletes inactive local segments and rolls eligible active segments that have expired
+     * according to the local log TTL.
      *
-     * <p>When remote log tiering is enabled, cleanup is bounded by the highest offset copied to
-     * remote storage. Otherwise, cleanup is bounded by the high watermark.
+     * <p>When remote log tiering is enabled, segment deletion is bounded by the highest offset
+     * copied to remote storage. Otherwise, segment deletion is bounded by the high watermark, and
+     * for a lake table also by the log end offset in the lake. Active-segment rolling does not
+     * require previous uploads.
      */
     public void deleteExpiredSegments() {
         long cleanupToOffset = remoteLogEnabled ? highestCopiedEndOffset : getHighWatermark();
+        if (!remoteLogEnabled && isDataLakeEnabled) {
+            cleanupToOffset = Math.min(cleanupToOffset, lakeLogEndOffset);
+        }
         cleanupSegments(cleanupToOffset, this::cleanupExpiredSegments);
+    }
+
+    private LogOffsetMetadata fetchEndMetadata(long endOffset) throws IOException {
+        LogOffsetMetadata hw = fetchHighWatermarkMetadata();
+        if (endOffset >= hw.getMessageOffset()) {
+            return hw;
+        }
+        return convertToOffsetMetadataOrThrow(Math.max(localLogStartOffset(), endOffset));
     }
 
     /**
@@ -1218,8 +1337,8 @@ public final class LogTablet {
      * will update the LogOffsetMetadata for the high watermark if they are message-only. Throws an
      * offset out of range error if the segment info cannot be loaded.
      */
-    public LogOffsetSnapshot fetchOffsetSnapshot() throws IOException {
-        LogOffsetMetadata highWatermark = fetchHighWatermarkMetadata();
+    public LogOffsetSnapshot fetchOffsetSnapshot(long endOffset) throws IOException {
+        LogOffsetMetadata highWatermark = fetchEndMetadata(endOffset);
         return new LogOffsetSnapshot(
                 logStartOffset(),
                 localLogStartOffset(),
@@ -1229,18 +1348,6 @@ public final class LogTablet {
 
     private void cleanupSegments(
             long requestedCleanupToOffset, SegmentCleanupAction cleanupAction) {
-        // cache to local variables
-        long localLogStartOffset = localLog.getLocalLogStartOffset();
-        if (requestedCleanupToOffset < localLogStartOffset) {
-            LOG.debug(
-                    "Ignore the delete segments action for bucket {} while the input cleanUpToOffset {} "
-                            + "is smaller than the current localLogStartOffset {}",
-                    getTableBucket(),
-                    requestedCleanupToOffset,
-                    localLogStartOffset);
-            return;
-        }
-
         if (requestedCleanupToOffset > getHighWatermark()) {
             LOG.warn(
                     "Ignore the delete segments action for bucket {} while the input cleanUpToOffset {} "
@@ -1252,8 +1359,12 @@ public final class LogTablet {
         }
 
         try {
+            // Cleanup actions enforce the deletion boundary per segment. Even when it is below
+            // the local start offset, TTL cleanup must be able to roll the first segment for
+            // upload.
             // shouldn't clean up segments that will be used by kv recovery.
-            long effectiveCleanupToOffset = Math.min(minRetainOffset, requestedCleanupToOffset);
+            long effectiveCleanupToOffset =
+                    Math.min(minRetainOffset.get(), requestedCleanupToOffset);
             cleanupAction.cleanup(effectiveCleanupToOffset);
         } catch (IOException e) {
             LOG.error(
@@ -1586,6 +1697,25 @@ public final class LogTablet {
         }
     }
 
+    /** Initializes an unused local log, or accepts a retry at the same empty boundary. */
+    void initializeEmptyLocalTail(long endOffset) {
+        synchronized (lock) {
+            checkArgument(endOffset >= 0L, "Invalid initial log offset %s.", endOffset);
+            long startOffset = localLogStartOffset();
+            long currentEndOffset = localLogEndOffset();
+            checkState(
+                    startOffset == currentEndOffset
+                            && getHighWatermark() == currentEndOffset
+                            && (currentEndOffset == 0L || currentEndOffset == endOffset),
+                    "Cannot initialize nonempty or conflicting local log for %s at offset %s.",
+                    getTableBucket(),
+                    endOffset);
+            if (currentEndOffset != endOffset) {
+                truncateFullyAndStartAt(endOffset);
+            }
+        }
+    }
+
     /** Delete all data in the log and start at the new offset. */
     void truncateFullyAndStartAt(long newOffset) throws LogStorageException {
         LOG.debug("Truncate and start at offset {} for bucket {}", newOffset, getTableBucket());
@@ -1693,6 +1823,15 @@ public final class LogTablet {
         boolean readFirstMessage = false;
 
         for (LogRecordBatch batch : records.batches()) {
+            try {
+                batch.ensureValid();
+            } catch (CorruptMessageException | IllegalArgumentException e) {
+                throw new CorruptRecordException(
+                        String.format(
+                                "Record is corrupt in table bucket %s: %s",
+                                localLog.getTableBucket(), e.getMessage()),
+                        e);
+            }
             if (!readFirstMessage) {
                 firstOffset = batch.baseLogOffset();
                 readFirstMessage = true;
@@ -1705,13 +1844,6 @@ public final class LogTablet {
             lastOffset = batch.lastLogOffset();
 
             int batchSize = batch.sizeInBytes();
-            if (!batch.isValid()) {
-                throw new CorruptRecordException(
-                        String.format(
-                                "Record is corrupt (stored crc = %s) in table bucket %s",
-                                batch.checksum(), localLog.getTableBucket()));
-            }
-
             long batchAppendTimestamp = batch.commitTimestamp();
             if (batchAppendTimestamp > maxTimestamp) {
                 maxTimestamp = batchAppendTimestamp;
@@ -1756,7 +1888,8 @@ public final class LogTablet {
                         batch,
                         updatedWriters,
                         isAppendAsLeader,
-                        WriterAppendInfo.SequenceValidation.ENFORCE);
+                        WriterAppendInfo.SequenceValidation.ENFORCE,
+                        clock.milliseconds());
             }
         }
 
@@ -1787,7 +1920,13 @@ public final class LogTablet {
             // Additionally, using 0 versus using logStartOffset does not affect correctness—they
             // both can restore the complete WriterState. The only difference is that using
             // logStartOffset can potentially skip over more segments.
-            rebuildWriterState(writerStateManager, localLog.getSegments(), 0, lastOffset, false);
+            rebuildWriterState(
+                    writerStateManager,
+                    localLog.getSegments(),
+                    0,
+                    lastOffset,
+                    false,
+                    clock.milliseconds());
         }
     }
 
@@ -1895,14 +2034,15 @@ public final class LogTablet {
             LogRecordBatch batch,
             Map<Long, WriterAppendInfo> writers,
             boolean isAppendAsLeader,
-            WriterAppendInfo.SequenceValidation sequenceValidation) {
+            WriterAppendInfo.SequenceValidation sequenceValidation,
+            long currentTimeMs) {
         long writerId = batch.writerId();
         // update writers.
         WriterAppendInfo appendInfo =
                 writers.computeIfAbsent(writerId, id -> writerStateManager.prepareUpdate(writerId));
         appendInfo.append(
                 batch,
-                writerStateManager.isWriterInBatchExpired(System.currentTimeMillis(), batch),
+                writerStateManager.isWriterInBatchExpired(currentTimeMs, batch),
                 isAppendAsLeader,
                 sequenceValidation);
     }
@@ -1912,7 +2052,8 @@ public final class LogTablet {
             LogSegments segments,
             long logStartOffset,
             long lastOffset,
-            boolean reloadFromCleanShutdown)
+            boolean reloadFromCleanShutdown,
+            long currentTimeMs)
             throws IOException {
         List<Optional<Long>> offsetsToSnapshot = new ArrayList<>();
         if (!segments.isEmpty()) {
@@ -1960,8 +2101,7 @@ public final class LogTablet {
             boolean isEmptyBeforeTruncation =
                     writerStateManager.isEmpty() && writerStateManager.mapEndOffset() >= lastOffset;
             long writerStateLoadStart = System.currentTimeMillis();
-            writerStateManager.truncateAndReload(
-                    logStartOffset, lastOffset, System.currentTimeMillis());
+            writerStateManager.truncateAndReload(logStartOffset, lastOffset, currentTimeMs);
             long segmentRecoveryStart = System.currentTimeMillis();
 
             // Only do the potentially expensive reloading if the last snapshot offset is lower than
@@ -2001,7 +2141,8 @@ public final class LogTablet {
                     FetchDataInfo fetchDataInfo =
                             segment.read(startOffset, Integer.MAX_VALUE, maxPosition, false);
                     if (fetchDataInfo != null) {
-                        loadWritersFromRecords(writerStateManager, fetchDataInfo.getRecords());
+                        loadWritersFromRecords(
+                                writerStateManager, fetchDataInfo.getRecords(), currentTimeMs);
                     }
                 }
             }
@@ -2018,7 +2159,7 @@ public final class LogTablet {
     }
 
     private static void loadWritersFromRecords(
-            WriterStateManager writerStateManager, LogRecords records) {
+            WriterStateManager writerStateManager, LogRecords records, long currentTimeMs) {
         Map<Long, WriterAppendInfo> loadedWriters = new HashMap<>();
         for (LogRecordBatch batch : records.batches()) {
             if (batch.hasWriterId()) {
@@ -2029,7 +2170,8 @@ public final class LogTablet {
                         batch,
                         loadedWriters,
                         false,
-                        WriterAppendInfo.SequenceValidation.WARN_AND_ACCEPT);
+                        WriterAppendInfo.SequenceValidation.WARN_AND_ACCEPT,
+                        currentTimeMs);
             }
         }
         loadedWriters.values().forEach(writerStateManager::update);
@@ -2059,8 +2201,8 @@ public final class LogTablet {
         return localLog.getSegments().values();
     }
 
-    @VisibleForTesting
+    /** Returns the minimum log offset that local and remote cleanup must retain. */
     public long getMinRetainOffset() {
-        return minRetainOffset;
+        return minRetainOffset.get();
     }
 }

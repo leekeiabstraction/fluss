@@ -11,23 +11,31 @@ Fluss has a rich set of features and native data types available to users. The f
 
 These data operations are available under TableAppend, TableScan, TableUpsert and TableLookup interfaces.
 
-| Table Type   | Operations                 | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
+| Table Type   | Operations                 | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |--------------|----------------------------|-------------------------------------|-------------|---------------|------------|
 | Log          | Append                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Typed Append               | ✔️                                  |             |               |            |
 | Log          | Scan                       | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Scan with Projection       | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Log          | Scan with Filter           | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Typed Scan                 | ✔️                                  |             |               |            |
-| Log          | Batch Scan with Limit      | ✔️                                  |             |               |            |
-| Primary Key  | Upsert                     | ✔️                                  | ✔️          |               |            |
-| Primary Key  | Upsert with Partial Update | ✔️                                  | ✔️          |               |            |
+| Log          | Batch Scan with Limit      | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Log / Primary Key | Consumer group commits and resume | ✔️ | [✔️](./rust/example/consumer-groups.md) | | [✔️](./cpp/example/consumer-groups.md) |
+| Primary Key | Changelog scan | ✔️ | ✔️ | ✔️ | ✔️ |
+| Primary Key | Auto-increment column | ✔️ | [✔️](./rust/example/primary-key-tables.md#using-auto-increment-columns) | [✔️](./python/example/primary-key-tables.md#using-auto-increment-columns) | [✔️](./cpp/example/primary-key-tables.md#using-auto-increment-columns) |
+| Primary Key  | Upsert                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Primary Key  | Upsert with Partial Update | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Typed Upsert               | ✔️                                  |             |               |            |
-| Primary Key  | Delete                     | ✔️                                  | ✔️          |               |            |
-| Primary Key  | Lookup                     | ✔️                                  | ✔️          |               |            |
-| Primary Key  | Prefix Lookup              | ✔️                                  |             |               |            |
+| Primary Key  | Delete                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Primary Key  | Lookup                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Primary Key  | Prefix Lookup              | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Typed Lookup               | ✔️                                  |             |               |            |
-| Primary Key  | Batch Scan with Limit      | ✔️                                  |             |               |            |
-| Primary Key  | Batch Scan (Snapshot)      | ✔️                                  |             |               |            |
+| Primary Key  | Batch Scan with Limit      | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Primary Key  | Batch Scan (Snapshot) | ✔️ | [Per bucket](./rust/example/primary-key-tables.md#reading-a-kv-snapshot) | | |
+
+The Rust snapshot reader requires the `kv-snapshot` feature and a specific snapshot ID.
+For a snapshot combined with the log tail, see UnionRead in [Rust](./rust/example/union-read.md)
+and [C++](./cpp/example/union-read.md).
 
 :::tip
 For more details, see [Table Overview](../table-design/overview.mdx).
@@ -37,78 +45,94 @@ For more details, see [Table Overview](../table-design/overview.mdx).
 
 Client support for Fluss data types are as follows:
 
-| DataType                                                        | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
-|-----------------------------------------------------------------|-------------------------------------|-------------|---------------|------------|
-| BOOLEAN                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TINYINT                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| SMALLINT                                                        | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| INT                                                             | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| BIGINT                                                          | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| FLOAT                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| DOUBLE                                                          | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| CHAR(n)                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| STRING                                                          | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| DECIMAL(p, s)                                                   | ✔️                                  | ✔️          | ✔️            |            |
-| DATE                                                            | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIME                                                            | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIME(p)                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIMESTAMP                                                       | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIMESTAMP(p)                                                    | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIMESTAMP_LTZ                                                   | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| TIMESTAMP_LTZ(p)                                                | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| BINARY(n)                                                       | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| BYTES                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| ARRAY\<t\>                                                      | ✔️                                  |             |               |            |
-| MAP\<kt, vt\>                                                   | ✔️                                  |             |               |            |
-| ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> | ✔️                                  |             |               |            |
+| DataType                                                          | [Java Client](./java/index.md) | [Rust Client](./rust/data-types.md) | [Python Client](./python/data-types.md) | [C++ Client](./cpp/data-types.md) |
+|-------------------------------------------------------------------|-------------------------------------|-------------|---------------|------------|
+| BOOLEAN                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TINYINT                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| SMALLINT                                                          | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| INT                                                               | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| BIGINT                                                            | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| FLOAT                                                             | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| DOUBLE                                                            | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| CHAR(n)                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| STRING                                                            | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| DECIMAL(p, s)                                                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| DATE                                                              | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIME                                                              | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIME(p)                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIMESTAMP                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIMESTAMP(p)                                                      | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIMESTAMP_LTZ                                                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| TIMESTAMP_LTZ(p)                                                  | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| BINARY(n)                                                         | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| BYTES                                                             | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| ARRAY\<t\>                                                        | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| MAP\<kt, vt\>                                                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\>   | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| [VARIANT](../table-design/data-types/variant.md) | ✔️ | | | |
 
 :::tip
-For more details, see [Data Types](../table-design/data-types.md).
+See [Data Type Summary](../table-design/data-types/overview.md) and [Data Type Mapping](../table-design/data-types/mapping.md).
 :::
 
 ## Admin Operations
 
 Admin operations are available under FlussAdmin interface.
 
-| Entity    | Operations             | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
+| Entity    | Operations             | [Java Client](./java/index.md) | [Rust Client](./rust/example/admin-operations.md) | [Python Client](./python/example/admin-operations.md) | [C++ Client](./cpp/example/admin-operations.md) |
 |-----------|------------------------|-------------------------------------|-------------|---------------|------------|
-| Database  | CreateDatabase         | ✔️                                  | ✔️          |               |            |
-| Database  | DropDatabase           | ✔️                                  | ✔️          |               |            |
-| Database  | DatabaseExists         | ✔️                                  | ✔️          |               |            |
-| Database  | GetDatabaseInfo        | ✔️                                  | ✔️          |               |            |
-| Database  | ListDatabases          | ✔️                                  | ✔️          |               |            |
-| Table     | AlterTable             | ✔️                                  |             |               |            |
+| Database  | CreateDatabase         | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Database  | DropDatabase           | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Database  | DatabaseExists         | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Database  | GetDatabaseInfo        | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Database  | ListDatabases          | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Database  | AlterDatabase          | ✔️                                  | ✔️          |               |            |
+| Database  | ListDatabaseSummaries  | ✔️                                  | ✔️          |               |            |
 | Table     | CreateTable            | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| Table     | DropTable              | ✔️                                  | ✔️          |               | ✔️         |
-| Table     | GetTableSchema         | ✔️                                  |             |               |            |
+| Table     | DropTable              | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Table     | TableExists            | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Table     | GetTableInfo           | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| Table     | ListTables             | ✔️                                  | ✔️          |               |            |
-| Partition | CreatePartition        | ✔️                                  |             |               |            |
-| Partition | DropPartition          | ✔️                                  |             |               |            |
-| Partition | ListPartitionInfos     | ✔️                                  |             |               |            |
-| Snapshot  | GetKvSnapshotMetadata  | ✔️                                  |             |               |            |
-| Snapshot  | GetLatestKvSnapshots   | ✔️                                  |             |               |            |
+| Table     | GetTableSchema         | ✔️                                  | ✔️          |               |            |
+| Table     | ListTables             | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Table     | AlterTable             | ✔️                                  | ✔️          |               |            |
+| Table     | GetTableStats          | ✔️                                  | ✔️          |               |            |
+| Partition | CreatePartition        | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Partition | DropPartition          | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Partition | ListPartitionInfos     | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Snapshot  | GetKvSnapshotMetadata  | ✔️                                  | ✔️          |               |            |
+| Snapshot  | GetLatestKvSnapshots   | ✔️                                  | ✔️          |               |            |
+| Snapshot  | ListKvSnapshots        | ✔️                                  | ✔️          |               |            |
 | Snapshot  | GetLatestLakeSnapshot  | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| Bucket    | ListOffsets            | ✔️                                  | ✔️          |               | ✔️         |
-| Cluster   | AlterClusterConfigs    | ✔️                                  |             |               |            |
-| Cluster   | DescribeClusterConfigs | ✔️                                  |             |               |            |
-| Cluster   | CancelRebalance        | ✔️                                  |             |               |            |
-| Cluster   | Rebalance              | ✔️                                  |             |               |            |
-| Cluster   | ListRebalanceProgress  | ✔️                                  |             |               |            |
-| Server    | AddServerTag           | ✔️                                  |             |               |            |
-| Server    | RemoveServerTag        | ✔️                                  |             |               |            |
-| ACL       | CreateAcls             | ✔️                                  |             |               |            |
-| ACL       | DropAcls               | ✔️                                  |             |               |            |
-| ACL       | ListAcls               | ✔️                                  |             |               |            |
+| Snapshot  | GetLakeSnapshot        | ✔️                                  | ✔️          |               |            |
+| Group | List groups and offsets | ✔️ | ✔️ | | ✔️ |
+| Group | Alter or delete offsets | ✔️ | ✔️ | | ✔️ |
+| Group | Delete groups | ✔️ | ✔️ | | ✔️ |
+| Bucket    | ListOffsets            | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Cluster   | GetClusterHealth       | ✔️                                  | ✔️          |               |            |
+| Cluster   | AlterClusterConfigs    | ✔️                                  | ✔️          |               |            |
+| Cluster   | DescribeClusterConfigs | ✔️                                  | ✔️          |               |            |
+| Cluster   | Rebalance              | ✔️                                  | ✔️          |               |            |
+| Cluster   | CancelRebalance        | ✔️                                  | ✔️          |               |            |
+| Cluster   | ListRebalanceProgress  | ✔️                                  | ✔️          |               |            |
+| Server    | GetServerNodes         | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Server    | AddServerTag           | ✔️                                  | ✔️          |               |            |
+| Server    | AddServerTagByRack     | ✔️                                  |             |               |            |
+| Server    | RemoveServerTag        | ✔️                                  | ✔️          |               |            |
+| Server    | RemoveServerTagByRack  | ✔️                                  |             |               |            |
+| ACL       | CreateAcls             | ✔️                                  | ✔️          |               |            |
+| ACL       | DropAcls               | ✔️                                  | ✔️          |               |            |
+| ACL       | ListAcls               | ✔️                                  | ✔️          |               |            |
 
 ## Data Lake Formats
 
-| Format  | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
+| Format  | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |---------|-------------------------------------|-------------|---------------|------------|
 | Iceberg | ✔️                                  |             |               |            |
 | Lance   | ✔️                                  | ✔️          |               |            |
-| Paimon  | ✔️                                  |             |               |            |
+| Paimon  | ✔️ | [UnionRead](./rust/example/union-read.md) | | [UnionRead](./cpp/example/union-read.md) |
+
+Paimon reads require the `paimon` feature in `fluss-lake` or a C++ build with UnionRead enabled.
 
 :::tip
-For more details, see [Streaming Lakehouse](../streaming-lakehouse/overview.mdx).
+For more details, see [Lakestream](../streaming-lakehouse/overview.mdx).
 :::

@@ -18,6 +18,7 @@
 package org.apache.fluss.server.log.remote;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metrics.MetricNames;
@@ -90,9 +91,15 @@ public class RemoteLogTablet {
      */
     private volatile long remoteLogEndOffset;
 
+    private final FsPath remoteLogTabletDir;
+
     private volatile boolean closed = false;
 
-    public RemoteLogTablet(PhysicalTablePath physicalTablePath, TableBucket tableBucket) {
+    public RemoteLogTablet(
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket,
+            FsPath remoteLogTabletDir) {
+        this.remoteLogTabletDir = remoteLogTabletDir;
         this.currentManifest =
                 new RemoteLogManifest(physicalTablePath, tableBucket, new ArrayList<>());
         reset();
@@ -144,20 +151,15 @@ public class RemoteLogTablet {
     }
 
     /**
-     * Returns the expired segments based on the given time and lake log end offset.
-     *
-     * <p>Only segments that have been tiered to lake (i.e., remoteLogEndOffset <= lakeLogEndOffset)
-     * can be safely deleted. This ensures that we don't delete segments that haven't been tiered to
-     * lake yet.
+     * Returns TTL-expired segments whose end offsets do not exceed the cleanup boundary.
      *
      * @param currentTimeMs the current time in milliseconds
-     * @param lakeLogEndOffset the log end offset that has been synced to lake, null if data lake is
-     *     disabled
+     * @param maxCleanupOffset the upper bound imposed by lake tiering and WAL retention
      * @param ttlMs the current table log TTL in milliseconds
      * @return list of expired segments that can be safely deleted
      */
     public List<RemoteLogSegment> expiredRemoteLogSegments(
-            long currentTimeMs, Long lakeLogEndOffset, long ttlMs) {
+            long currentTimeMs, long maxCleanupOffset, long ttlMs) {
         if (ttlMs <= 0) {
             return Collections.emptyList();
         }
@@ -171,13 +173,7 @@ public class RemoteLogTablet {
                         if (currentTimeMs - ts > ttlMs) {
                             for (UUID uuid : entry.getValue()) {
                                 RemoteLogSegment segment = idToRemoteLogSegment.get(uuid);
-                                if (lakeLogEndOffset != null) {
-                                    // if datalake is enabled, only include segments that have been
-                                    // tiered to lake.
-                                    if (segment.remoteLogEndOffset() <= lakeLogEndOffset) {
-                                        expiredSegments.add(segment);
-                                    }
-                                } else {
+                                if (segment.remoteLogEndOffset() <= maxCleanupOffset) {
                                     expiredSegments.add(segment);
                                 }
                             }
@@ -290,6 +286,10 @@ public class RemoteLogTablet {
                 : OptionalLong.of(remoteLogEndOffset);
     }
 
+    public FsPath getRemoteLogTabletDir() {
+        return remoteLogTabletDir;
+    }
+
     /** Returns the highest exclusive offset successfully copied to remote storage. */
     public long getHighestCopiedEndOffset() {
         // lock-free, the currentManifest is volatile and the offset is immutable.
@@ -309,15 +309,17 @@ public class RemoteLogTablet {
         inWriteLock(
                 lock,
                 () -> {
+                    RemoteLogManifest normalizedManifest =
+                            manifestSnapshot.normalizeLogicalRanges();
                     reset();
-                    for (RemoteLogSegment segment : manifestSnapshot.getRemoteLogSegmentList()) {
+                    for (RemoteLogSegment segment : normalizedManifest.getRemoteLogSegmentList()) {
                         addSegment(segment);
                     }
-                    remoteSizeInBytes = manifestSnapshot.getRemoteLogSize();
-                    numRemoteLogSegments = manifestSnapshot.getRemoteLogSegmentList().size();
-                    remoteLogStartOffset = manifestSnapshot.getRemoteLogStartOffset();
-                    remoteLogEndOffset = manifestSnapshot.getRemoteLogEndOffset();
-                    currentManifest = manifestSnapshot;
+                    remoteSizeInBytes = normalizedManifest.getRemoteLogSize();
+                    numRemoteLogSegments = normalizedManifest.getRemoteLogSegmentList().size();
+                    remoteLogStartOffset = normalizedManifest.getRemoteLogStartOffset();
+                    remoteLogEndOffset = normalizedManifest.getRemoteLogEndOffset();
+                    currentManifest = normalizedManifest;
                 });
     }
 

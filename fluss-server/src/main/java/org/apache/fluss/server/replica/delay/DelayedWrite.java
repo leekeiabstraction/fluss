@@ -127,8 +127,9 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
                     String columnGroup = delayedWriteMetadata.getColumnGroup();
                     result =
                             columnGroup == null
-                                    ? replica.checkEnoughReplicasReachOffset(
-                                            delayedBucketStatus.getRequiredOffset())
+                                    ? replica.checkWriteAcknowledged(
+                                            delayedBucketStatus.getRequiredOffset(),
+                                            delayedWriteMetadata.requiredAcks)
                                     : replica.checkEnoughReplicasReachColumnGroupOffset(
                                             columnGroup, delayedBucketStatus.getRequiredOffset());
                 } catch (Exception e) {

@@ -23,6 +23,7 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.TabletServerInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 
 import javax.annotation.Nullable;
@@ -60,6 +61,56 @@ public class ServerMetadataSnapshot {
     // bucketMetadata>
     private final Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions;
 
+    // TablePartition -> bucket count; absent only when a legacy Coordinator omits it; a new
+    // Coordinator always sends the field.
+    private final Map<TablePartition, Integer> partitionBucketCounts;
+
+    // tableId -> bucketCountEpoch; a TabletServer keeps the latest value and ignores a lower
+    // epoch to prevent an older bucket layout (ALTER bucket.num) from replacing a newer one.
+    private final Map<Long, Long> bucketCountEpochByTableId;
+
+    private final Map<Long, PartitionTombstone> partitionTombstones;
+    private final Map<Long, IndexMetadataEntry> indexes;
+    private final Map<Long, Map<Long, IndexMetadataEntry>> indexesByMainTableId;
+
+    /** Owning table of a physical index. */
+    static final class IndexMetadataEntry {
+        private final TablePath ownerTablePath;
+        private final long mainTableId;
+
+        @Nullable private final String indexName;
+        @Nullable private final Integer bucketCount;
+
+        IndexMetadataEntry(
+                TablePath ownerTablePath,
+                long mainTableId,
+                @Nullable String indexName,
+                @Nullable Integer bucketCount) {
+            this.ownerTablePath = ownerTablePath;
+            this.mainTableId = mainTableId;
+            this.indexName = indexName;
+            this.bucketCount = bucketCount;
+        }
+
+        @Nullable
+        String getIndexName() {
+            return indexName;
+        }
+
+        @Nullable
+        Integer getBucketCount() {
+            return bucketCount;
+        }
+
+        TablePath getOwnerTablePath() {
+            return ownerTablePath;
+        }
+
+        long getMainTableId() {
+            return mainTableId;
+        }
+    }
+
     public ServerMetadataSnapshot(
             @Nullable ServerInfo coordinatorServer,
             Map<Integer, ServerInfo> aliveTabletServers,
@@ -67,7 +118,26 @@ public class ServerMetadataSnapshot {
             Map<Long, TablePath> pathByTableId,
             Map<PhysicalTablePath, Long> partitionIdByPath,
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForTables,
-            Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions) {
+            Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions,
+            Map<TablePartition, Integer> partitionBucketCounts,
+            Map<Long, Long> bucketCountEpochByTableId,
+            Map<Long, PartitionTombstone> partitionTombstones,
+            Map<Long, IndexMetadataEntry> indexes) {
+        if (indexes.isEmpty()) {
+            this.indexes = Collections.emptyMap();
+            this.indexesByMainTableId = Collections.emptyMap();
+        } else {
+            this.indexes = Collections.unmodifiableMap(indexes);
+            this.indexesByMainTableId = new HashMap<>();
+            indexes.forEach(
+                    (id, entry) ->
+                            indexesByMainTableId
+                                    .computeIfAbsent(
+                                            entry.getMainTableId(), ignored -> new HashMap<>())
+                                    .put(id, entry));
+            indexesByMainTableId.replaceAll((id, entries) -> Collections.unmodifiableMap(entries));
+        }
+        this.partitionTombstones = Collections.unmodifiableMap(partitionTombstones);
         this.coordinatorServer = coordinatorServer;
         this.aliveTabletServers = Collections.unmodifiableMap(aliveTabletServers);
 
@@ -84,6 +154,8 @@ public class ServerMetadataSnapshot {
         this.bucketMetadataMapForTables = Collections.unmodifiableMap(bucketMetadataMapForTables);
         this.bucketMetadataMapForPartitions =
                 Collections.unmodifiableMap(bucketMetadataMapForPartitions);
+        this.partitionBucketCounts = Collections.unmodifiableMap(partitionBucketCounts);
+        this.bucketCountEpochByTableId = Collections.unmodifiableMap(bucketCountEpochByTableId);
     }
 
     /** Create an empty cluster instance with no nodes and no table-buckets. */
@@ -95,7 +167,16 @@ public class ServerMetadataSnapshot {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
                 Collections.emptyMap());
+    }
+
+    /** Returns the baselines received so far, keyed by table generation. */
+    public Map<Long, PartitionTombstone> getPartitionTombstones() {
+        return partitionTombstones;
     }
 
     public ServerNode getCoordinatorServer(String listenerName) {
@@ -136,7 +217,19 @@ public class ServerMetadataSnapshot {
     }
 
     public Optional<TablePath> getTablePath(long tableId) {
+        IndexMetadataEntry index = indexes.get(tableId);
+        if (index != null) {
+            return Optional.of(index.getOwnerTablePath());
+        }
         return Optional.ofNullable(pathByTableId.get(tableId));
+    }
+
+    Map<Long, IndexMetadataEntry> getIndexes() {
+        return indexes;
+    }
+
+    Map<Long, IndexMetadataEntry> getIndexes(long mainTableId) {
+        return indexesByMainTableId.getOrDefault(mainTableId, Collections.emptyMap());
     }
 
     public Map<TablePath, Long> getTableIdByPath() {
@@ -157,6 +250,31 @@ public class ServerMetadataSnapshot {
 
     public Map<Integer, BucketMetadata> getBucketMetadataForPartition(long partitionId) {
         return bucketMetadataMapForPartitions.getOrDefault(partitionId, Collections.emptyMap());
+    }
+
+    /**
+     * Returns the actual bucket count for the given table partition, or null when the coordinator
+     * didn't send an explicit bucket count for it.
+     */
+    public @Nullable Integer getPartitionBucketCount(TablePartition tablePartition) {
+        return partitionBucketCounts.get(tablePartition);
+    }
+
+    public Map<TablePartition, Integer> getPartitionBucketCounts() {
+        return partitionBucketCounts;
+    }
+
+    /**
+     * Returns the bucket layout epoch for the given tableId, or empty if not known (legacy table
+     * without the field, read as 0).
+     */
+    public OptionalLong getBucketCountEpoch(long tableId) {
+        Long epoch = bucketCountEpochByTableId.get(tableId);
+        return epoch == null ? OptionalLong.empty() : OptionalLong.of(epoch);
+    }
+
+    public Map<Long, Long> getBucketCountEpochByTableId() {
+        return bucketCountEpochByTableId;
     }
 
     public Map<PhysicalTablePath, Long> getPartitionIdByPath() {

@@ -19,12 +19,10 @@ package org.apache.fluss.lake.lakestorage;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.lake.lakestorage.LakeTableLookuperManager.LookupCacheOptions;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.TablePath;
-
-import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * The LakeStorage interface defines how to implement lakehouse storage system such as Paimon and
@@ -46,74 +44,26 @@ public interface LakeStorage {
     LakeCatalog createLakeCatalog();
 
     /**
-     * Creates a lake source instance for reading lakehouse data from the specified table path. The
-     * lake source provides capabilities for split planning and record reading, enabling efficient
-     * distributed processing of lakehouse data.
+     * Creates a lake source with the Fluss table's destination configuration. The lake source
+     * provides capabilities for split planning and record reading, enabling efficient distributed
+     * processing of lakehouse data.
      *
-     * @param tablePath the logical path identifying the table in the lakehouse storage
-     * @return a configured lake source instance for the specified table
+     * @param tablePath the resolved lake database and table name
+     * @param tableConfig the Fluss table configuration, including its target branch
+     * @return a configured lake source
      */
-    LakeSource<?> createLakeSource(TablePath tablePath);
+    LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig);
 
     /**
-     * Creates a table-level point lookuper for the specified lake table.
+     * Creates a TabletServer-scoped manager for lake table lookupers and their shared resources.
      *
-     * @param tablePath the logical path identifying the table in the lakehouse storage
-     * @param context runtime context for creating the lookuper
-     * @return a table-level point lookuper
+     * @param ioTmpDir local directory shared by lookupers for temporary files
+     * @param options initial runtime resource settings
+     * @return the lookuper manager
      */
-    default LakeTableLookuper createLakeTableLookuper(
-            TablePath tablePath, LookuperContext context) {
+    default LakeTableLookuperManager createLakeTableLookuperManager(
+            String ioTmpDir, LookupCacheOptions options) {
         throw new UnsupportedOperationException(
                 "Point lookup is not supported for this lake storage.");
-    }
-
-    /** Runtime context for creating a lake table lookuper. */
-    final class LookuperContext {
-        private final String ioTmpDir;
-        private final TableConfig tableConfig;
-        private final long lookupCacheMaxDiskBytes;
-        private final Runnable diskWriteGuard;
-
-        /**
-         * Creates a lookuper context.
-         *
-         * @param ioTmpDir local directory for temporary files used by the lookuper
-         * @param tableConfig configuration of the Fluss table
-         * @param lookupCacheMaxDiskBytes maximum local lookup cache size in bytes
-         * @param diskWriteGuard guard invoked before creating a local lookup cache file
-         */
-        public LookuperContext(
-                String ioTmpDir,
-                TableConfig tableConfig,
-                long lookupCacheMaxDiskBytes,
-                Runnable diskWriteGuard) {
-            this.ioTmpDir = checkNotNull(ioTmpDir, "ioTmpDir must not be null.");
-            this.tableConfig = checkNotNull(tableConfig, "tableConfig must not be null.");
-            checkArgument(
-                    lookupCacheMaxDiskBytes > 0, "lookupCacheMaxDiskBytes must be greater than 0.");
-            this.lookupCacheMaxDiskBytes = lookupCacheMaxDiskBytes;
-            this.diskWriteGuard = checkNotNull(diskWriteGuard, "diskWriteGuard must not be null.");
-        }
-
-        /** Returns the local directory for temporary files used by the lookuper. */
-        public String ioTmpDir() {
-            return ioTmpDir;
-        }
-
-        /** Returns the configuration of the Fluss table. */
-        public TableConfig tableConfig() {
-            return tableConfig;
-        }
-
-        /** Returns the maximum local lookup cache size in bytes. */
-        public long lookupCacheMaxDiskBytes() {
-            return lookupCacheMaxDiskBytes;
-        }
-
-        /** Returns the guard invoked before creating a local lookup cache file. */
-        public Runnable diskWriteGuard() {
-            return diskWriteGuard;
-        }
     }
 }

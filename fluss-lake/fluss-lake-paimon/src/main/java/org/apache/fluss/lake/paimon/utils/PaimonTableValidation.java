@@ -21,16 +21,28 @@ import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.options.ConfigOption;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeDefaultVisitor;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarBinaryType;
+import org.apache.paimon.types.VarCharType;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.paimon.PaimonLakeCatalog.LEGACY_SYSTEM_COLUMNS;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.PAIMON_UNSETTABLE_OPTIONS;
@@ -40,13 +52,19 @@ import static org.apache.fluss.metadata.TableDescriptor.TIMESTAMP_COLUMN_NAME;
 /** Utils to verify whether the existing Paimon table is compatible with the table to be created. */
 public class PaimonTableValidation {
 
-    public static boolean isPaimonSchemaCompatible(Schema existingSchema, Schema newSchema) {
+    private static final Map<String, ConfigOption<?>> PAIMON_CORE_OPTIONS =
+            CoreOptions.getOptions().stream()
+                    .collect(Collectors.toMap(ConfigOption::key, option -> option));
+
+    /** Checks physical schema and immutable option compatibility. */
+    public static boolean isPaimonSchemaCompatible(
+            TableSchema existingSchema, TableSchema newSchema) {
         // FIP-27: newly generated schemas are always clean (no system columns). When the existing
         // table is a legacy table that still carries the three system columns (recognisable by the
         // presence of the __timestamp column), re-enabling lake tiering must keep that physical
         // layout. Enrich the clean new schema with the trailing system columns before comparison,
         // so an existing legacy table is recognised as compatible and its layout is preserved.
-        if (PaimonUtils.isLegacyTable(existingSchema.rowType())) {
+        if (PaimonUtils.isLegacyTable(existingSchema.logicalRowType())) {
             newSchema = appendSystemColumns(newSchema);
         }
 
@@ -67,23 +85,22 @@ public class PaimonTableValidation {
      * preserved. System-column field ids continue the existing id sequence to avoid collisions;
      * they are irrelevant to {@link #equalPhysicalSchema}, which ignores field ids.
      */
-    private static Schema appendSystemColumns(Schema cleanSchema) {
+    private static TableSchema appendSystemColumns(TableSchema cleanSchema) {
         List<DataField> fields = new ArrayList<>(cleanSchema.fields());
-        int nextFieldId = 0;
-        for (DataField field : fields) {
-            nextFieldId = Math.max(nextFieldId, field.id() + 1);
-        }
+        int nextFieldId = cleanSchema.highestFieldId() + 1;
         for (Map.Entry<String, org.apache.paimon.types.DataType> systemColumn :
                 LEGACY_SYSTEM_COLUMNS.entrySet()) {
             fields.add(
                     new DataField(nextFieldId++, systemColumn.getKey(), systemColumn.getValue()));
         }
-        return new Schema(
-                fields,
-                cleanSchema.partitionKeys(),
-                cleanSchema.primaryKeys(),
-                cleanSchema.options(),
-                cleanSchema.comment());
+        return TableSchema.create(
+                cleanSchema.id(),
+                new Schema(
+                        fields,
+                        cleanSchema.partitionKeys(),
+                        cleanSchema.primaryKeys(),
+                        cleanSchema.options(),
+                        cleanSchema.comment()));
     }
 
     /**
@@ -101,7 +118,7 @@ public class PaimonTableValidation {
      *     options, and the precision of the system timestamp
      */
     public static boolean equalIgnoreSystemColumnTimestampPrecision(
-            Schema existingSchema, Schema newSchema) {
+            TableSchema existingSchema, TableSchema newSchema) {
         List<DataField> existingFields = new ArrayList<>(existingSchema.fields());
         // The precision relaxation only applies to a legacy table's trailing __timestamp system
         // column. A clean table (or any table whose last column is not __timestamp) has no such
@@ -126,11 +143,16 @@ public class PaimonTableValidation {
                             DataTypes.TIMESTAMP_LTZ_MILLIS(),
                             systemTimestampField.description()));
         }
-        existingSchema = existingSchema.copy(RowType.of(existingFields.toArray(new DataField[0])));
+        existingSchema =
+                TableSchema.create(
+                        existingSchema.id(),
+                        existingSchema
+                                .toSchema()
+                                .copy(RowType.of(existingFields.toArray(new DataField[0]))));
         return equalPhysicalSchema(existingSchema, newSchema);
     }
 
-    private static boolean equalPhysicalSchema(Schema existingSchema, Schema newSchema) {
+    private static boolean equalPhysicalSchema(TableSchema existingSchema, TableSchema newSchema) {
         List<DataField> existingFields = existingSchema.fields();
         List<DataField> newFields = newSchema.fields();
         if (existingFields.size() != newFields.size()) {
@@ -147,25 +169,25 @@ public class PaimonTableValidation {
 
         return Objects.equals(existingSchema.partitionKeys(), newSchema.partitionKeys())
                 && Objects.equals(existingSchema.primaryKeys(), newSchema.primaryKeys())
+                && Objects.equals(existingSchema.bucketKeys(), newSchema.bucketKeys())
                 && equalPaimonOptions(existingSchema.options(), newSchema.options());
     }
 
     private static boolean equalPaimonOptions(
-            Map<String, String> existingOptions, Map<String, String> newOptions) {
-        if (!Objects.equals(
-                existingOptions.get(PARTITION_GENERATE_LEGACY_NAME_OPTION_KEY),
-                Boolean.FALSE.toString())) {
-            return false;
-        }
-
-        for (String option : PAIMON_UNSETTABLE_OPTIONS) {
-            if (!Objects.equals(existingOptions.get(option), newOptions.get(option))) {
-                return false;
-            }
-        }
-
-        for (String option : CoreOptions.IMMUTABLE_OPTIONS) {
-            if (!Objects.equals(existingOptions.get(option), newOptions.get(option))) {
+            Map<String, String> existingOptions, Map<String, String> proposedOptions) {
+        Options existing = Options.fromMap(existingOptions);
+        Options proposed = Options.fromMap(proposedOptions);
+        Set<String> optionKeys = new HashSet<>(PAIMON_UNSETTABLE_OPTIONS);
+        optionKeys.addAll(CoreOptions.IMMUTABLE_OPTIONS);
+        // equalPhysicalSchema compares resolved bucket keys, including Paimon's default, so
+        // equivalent implicit and explicit keys must not be compared as raw option values here.
+        optionKeys.remove(CoreOptions.BUCKET_KEY.key());
+        // Existing tables keep their partition path encoding; Fluss uses logical partition values.
+        optionKeys.remove(PARTITION_GENERATE_LEGACY_NAME_OPTION_KEY);
+        // The target branch is resolved through the identifier, not the physical schema.
+        optionKeys.remove(CoreOptions.BRANCH.key());
+        for (String option : optionKeys) {
+            if (!equalPaimonOption(option, existing, proposed)) {
                 return false;
             }
         }
@@ -173,10 +195,68 @@ public class PaimonTableValidation {
         return true;
     }
 
+    private static boolean equalPaimonOption(String key, Options existing, Options proposed) {
+        ConfigOption<?> option = PAIMON_CORE_OPTIONS.get(key);
+        if (option != null) {
+            return Objects.equals(existing.get(option), proposed.get(option));
+        }
+        return Objects.equals(existing.get(key), proposed.get(key));
+    }
+
     private static boolean equalDataFieldIgnoreFieldId(
             DataField existingField, DataField newField) {
-        return Objects.equals(existingField.name(), newField.name())
-                && existingField.type().equalsIgnoreFieldId(newField.type());
+        if (!Objects.equals(existingField.name(), newField.name())) {
+            return false;
+        }
+
+        return existingField
+                .type()
+                .accept(PaimonTypeNormalizer.INSTANCE)
+                .equalsIgnoreFieldId(newField.type());
+    }
+
+    /**
+     * Normalizes existing Paimon types for comparison with the schema generated from Fluss. Fluss
+     * drops VARCHAR/VARBINARY lengths in nested types, so this visitor applies the same mapping.
+     */
+    private static final class PaimonTypeNormalizer extends DataTypeDefaultVisitor<DataType> {
+        private static final PaimonTypeNormalizer INSTANCE = new PaimonTypeNormalizer();
+
+        @Override
+        public DataType visit(VarCharType type) {
+            return DataTypes.STRING().copy(type.isNullable());
+        }
+
+        @Override
+        public DataType visit(VarBinaryType type) {
+            return DataTypes.BYTES().copy(type.isNullable());
+        }
+
+        @Override
+        public DataType visit(ArrayType type) {
+            return type.newElementType(type.getElementType().accept(this));
+        }
+
+        @Override
+        public DataType visit(MapType type) {
+            // Fluss MAP always makes its key non-nullable during conversion.
+            return type.newKeyValueType(
+                    type.getKeyType().accept(this).copy(false), type.getValueType().accept(this));
+        }
+
+        @Override
+        public DataType visit(RowType type) {
+            List<DataField> fields = new ArrayList<>(type.getFieldCount());
+            for (DataField field : type.getFields()) {
+                fields.add(field.newType(field.type().accept(this)));
+            }
+            return type.copy(fields);
+        }
+
+        @Override
+        protected DataType defaultMethod(DataType type) {
+            return type;
+        }
     }
 
     public static void checkTableIsEmpty(TablePath tablePath, FileStoreTable table) {

@@ -24,6 +24,7 @@ import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.DescribedEnum;
+import org.apache.flink.configuration.MemorySize;
 import org.apache.flink.configuration.description.InlineElement;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 
@@ -54,7 +55,10 @@ public class FlinkConnectorOptions {
             ConfigOptions.key("bucket.num")
                     .intType()
                     .noDefaultValue()
-                    .withDescription("The number of buckets of a Fluss table.");
+                    .withDescription(
+                            "The target number of buckets for a Fluss table. "
+                                    + "For partitioned tables, this value applies to newly created "
+                                    + "partitions; existing partitions retain their original bucket count.");
 
     public static final ConfigOption<String> BUCKET_KEY =
             ConfigOptions.key("bucket.key")
@@ -104,6 +108,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(true)
                     .withDescription("Whether to set async lookup. Default is true.");
 
+    public static final ConfigOption<Boolean> LOOKUP_ALLOW_ASYNC_INDEX =
+            ConfigOptions.key("lookup.allow-async-index")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Allow lookups to use asynchronously maintained secondary indexes. "
+                                    + "Results may omit recent changes.");
+
     public static final ConfigOption<Boolean> LOOKUP_INSERT_IF_NOT_EXISTS =
             ConfigOptions.key("lookup.insert-if-not-exists")
                     .booleanType()
@@ -115,8 +127,59 @@ public class FlinkConnectorOptions {
                                     + "Default is false.");
 
     // --------------------------------------------------------------------------------------------
+    // Full lookup cache options
+    // --------------------------------------------------------------------------------------------
+
+    public static final ConfigOption<MemorySize> LOOKUP_FULL_CACHE_WRITE_BUFFER_SIZE =
+            ConfigOptions.key("lookup.full-cache.rocksdb.write-buffer-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "RocksDB memtable size per full-cache instance in the TaskManager.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_WRITE_BUFFER_COUNT =
+            ConfigOptions.key("lookup.full-cache.rocksdb.write-buffer-count")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "Maximum number of RocksDB write buffers per full-cache instance; at least two.");
+
+    public static final ConfigOption<MemorySize> LOOKUP_FULL_CACHE_BLOCK_CACHE_SIZE =
+            ConfigOptions.key("lookup.full-cache.rocksdb.block-cache-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "RocksDB block cache capacity per full-cache instance, including index and filter blocks. "
+                                    + "Pinned blocks can exceed this capacity; this does not bound total native memory.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_MAX_BACKGROUND_JOBS =
+            ConfigOptions.key("lookup.full-cache.rocksdb.max-background-jobs")
+                    .intType()
+                    .defaultValue(2)
+                    .withDescription(
+                            "Maximum RocksDB background flush and compaction jobs per full-cache instance.");
+
+    public static final ConfigOption<Integer> LOOKUP_FULL_CACHE_MAX_OPEN_FILES =
+            ConfigOptions.key("lookup.full-cache.rocksdb.max-open-files")
+                    .intType()
+                    .defaultValue(512)
+                    .withDescription(
+                            "Maximum open files per full-cache RocksDB instance; must be positive.");
+
+    // --------------------------------------------------------------------------------------------
     // Scan specific options
     // --------------------------------------------------------------------------------------------
+
+    /** Visibility boundary for Fluss scans. */
+    public static final ConfigOption<ScanReadMode> SCAN_READ_MODE =
+            ConfigOptions.key("scan.read-mode")
+                    .enumType(ScanReadMode.class)
+                    .defaultValue(ScanReadMode.AUTO)
+                    .withDescription(
+                            "'auto' waits for SYNC secondary indexes on streaming primary-key full scans (excluding lake union reads and single-row/limit/count pushdowns). "
+                                    + "Other scans, including non-full startup modes, $changelog, and $binlog, use 'high-watermark'. "
+                                    + "Explicit 'sync-index-watermark' also waits on non-full startup modes, $changelog, and $binlog, "
+                                    + "but is unsupported for batch scans, log tables, $lake, and lake union reads.");
 
     public static final ConfigOption<ScanStartupMode> SCAN_STARTUP_MODE =
             ConfigOptions.key("scan.startup.mode")
@@ -135,6 +198,21 @@ public class FlinkConnectorOptions {
                             "Optional timestamp for Fluss source in case of startup mode is timestamp. "
                                     + "The format is 'timestamp' or 'yyyy-MM-dd HH:mm:ss'. "
                                     + "Like '1678883047356' or '2023-12-09 23:09:12'.");
+
+    public static final ConfigOption<Boolean> SCAN_COMMIT_OFFSET_ON_CHECKPOINT =
+            ConfigOptions.key("scan.commit-offset-on-checkpoint")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Whether to commit consumed offsets to the Fluss consumer group"
+                                    + " on checkpoint completion. Defaults to true when"
+                                    + " 'client.consumer.group.id' is configured, and false"
+                                    + " otherwise. When enabled, the client's periodic auto-commit"
+                                    + " is disabled automatically unless it is configured"
+                                    + " explicitly, and offsets are committed when a checkpoint"
+                                    + " completes. If checkpointing is disabled, no offsets are"
+                                    + " committed. Requires a valid consumer group id"
+                                    + " ('client.consumer.group.id') to be configured.");
 
     public static final ConfigOption<ScanBoundedMode> SCAN_BOUNDED_MODE =
             ConfigOptions.key("scan.bounded.mode")
@@ -185,6 +263,15 @@ public class FlinkConnectorOptions {
                                     + "as a small value would cause frequent requests and increase server load. In the future, "
                                     + "once list partitions is optimized, the default value of this parameter can be reduced.");
 
+    public static final ConfigOption<Boolean> SCAN_FILTER_UNCHANGED_ROW_ENABLED =
+            ConfigOptions.key("scan.filter-unchanged-row.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Skip complete update pairs when all columns read from a primary-key table "
+                                    + "are unchanged, including when reading the full row. "
+                                    + "Skipped updates do not advance watermarks.");
+
     public static final ConfigOption<Integer> SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE =
             ConfigOptions.key("scan.split.assignment.batch-size")
                     .intType()
@@ -200,14 +287,25 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription("Whether to ignore retract（-U/-D) record.");
 
+    public static final ConfigOption<Boolean> SINK_ENABLE_RETRACT =
+            ConfigOptions.key("sink.enable-retract")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable field retraction for aggregation sinks. UPDATE_BEFORE and "
+                                    + "DELETE retract their input contributions. Cannot be enabled "
+                                    + "together with sink.ignore-delete. When false, changelog "
+                                    + "negotiation and deletion retain their existing behavior.");
+
     public static final ConfigOption<String> SINK_PRODUCER_ID =
             ConfigOptions.key("sink.producer-id")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The producer ID for undo recovery. If not set, defaults to the Flink job ID. "
-                                    + "This option is useful for testing or when you need to maintain the same producer ID "
-                                    + "across different job submissions.");
+                            "The producer ID for undo recovery. If not set, it is derived from the "
+                                    + "Flink job ID and the Fluss target table ID. Configure this option "
+                                    + "to reuse the same producer ID across job submissions for a table. "
+                                    + "Use different IDs for different target tables.");
 
     @Deprecated
     public static final ConfigOption<Boolean> SINK_BUCKET_SHUFFLE =
@@ -229,6 +327,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(DistributionMode.AUTO)
                     .withDescription(
                             "Defines the distribution mode for writing data to the sink. Available options are:\n"
+                                    + "- BUCKET_BALANCE: Shuffles records by bucket key using an LCM-based logical-slot assignment. "
+                                    + "This improves sink-subtask utilization and expected load distribution, particularly when the bucket count and sink parallelism do not evenly divide each other. "
+                                    + "For a fixed bucket count and sink parallelism, records with the same bucket key always route to the same subtask, "
+                                    + "while different bucket keys in the same physical bucket may be processed by different subtasks assigned to that bucket. "
+                                    + "This mode does not guarantee that every physical bucket is distributed across all subtasks, or that every subtask receives data; actual load depends on the bucket-key distribution. "
+                                    + "When the bucket count is an exact multiple of the sink parallelism, it behaves like BUCKET mode. "
+                                    + "It requires 'bucket.key' to be defined and does not guarantee intra-bucket ordering. "
+                                    + "It is not supported for tables using the aggregation merge engine because Undo Recovery requires each physical bucket to be written by exactly one subtask.\n"
                                     + "- AUTO: Automatically chooses the best mode based on the table type. "
                                     + "Uses BUCKET mode for Primary Key Tables and Log table with bucket key to maximize throughput, "
                                     + "and NONE for Log Tables without bucket key.\n"
@@ -265,11 +371,13 @@ public class FlinkConnectorOptions {
     // modification disallowed connector options
     // --------------------------------------------------------------------------------------------
 
+    public static final String SECONDARY_INDEX_PREFIX = "secondary-index.";
+
     public static final List<String> ALTER_DISALLOW_OPTIONS =
             Arrays.asList(
                     AUTO_INCREMENT_FIELDS.key(),
-                    BUCKET_NUMBER.key(),
                     BUCKET_KEY.key(),
+                    BUCKET_NUMBER.key(),
                     BOOTSTRAP_SERVERS.key());
 
     // -------------------------------------------------------------------------------------------
@@ -338,6 +446,12 @@ public class FlinkConnectorOptions {
                     .withDescription(
                             "The serialized base64 bytes of refresh handler of materialized table.");
 
+    /** The $changelog schema omits the primary key of the base table. */
+    public static final ConfigOption<Boolean> INTERNAL_CHANGELOG_HAS_PRIMARY_KEY =
+            ConfigOptions.key("_internal.changelog.has-primary-key")
+                    .booleanType()
+                    .defaultValue(false);
+
     /** Internal option to indicate whether the base table is partitioned for $binlog sources. */
     public static final ConfigOption<Boolean> INTERNAL_BINLOG_IS_PARTITIONED =
             ConfigOptions.key("_internal.binlog.is-partitioned")
@@ -345,6 +459,34 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Internal option: indicates whether the base table is partitioned for $binlog virtual tables. Not part of public API.");
+
+    /** Read mode for {@link #SCAN_READ_MODE}. */
+    public enum ScanReadMode implements DescribedEnum {
+        AUTO("auto", text("Choose the visibility boundary from the scan and table indexes.")),
+        HIGH_WATERMARK(
+                "high-watermark", text("Read committed records without waiting for indexes.")),
+        SYNC_INDEX_WATERMARK(
+                "sync-index-watermark",
+                text("Wait for SYNC secondary indexes to cover the records being read."));
+
+        private final String value;
+        private final InlineElement description;
+
+        ScanReadMode(String value, InlineElement description) {
+            this.value = value;
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return description;
+        }
+    }
 
     /** Startup mode for the fluss scanner, see {@link #SCAN_STARTUP_MODE}. */
     public enum ScanStartupMode implements DescribedEnum {
@@ -359,7 +501,14 @@ public class FlinkConnectorOptions {
                                 + "materializes all changes on the table.")),
         EARLIEST("earliest", text("Start reading logs from the earliest offset.")),
         LATEST("latest", text("Start reading logs from the latest offset.")),
-        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp."));
+        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp.")),
+        GROUP_OFFSETS(
+                "group-offsets",
+                text(
+                        "Start reading logs from the consumer group's last committed offsets."
+                                + " Buckets without a committed offset follow"
+                                + " 'client.consumer.auto-offset-reset'. Requires"
+                                + " 'client.consumer.group.id' to be configured."));
 
         private final String value;
         private final InlineElement description;

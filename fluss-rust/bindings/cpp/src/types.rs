@@ -46,6 +46,23 @@ pub const DATA_TYPE_BINARY: i32 = 16;
 pub const DATA_TYPE_ARRAY: i32 = 17;
 pub const DATA_TYPE_MAP: i32 = 18;
 pub const DATA_TYPE_ROW: i32 = 19;
+pub const DATA_TYPE_VARIANT: i32 = 20;
+
+pub(super) fn scan_projection(
+    selection: &ffi::FfiScanProjection,
+) -> Result<fcore::client::ScanProjection<'_>> {
+    use fcore::client::ScanProjection;
+    let column = &selection.column;
+    let field = &selection.field;
+    Ok(if !selection.is_field {
+        ScanProjection::column(column)
+    } else if selection.target.is_empty() {
+        ScanProjection::variant_field(column, field)
+    } else {
+        let ty = nodes_to_data_type(&selection.target, &mut 0)?;
+        ScanProjection::variant_field_as(column, field, ty)
+    })
+}
 
 fn ffi_column_to_core_data_type(col: &ffi::FfiColumn) -> Result<DataType> {
     let mut cursor = 0usize;
@@ -128,10 +145,13 @@ fn scalar_to_core(data_type: i32, precision: u32, scale: u32, nullable: bool) ->
         DATA_TYPE_DOUBLE => DataTypes::double(),
         DATA_TYPE_STRING => DataTypes::string(),
         DATA_TYPE_BYTES => DataTypes::bytes(),
+        DATA_TYPE_VARIANT => DataTypes::variant(),
         DATA_TYPE_DATE => DataTypes::date(),
-        DATA_TYPE_TIME => DataTypes::time_with_precision(precision),
-        DATA_TYPE_TIMESTAMP => DataTypes::timestamp_with_precision(precision),
-        DATA_TYPE_TIMESTAMP_LTZ => DataTypes::timestamp_ltz_with_precision(precision),
+        DATA_TYPE_TIME => DataType::Time(fcore::metadata::TimeType::new(precision)?),
+        DATA_TYPE_TIMESTAMP => DataType::Timestamp(fcore::metadata::TimestampType::new(precision)?),
+        DATA_TYPE_TIMESTAMP_LTZ => {
+            DataType::TimestampLTz(fcore::metadata::TimestampLTzType::new(precision)?)
+        }
         DATA_TYPE_DECIMAL => DataType::Decimal(DecimalType::new(precision, scale)?),
         DATA_TYPE_CHAR => DataTypes::char(precision),
         DATA_TYPE_BINARY => DataTypes::binary(precision as usize),
@@ -217,6 +237,7 @@ pub fn core_data_type_to_ffi(dt: &DataType) -> i32 {
         DataType::Array(_) => DATA_TYPE_ARRAY,
         DataType::Map(_) => DATA_TYPE_MAP,
         DataType::Row(_) => DATA_TYPE_ROW,
+        DataType::Variant(_) => DATA_TYPE_VARIANT,
     }
 }
 
@@ -456,13 +477,25 @@ pub fn core_database_info_to_ffi(info: &fcore::metadata::DatabaseInfo) -> ffi::F
 }
 
 /// Resolve types in a GenericRow using schema metadata.
-/// Narrows Int32 → Int8/Int16, parses decimal strings, etc.
-/// Used by both AppendWriter and UpsertWriter.
-pub fn resolve_row_types(
-    row: &fcore::row::GenericRow<'_>,
+/// Narrows Int32 → Int8/Int16, parses decimal strings, etc., and pads rows
+/// shorter than `min_width` with trailing Nulls (the upsert/delete writers
+/// require full schema width; pass 0 to keep the row's own width).
+///
+/// When no column needs converting and the row is already `min_width` wide,
+/// the input row is returned as-is (borrowed) and no second row is built.
+/// Otherwise a new row is built, in which unchanged STRING and BYTES values
+/// borrow the input row's storage.
+/// Used by append, upsert, delete, lookup, and prefix lookup.
+pub fn resolve_row_types<'a>(
+    row: &'a fcore::row::GenericRow<'a>,
     schema: Option<&fcore::metadata::Schema>,
-) -> Result<fcore::row::GenericRow<'static>> {
-    let mut out = fcore::row::GenericRow::new(row.values.len());
+    min_width: usize,
+) -> Result<Cow<'a, fcore::row::GenericRow<'a>>> {
+    if row.values.len() >= min_width && !row_needs_resolution(row, schema) {
+        return Ok(Cow::Borrowed(row));
+    }
+
+    let mut out = fcore::row::GenericRow::new(row.values.len().max(min_width));
 
     for (idx, datum) in row.values.iter().enumerate() {
         let target = schema
@@ -471,17 +504,165 @@ pub fn resolve_row_types(
         out.set_field(idx, resolve_datum(datum, target, idx)?);
     }
 
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+/// Resolve the columns at `indices` (schema positions) of a possibly sparse
+/// input row into a dense row in the given order, resolving each value
+/// against its column type; positions beyond the input row's width become
+/// Null. Used by lookup (primary-key positions) and prefix lookup to compact
+/// values set at their full schema positions into the dense row the core key
+/// encoders expect.
+///
+/// When the indices are exactly [0, 1, …] and the row is already that wide,
+/// this is plain [`resolve_row_types`] and may return the input row borrowed.
+pub fn resolve_dense_row_types<'a>(
+    row: &'a fcore::row::GenericRow<'a>,
+    schema: Option<&fcore::metadata::Schema>,
+    indices: &[usize],
+) -> Result<Cow<'a, fcore::row::GenericRow<'a>>> {
+    // The row is already dense: plain resolution (possibly borrowed) suffices.
+    if row.values.len() == indices.len()
+        && indices
+            .iter()
+            .enumerate()
+            .all(|(dense_idx, &schema_idx)| schema_idx == dense_idx)
+    {
+        return resolve_row_types(row, schema, 0);
+    }
+
+    let mut dense = fcore::row::GenericRow::new(indices.len());
+    for (dense_idx, &schema_idx) in indices.iter().enumerate() {
+        let target = schema
+            .and_then(|s| s.columns().get(schema_idx))
+            .map(|c| c.data_type());
+        let resolved = match row.values.get(schema_idx) {
+            Some(datum) => resolve_datum(datum, target, schema_idx)?,
+            None => Datum::Null,
+        };
+        dense.set_field(dense_idx, resolved);
+    }
+    Ok(Cow::Owned(dense))
+}
+
+/// Resolve and strictly validate a lookup key before accepting an asynchronous
+/// request. Lookup keys cannot contain nulls or values incompatible with their
+/// schema types.
+pub fn resolve_dense_lookup_key_types<'a>(
+    row: &'a fcore::row::GenericRow<'a>,
+    schema: &fcore::metadata::Schema,
+    indices: &[usize],
+) -> Result<Cow<'a, fcore::row::GenericRow<'a>>> {
+    for (dense_idx, &schema_idx) in indices.iter().enumerate() {
+        let datum = row
+            .values
+            .get(schema_idx)
+            .ok_or_else(|| anyhow!("Lookup key field {dense_idx} is missing"))?;
+        let target = schema
+            .columns()
+            .get(schema_idx)
+            .map(|column| column.data_type())
+            .ok_or_else(|| anyhow!("Lookup key field {schema_idx} is out of range"))?;
+        validate_lookup_datum(datum, target, dense_idx)?;
+    }
+    resolve_dense_row_types(row, Some(schema), indices)
+}
+
+fn validate_lookup_datum(
+    datum: &fcore::row::Datum<'_>,
+    target: &fcore::metadata::DataType,
+    index: usize,
+) -> Result<()> {
+    let valid = match (datum, target) {
+        (Datum::Null, _) => false,
+        (Datum::Bool(_), DataType::Boolean(_)) => true,
+        (Datum::Int8(_), DataType::TinyInt(_)) => true,
+        (Datum::Int16(_), DataType::SmallInt(_)) => true,
+        (Datum::Int32(_), DataType::TinyInt(_) | DataType::SmallInt(_) | DataType::Int(_)) => true,
+        (Datum::Int64(_), DataType::BigInt(_)) => true,
+        (Datum::Float32(_), DataType::Float(_)) => true,
+        (Datum::Float64(_), DataType::Double(_)) => true,
+        (Datum::String(_), DataType::Char(_) | DataType::String(_) | DataType::Decimal(_)) => true,
+        (Datum::Blob(_), DataType::Bytes(_) | DataType::Binary(_)) => true,
+        (Datum::Decimal(_), DataType::Decimal(_)) => true,
+        (Datum::Date(_), DataType::Date(_)) => true,
+        (Datum::Time(_), DataType::Time(_)) => true,
+        (Datum::TimestampNtz(_), DataType::Timestamp(_)) => true,
+        (Datum::TimestampLtz(_), DataType::TimestampLTz(_)) => true,
+        (Datum::Array(_), DataType::Array(_)) => true,
+        (Datum::Map(_), DataType::Map(_)) => true,
+        (Datum::Row(row), DataType::Row(row_type)) => {
+            row.values.len() == row_type.fields().len()
+                && row
+                    .values
+                    .iter()
+                    .zip(row_type.fields())
+                    .all(|(value, field)| {
+                        validate_lookup_datum(value, field.data_type(), index).is_ok()
+                    })
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Lookup key field {index} has an incompatible value for type {target}"
+        ))
+    }
+}
+
+/// Whether any field of the row would be changed by `resolve_row_types`:
+/// an Int32 targeted at a narrower integer type, or a String targeted at a
+/// Decimal column (recursively through nested rows).
+fn row_needs_resolution(
+    row: &fcore::row::GenericRow<'_>,
+    schema: Option<&fcore::metadata::Schema>,
+) -> bool {
+    row.values.iter().enumerate().any(|(idx, datum)| {
+        let target = schema
+            .and_then(|s| s.columns().get(idx))
+            .map(|c| c.data_type());
+        datum_needs_resolution(datum, target)
+    })
+}
+
+/// Whether `resolve_datum` would change this datum. Mirrors the conversion
+/// branches of `resolve_datum`; every other datum/target combination is
+/// passed through unchanged, so resolution can be skipped for them.
+fn datum_needs_resolution(
+    datum: &fcore::row::Datum<'_>,
+    target: Option<&fcore::metadata::DataType>,
+) -> bool {
+    match datum {
+        Datum::Int32(_) => matches!(
+            target,
+            Some(fcore::metadata::DataType::TinyInt(_))
+                | Some(fcore::metadata::DataType::SmallInt(_))
+        ),
+        Datum::String(_) => matches!(target, Some(fcore::metadata::DataType::Decimal(_))),
+        Datum::Row(nested) => {
+            let field_types = match target {
+                Some(fcore::metadata::DataType::Row(rt)) => Some(rt.fields()),
+                _ => None,
+            };
+            nested.values.iter().enumerate().any(|(i, d)| {
+                let field_type = field_types.and_then(|f| f.get(i)).map(|f| f.data_type());
+                datum_needs_resolution(d, field_type)
+            })
+        }
+        _ => false,
+    }
 }
 
 /// Resolve a single datum against its (optional) target column type, recursing
 /// into nested ROW values. Narrows Int32 → Int8/Int16, parses decimal strings,
 /// and leaves already-typed ARRAY/MAP binaries (built by the writers) untouched.
-fn resolve_datum(
-    datum: &fcore::row::Datum<'_>,
+fn resolve_datum<'a>(
+    datum: &'a fcore::row::Datum<'_>,
     target: Option<&fcore::metadata::DataType>,
     idx: usize,
-) -> Result<fcore::row::Datum<'static>> {
+) -> Result<fcore::row::Datum<'a>> {
     Ok(match datum {
         Datum::Null => Datum::Null,
         Datum::Bool(v) => Datum::Bool(*v),
@@ -509,9 +690,13 @@ fn resolve_datum(
                     .map_err(|e| anyhow!("Column {idx}: {e}"))?;
                 Datum::Decimal(decimal)
             }
-            _ => Datum::String(Cow::Owned(cow.to_string())),
+            _ => Datum::String(Cow::Borrowed(cow.as_ref())),
         },
-        Datum::Blob(cow) => Datum::Blob(Cow::Owned(cow.to_vec())),
+        Datum::Blob(cow) => Datum::Blob(Cow::Borrowed(cow.as_ref())),
+        Datum::Variant(v) => Datum::Variant(fcore::row::Variant {
+            metadata: v.metadata.as_ref().into(),
+            value: v.value.as_ref().into(),
+        }),
         Datum::Decimal(d) => Datum::Decimal(d.clone()),
         Datum::Date(d) => Datum::Date(*d),
         Datum::Time(t) => Datum::Time(*t),
@@ -563,8 +748,8 @@ pub fn field_to_owned_datum(
     if row.is_null_at(field)? {
         return Ok(Datum::Null);
     }
-
     Ok(match col.data_type() {
+        DataType::Variant(_) => Datum::Variant(row.get_variant(field)?).into_owned(),
         fcore::metadata::DataType::Boolean(_) => Datum::Bool(row.get_boolean(field)?),
         fcore::metadata::DataType::TinyInt(_) => Datum::Int8(row.get_byte(field)?),
         fcore::metadata::DataType::SmallInt(_) => Datum::Int16(row.get_short(field)?),
@@ -637,18 +822,37 @@ pub fn core_lake_snapshot_to_ffi(snapshot: &fcore::metadata::LakeSnapshot) -> ff
     }
 }
 
+fn export_batch_array(batch: &arrow::record_batch::RecordBatch) -> FFI_ArrowArray {
+    let data = arrow::array::StructArray::from(batch.clone()).into_data();
+    FFI_ArrowArray::new(&data)
+}
+
+#[cfg(feature = "union_read")]
+pub(super) fn export_record_batch(
+    batch: &arrow::record_batch::RecordBatch,
+) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), String> {
+    Ok((
+        export_batch_array(batch),
+        FFI_ArrowSchema::try_from(batch.schema().as_ref()).map_err(|e| e.to_string())?,
+    ))
+}
+
 pub fn core_scan_batches_to_ffi(
     batches: &[fcore::record::ScanBatch],
 ) -> Result<ffi::FfiArrowRecordBatches, String> {
-    let mut ffi_batches = Vec::new();
-    for batch in batches {
+    // Schema export can fail. Complete it before transferring any array ownership to C++.
+    let schemas = batches
+        .iter()
+        .map(|batch| {
+            FFI_ArrowSchema::try_from(batch.batch().schema().as_ref())
+                .map(Box::new)
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ffi_batches = Vec::with_capacity(batches.len());
+    for (batch, ffi_schema) in batches.iter().zip(schemas) {
         let record_batch = batch.batch();
-        // Convert RecordBatch to StructArray first, then get the data
-        let struct_array = arrow::array::StructArray::from(record_batch.clone());
-        let ffi_array = Box::new(FFI_ArrowArray::new(&struct_array.into_data()));
-        let ffi_schema = Box::new(
-            FFI_ArrowSchema::try_from(record_batch.schema().as_ref()).map_err(|e| e.to_string())?,
-        );
+        let ffi_array = Box::new(export_batch_array(record_batch));
         // Export as raw pointers
         ffi_batches.push(ffi::FfiArrowRecordBatch {
             array_ptr: Box::into_raw(ffi_array) as usize,
@@ -657,10 +861,405 @@ pub fn core_scan_batches_to_ffi(
             partition_id: batch.bucket().partition_id().unwrap_or(-1),
             bucket_id: batch.bucket().bucket_id(),
             base_offset: batch.base_offset(),
+            commit_timestamp: batch.commit_timestamp(),
+            schema_id: batch.schema_id(),
         });
     }
 
     Ok(ffi::FfiArrowRecordBatches {
         batches: ffi_batches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_dense_row_types, resolve_row_types};
+    use fluss::metadata::{DataField, DataType, DataTypes, DecimalType, RowType, Schema};
+    use fluss::row::{Datum, Decimal, GenericRow};
+    use std::borrow::Cow;
+
+    #[test]
+    fn arrow_batch_conversion_preserves_source_schema_id() {
+        use arrow::datatypes::{DataType as ArrowType, Field, Schema as ArrowSchema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            ArrowType::Int32,
+            true,
+        )]));
+        for schema_id in [fluss::record::NO_SCHEMA_ID, 0, i32::from(i16::MAX)] {
+            let batch = fluss::record::ScanBatch::new(
+                fluss::metadata::TableBucket::new(1, 0),
+                RecordBatch::new_empty(schema.clone()),
+                0,
+            )
+            .with_schema_id(schema_id);
+            let converted = super::core_scan_batches_to_ffi(&[batch]).unwrap();
+            assert_eq!(converted.batches[0].schema_id, schema_id);
+            let ffi_batch = &converted.batches[0];
+            crate::free_arrow_ffi_structures(ffi_batch.array_ptr, ffi_batch.schema_ptr);
+        }
+    }
+
+    /// Asserts that STRING/BYTES values were resolved without copying: either
+    /// the input row was returned as-is (fast path) or the resolved values
+    /// borrow the input row's storage.
+    fn assert_no_copy_values(input: &[Datum<'_>], resolved: &[Datum<'_>]) {
+        assert_eq!(resolved, input);
+        for (input, resolved) in input.iter().zip(resolved) {
+            match (input, resolved) {
+                (Datum::String(input), Datum::String(resolved)) => {
+                    assert_eq!(input.as_ptr(), resolved.as_ptr());
+                }
+                (Datum::Blob(input), Datum::Blob(resolved)) => {
+                    assert_eq!(input.as_ptr(), resolved.as_ptr());
+                }
+                _ => panic!("expected STRING or BYTES values, got {resolved:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_row_types_returns_input_row_when_no_conversion() {
+        // No datum needs converting, whatever the target types are.
+        let row = GenericRow {
+            values: vec![
+                Datum::Int32(7), // Int column: pass-through
+                Datum::Int8(1),  // already narrow
+                Datum::Null,
+                Datum::String(Cow::Owned(String::from("s"))),
+            ],
+        };
+        let schema = Schema::builder()
+            .column("i", DataTypes::int())
+            .column("t", DataTypes::tinyint())
+            .column("n", DataTypes::string())
+            .column("s", DataTypes::string())
+            .build()
+            .unwrap();
+
+        for schema in [Some(&schema), None] {
+            let resolved = resolve_row_types(&row, schema, 0).unwrap();
+            assert!(matches!(resolved, Cow::Borrowed(_)));
+            assert!(std::ptr::eq(resolved.as_ref(), &row));
+        }
+
+        // A row that needs conversion is rebuilt instead.
+        let schema = Schema::builder()
+            .column("t", DataTypes::tinyint())
+            .build()
+            .unwrap();
+        let resolved = resolve_row_types(&row, Some(&schema), 0).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(resolved.values[0], Datum::Int8(7));
+    }
+
+    #[test]
+    fn test_resolve_row_types_borrows_strings_and_bytes() {
+        // Include both setter-owned values and values already borrowing external storage.
+        let string = String::from("borrowed string");
+        let bytes = vec![0, 1, 255];
+        let row = GenericRow {
+            values: vec![
+                Datum::String(Cow::Owned(String::from("owned string"))),
+                Datum::Blob(Cow::Owned(vec![2, 3, 255])),
+                Datum::String(Cow::Borrowed(&string)),
+                Datum::Blob(Cow::Borrowed(&bytes)),
+                Datum::String(Cow::Owned(String::new())),
+                Datum::Blob(Cow::Owned(Vec::new())),
+            ],
+        };
+        let schema = Schema::builder()
+            .column("owned_string", DataTypes::string())
+            .column("owned_bytes", DataTypes::bytes())
+            .column("borrowed_string", DataTypes::string())
+            .column("borrowed_bytes", DataTypes::bytes())
+            .column("empty_string", DataTypes::string())
+            .column("empty_bytes", DataTypes::bytes())
+            .build()
+            .unwrap();
+
+        for schema in [Some(&schema), None] {
+            let resolved = resolve_row_types(&row, schema, 0).unwrap();
+            assert_no_copy_values(&row.values, &resolved.values);
+        }
+    }
+
+    #[test]
+    fn test_resolve_row_types_preserves_conversions() {
+        let schema = Schema::builder()
+            .column("tiny", DataTypes::tinyint())
+            .column("small", DataTypes::smallint())
+            .column(
+                "decimal",
+                DataType::Decimal(DecimalType::new(5, 2).unwrap()),
+            )
+            .column("string", DataTypes::string())
+            .column("bytes", DataTypes::bytes())
+            .column("nullable", DataTypes::string())
+            .build()
+            .unwrap();
+        let row = GenericRow {
+            values: vec![
+                Datum::Int32(127),
+                Datum::Int32(-32768),
+                Datum::String(Cow::Owned(String::from("123.45"))),
+                Datum::String(Cow::Owned(String::from("unchanged"))),
+                Datum::Blob(Cow::Owned(vec![1, 2, 3])),
+                Datum::Null,
+            ],
+        };
+        let resolved = resolve_row_types(&row, Some(&schema), 0).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(resolved.values[0], Datum::Int8(127));
+        assert_eq!(resolved.values[1], Datum::Int16(-32768));
+        assert_eq!(
+            resolved.values[2],
+            Datum::Decimal(Decimal::from_unscaled_long(12345, 5, 2).unwrap())
+        );
+        assert_no_copy_values(&row.values[3..5], &resolved.values[3..5]);
+        assert_eq!(resolved.values[5], Datum::Null);
+    }
+
+    #[test]
+    fn test_resolve_row_types_pads_short_rows_to_min_width() {
+        let row = GenericRow {
+            values: vec![
+                Datum::String(Cow::Owned(String::from("a"))),
+                Datum::Int32(1),
+            ],
+        };
+        let schema = Schema::builder()
+            .column("a", DataTypes::string())
+            .column("b", DataTypes::int())
+            .column("c", DataTypes::string())
+            .column("d", DataTypes::string())
+            .build()
+            .unwrap();
+
+        // Wide enough: the input row is returned as-is.
+        let resolved = resolve_row_types(&row, Some(&schema), 2).unwrap();
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+
+        // Short row: rebuilt at min_width with trailing Nulls, values borrowed.
+        let resolved = resolve_row_types(&row, Some(&schema), 4).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(resolved.values.len(), 4);
+        assert_no_copy_values(&row.values[..1], &resolved.values[..1]);
+        assert_eq!(resolved.values[1], Datum::Int32(1));
+        assert_eq!(resolved.values[2], Datum::Null);
+        assert_eq!(resolved.values[3], Datum::Null);
+    }
+
+    #[test]
+    fn test_resolve_row_types_borrows_nested_values() {
+        let schema = Schema::builder()
+            .column("tiny", DataTypes::tinyint())
+            .column(
+                "nested",
+                DataType::Row(RowType::new(vec![
+                    DataField::new("string", DataTypes::string(), None),
+                    DataField::new("bytes", DataTypes::bytes(), None),
+                ])),
+            )
+            .build()
+            .unwrap();
+        // The outer row needs a conversion, so the nested row is rebuilt too.
+        let row = GenericRow {
+            values: vec![
+                Datum::Int32(1),
+                Datum::Row(Box::new(GenericRow {
+                    values: vec![
+                        Datum::String(Cow::Owned(String::from("nested string"))),
+                        Datum::Blob(Cow::Owned(vec![1, 2, 3])),
+                    ],
+                })),
+            ],
+        };
+        let resolved = resolve_row_types(&row, Some(&schema), 0).unwrap();
+        assert_eq!(resolved.values[0], Datum::Int8(1));
+        let (Datum::Row(input), Datum::Row(nested)) = (&row.values[1], &resolved.values[1]) else {
+            panic!("expected nested rows");
+        };
+        assert_no_copy_values(&input.values, &nested.values);
+    }
+
+    #[test]
+    fn test_resolve_row_types_nested_conversion_forces_rebuild() {
+        // Only the nested field needs converting; the fast path must not
+        // skip it.
+        let schema = Schema::builder()
+            .column(
+                "nested",
+                DataType::Row(RowType::new(vec![
+                    DataField::new(
+                        "decimal",
+                        DataType::Decimal(DecimalType::new(5, 2).unwrap()),
+                        None,
+                    ),
+                    DataField::new("string", DataTypes::string(), None),
+                ])),
+            )
+            .build()
+            .unwrap();
+        let row = GenericRow {
+            values: vec![Datum::Row(Box::new(GenericRow {
+                values: vec![
+                    Datum::String(Cow::Owned(String::from("12.34"))),
+                    Datum::String(Cow::Owned(String::from("kept"))),
+                ],
+            }))],
+        };
+        let resolved = resolve_row_types(&row, Some(&schema), 0).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        let Datum::Row(nested) = &resolved.values[0] else {
+            panic!("expected nested row");
+        };
+        assert_eq!(
+            nested.values[0],
+            Datum::Decimal(Decimal::from_unscaled_long(1234, 5, 2).unwrap())
+        );
+        assert_eq!(nested.values[1], Datum::String(Cow::Borrowed("kept")));
+    }
+
+    #[test]
+    fn test_resolve_row_types_preserves_validation() {
+        let cases = [
+            (DataTypes::tinyint(), Datum::Int32(128), "overflows TinyInt"),
+            (
+                DataTypes::smallint(),
+                Datum::Int32(32768),
+                "overflows SmallInt",
+            ),
+            (
+                DataType::Decimal(DecimalType::new(5, 2).unwrap()),
+                Datum::String(Cow::Borrowed("invalid")),
+                "invalid decimal string",
+            ),
+            (
+                DataType::Decimal(DecimalType::new(5, 2).unwrap()),
+                Datum::String(Cow::Borrowed("1234.56")),
+                "Decimal precision overflow",
+            ),
+        ];
+        for (data_type, datum, expected_error) in cases {
+            let schema = Schema::builder()
+                .column("value", data_type)
+                .build()
+                .unwrap();
+            let row = GenericRow {
+                values: vec![datum],
+            };
+            let error = resolve_row_types(&row, Some(&schema), 0).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_resolve_dense_row_types_identity_returns_input_row() {
+        // PK columns at schema positions [0, 1] and a 2-wide row: already dense.
+        let row = GenericRow {
+            values: vec![
+                Datum::Int32(1),
+                Datum::String(Cow::Owned(String::from("pk"))),
+            ],
+        };
+        let schema = Schema::builder()
+            .column("a", DataTypes::int())
+            .column("b", DataTypes::string())
+            .build()
+            .unwrap();
+
+        let resolved = resolve_dense_row_types(&row, Some(&schema), &[0, 1]).unwrap();
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(resolved.as_ref(), &row));
+    }
+
+    #[test]
+    fn test_resolve_dense_row_types_compacts_and_converts() {
+        // PK columns sit at schema positions [0, 2]; values are set at their
+        // full schema positions in a wider row.
+        let schema = Schema::builder()
+            .column("a", DataTypes::tinyint())
+            .column("filler", DataTypes::string())
+            .column("dec", DataType::Decimal(DecimalType::new(5, 2).unwrap()))
+            .build()
+            .unwrap();
+        let row = GenericRow {
+            values: vec![
+                Datum::Int32(7),                                     // a: TinyInt, narrow
+                Datum::String(Cow::Owned(String::from("not a pk"))), // skipped
+                Datum::String(Cow::Owned(String::from("12.34"))),    // dec: parse
+            ],
+        };
+
+        let resolved = resolve_dense_row_types(&row, Some(&schema), &[0, 2]).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(resolved.values.len(), 2);
+        assert_eq!(resolved.values[0], Datum::Int8(7));
+        assert_eq!(
+            resolved.values[1],
+            Datum::Decimal(Decimal::from_unscaled_long(1234, 5, 2).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_resolve_dense_row_types_borrows_unchanged_values() {
+        let string = String::from("borrowed");
+        let bytes = vec![9, 9];
+        let schema = Schema::builder()
+            .column("a", DataTypes::string())
+            .column("b", DataTypes::bytes())
+            .column("c", DataTypes::string())
+            .build()
+            .unwrap();
+        let row = GenericRow {
+            values: vec![
+                Datum::String(Cow::Borrowed(&string)),
+                Datum::Blob(Cow::Borrowed(&bytes)),
+                Datum::Null, // not part of the dense projection
+            ],
+        };
+
+        let resolved = resolve_dense_row_types(&row, Some(&schema), &[0, 1]).unwrap();
+        assert_eq!(resolved.values.len(), 2);
+        assert_no_copy_values(&row.values[..2], &resolved.values);
+    }
+
+    #[test]
+    fn test_resolve_dense_row_types_out_of_range_is_null() {
+        let schema = Schema::builder()
+            .column("a", DataTypes::string())
+            .column("b", DataTypes::string())
+            .build()
+            .unwrap();
+        // Only the first PK value is set; position 1 is beyond the row width.
+        let row = GenericRow {
+            values: vec![Datum::String(Cow::Owned(String::from("only")))],
+        };
+
+        let resolved = resolve_dense_row_types(&row, Some(&schema), &[0, 1]).unwrap();
+        assert!(matches!(resolved, Cow::Owned(_)));
+        assert_eq!(resolved.values.len(), 2);
+        assert_eq!(resolved.values[0], Datum::String(Cow::Borrowed("only")));
+        assert_eq!(resolved.values[1], Datum::Null);
+    }
+
+    #[test]
+    fn test_resolve_dense_row_types_preserves_validation() {
+        let schema = Schema::builder()
+            .column("a", DataTypes::string())
+            .column("dec", DataType::Decimal(DecimalType::new(5, 2).unwrap()))
+            .build()
+            .unwrap();
+        let row = GenericRow {
+            values: vec![Datum::Null, Datum::String(Cow::Owned(String::from("oops")))],
+        };
+
+        // Errors report the schema position, as full-row resolution does.
+        let error = resolve_dense_row_types(&row, Some(&schema), &[1]).unwrap_err();
+        assert!(error.to_string().contains("Column 1"), "{error}");
+    }
 }

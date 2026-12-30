@@ -20,6 +20,8 @@ package org.apache.fluss.server.log;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 
+import javax.annotation.Nullable;
+
 import java.util.Collections;
 import java.util.Map;
 
@@ -29,22 +31,58 @@ public class LogReadInfo {
 
     private final FetchDataInfo fetchedData;
     private final long highWatermark;
+    @Nullable private final Long syncIndexWatermark;
     private final long logEndOffset;
+    private final long minRetainOffset;
+    private final long allIndexAckedOffset;
     private final Map<String, ColumnGroupFetchResult> columnGroups;
 
-    public LogReadInfo(FetchDataInfo fetchedData, long highWatermark, long logEndOffset) {
-        this(fetchedData, highWatermark, logEndOffset, Collections.emptyMap());
-    }
-
+    /** Creates a log read result with -1 for each omitted follower offset. */
     public LogReadInfo(
             FetchDataInfo fetchedData,
             long highWatermark,
             long logEndOffset,
+            long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
+        this(
+                fetchedData,
+                highWatermark,
+                logEndOffset,
+                minRetainOffset,
+                allIndexAckedOffset,
+                syncIndexWatermark,
+                Collections.emptyMap());
+    }
+
+    /** Creates a log read result that also carries column-group records (FIP-45). */
+    public LogReadInfo(
+            FetchDataInfo fetchedData,
+            long highWatermark,
+            long logEndOffset,
+            long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark,
             Map<String, ColumnGroupFetchResult> columnGroups) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
+        this.syncIndexWatermark = syncIndexWatermark;
         this.logEndOffset = logEndOffset;
+        this.minRetainOffset = minRetainOffset;
+        this.allIndexAckedOffset = allIndexAckedOffset;
         this.columnGroups = columnGroups;
+    }
+
+    /** Returns a copy of this result carrying the given column-group records (FIP-45). */
+    public LogReadInfo withColumnGroups(Map<String, ColumnGroupFetchResult> columnGroups) {
+        return new LogReadInfo(
+                fetchedData,
+                highWatermark,
+                logEndOffset,
+                minRetainOffset,
+                allIndexAckedOffset,
+                syncIndexWatermark,
+                columnGroups);
     }
 
     /** Column-group records covering the fetched base range (FIP-45), keyed by group name. */
@@ -60,8 +98,27 @@ public class LogReadInfo {
         return highWatermark;
     }
 
+    /** Returns the exclusive read limit for SYNC requests, otherwise null. */
+    @Nullable
+    public Long getSyncIndexWatermark() {
+        return syncIndexWatermark;
+    }
+
     public long getLogEndOffset() {
         return logEndOffset;
+    }
+
+    /** Returns the leader's safe WAL retention boundary, or -1 if absent. */
+    public long getMinRetainOffset() {
+        return minRetainOffset;
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes. Zero is valid and -1 indicates an absent field.
+     */
+    public long getAllIndexAckedOffset() {
+        return allIndexAckedOffset;
     }
 
     @Override
@@ -71,8 +128,14 @@ public class LogReadInfo {
                 + fetchedData
                 + ", highWatermark="
                 + highWatermark
+                + ", syncIndexWatermark="
+                + syncIndexWatermark
                 + ", logEndOffset="
                 + logEndOffset
+                + ", minRetainOffset="
+                + minRetainOffset
+                + ", allIndexAckedOffset="
+                + allIndexAckedOffset
                 + ')';
     }
 }
