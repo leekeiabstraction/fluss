@@ -19,6 +19,7 @@
 package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 
@@ -26,8 +27,10 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -38,7 +41,7 @@ import java.util.Set;
 public final class ColumnGroupFetchPlan {
 
     private static final ColumnGroupFetchPlan NONE =
-            new ColumnGroupFetchPlan(null, Collections.emptyList(), null);
+            new ColumnGroupFetchPlan(null, Collections.emptyList(), null, null);
 
     /** Base physical column positions to project, or null for the whole base row. */
     @Nullable private final int[] baseFields;
@@ -49,13 +52,18 @@ public final class ColumnGroupFetchPlan {
     /** Schema getter answering the base physical schema, or null when the table has no groups. */
     @Nullable private final SchemaGetter baseSchemaGetter;
 
+    /** The table schema the plan was made against, or null when the table has no groups. */
+    @Nullable private final Schema schema;
+
     private ColumnGroupFetchPlan(
             @Nullable int[] baseFields,
             List<String> groups,
-            @Nullable SchemaGetter baseSchemaGetter) {
+            @Nullable SchemaGetter baseSchemaGetter,
+            @Nullable Schema schema) {
         this.baseFields = baseFields;
         this.groups = groups;
         this.baseSchemaGetter = baseSchemaGetter;
+        this.schema = schema;
     }
 
     /**
@@ -80,7 +88,7 @@ public final class ColumnGroupFetchPlan {
                     allGroups.add(group);
                 }
             }
-            return new ColumnGroupFetchPlan(null, allGroups, baseSchemaGetter);
+            return new ColumnGroupFetchPlan(null, allGroups, baseSchemaGetter, schema);
         }
         List<Integer> baseFields = new ArrayList<>();
         Set<String> groups = new LinkedHashSet<>();
@@ -98,7 +106,7 @@ public final class ColumnGroupFetchPlan {
             baseFields.add(0);
         }
         int[] base = baseFields.stream().mapToInt(Integer::intValue).toArray();
-        return new ColumnGroupFetchPlan(base, new ArrayList<>(groups), baseSchemaGetter);
+        return new ColumnGroupFetchPlan(base, new ArrayList<>(groups), baseSchemaGetter, schema);
     }
 
     private static int basePosition(int[] baseIndices, int tableColumn) {
@@ -118,6 +126,36 @@ public final class ColumnGroupFetchPlan {
     @Nullable
     public int[] baseProjection(@Nullable int[] projectedFields) {
         return hasColumnGroups() ? baseFields : projectedFields;
+    }
+
+    /**
+     * The Variant field hints of a fetch, as the projection of the base log takes them. A reader
+     * names the columns of its hints by their position in the table row; the base log of a table
+     * with column groups is projected by positions in the base row, so the hints for default-group
+     * columns are moved there, like the projection itself. The hints for columns of a column group
+     * are left out: hints only let the server drop shredded fields nobody asked for, and the rows
+     * of a column group are not shredded. The reader extracts the fields itself either way.
+     *
+     * @throws InvalidColumnProjectionException if a hint names a column the table does not have
+     */
+    public Map<Integer, List<String>> baseVariantFields(Map<Integer, List<String>> variantFields) {
+        if (schema == null || variantFields.isEmpty()) {
+            return variantFields;
+        }
+        int[] baseIndices = schema.getDefaultGroupColumnIndices();
+        int columnCount = schema.getColumns().size();
+        Map<Integer, List<String>> baseHints = new LinkedHashMap<>();
+        for (Map.Entry<Integer, List<String>> hint : variantFields.entrySet()) {
+            int column = hint.getKey();
+            if (column < 0 || column >= columnCount) {
+                throw new InvalidColumnProjectionException(
+                        "Variant field hints require a projected VARIANT column: " + column);
+            }
+            if (schema.getColumnGroupOf(column) == null) {
+                baseHints.put(basePosition(baseIndices, column), hint.getValue());
+            }
+        }
+        return baseHints;
     }
 
     /** The schema getter to resolve the base log's physical schema with. */

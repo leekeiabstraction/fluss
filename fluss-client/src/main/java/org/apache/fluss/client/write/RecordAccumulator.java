@@ -43,6 +43,7 @@ import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.row.arrow.ArrowWriterPool;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CopyOnWriteMap;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.MathUtils;
@@ -1344,25 +1345,28 @@ public final class RecordAccumulator {
                 // default-group columns; statistics are collected for those of them that are
                 // configured, keyed by their position in the base row.
                 boolean hasColumnGroups = tableInfo.getSchema().hasColumnGroups();
-                // Variant shredding tracks columns by their position in the table row, which is
-                // not their position in the base row: it is left off for column-group tables.
+                RowType physicalRowType =
+                        hasColumnGroups
+                                ? tableInfo.getSchema().getBaseRowType()
+                                : tableInfo.getRowType();
+                // Variant shredding follows the rows that are written: for a column-group table
+                // the VARIANT columns of the default group, by their position in the base row.
+                // A VARIANT column of a column group is not in these rows and is not shredded.
                 VariantShreddingManager.TableState shreddingState =
-                        hasColumnGroups ? null : variantShreddingManager.forTable(tableInfo);
+                        variantShreddingManager.forTable(tableInfo, physicalRowType);
                 ArrowWriter arrowWriter =
                         shreddingState == null
                                 ? arrowWriterPool.getOrCreateWriter(
                                         tableInfo.getTableId(),
                                         schemaId,
                                         writeLimit,
-                                        hasColumnGroups
-                                                ? tableInfo.getSchema().getBaseRowType()
-                                                : tableInfo.getRowType(),
+                                        physicalRowType,
                                         tableInfo.getTableConfig().getArrowCompressionInfo())
                                 : arrowWriterPool.getOrCreateShreddedWriter(
                                         tableInfo.getTableId(),
                                         schemaId,
                                         writeLimit,
-                                        tableInfo.getRowType(),
+                                        physicalRowType,
                                         tableInfo.getTableConfig().getArrowCompressionInfo(),
                                         shreddingState.schemaForNextBatch());
                 LogRecordBatchStatisticsCollector statisticsCollector = null;

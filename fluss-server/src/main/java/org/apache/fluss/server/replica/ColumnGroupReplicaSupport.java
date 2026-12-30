@@ -250,13 +250,12 @@ public final class ColumnGroupReplicaSupport {
     // ------------------------------------------------------------------------------------------
 
     /**
-     * The Variant field hints to read the base log of a fetch with. They are keyed by the position
-     * of a column in the table row, which for a table with column groups is not its position in the
-     * base row the log is read as: there the hints, which are optional, are left out.
+     * The Variant field hints to read the base log of a fetch with: for a table with column groups
+     * moved to positions in the base row, see {@link ColumnGroupFetchPlan#baseVariantFields}.
      */
     static Map<Integer, List<String>> variantFields(
             ColumnGroupFetchPlan plan, FetchReqInfo fetchReqInfo) {
-        return plan.hasColumnGroups() ? Collections.emptyMap() : fetchReqInfo.getVariantFields();
+        return plan.baseVariantFields(fetchReqInfo.getVariantFields());
     }
 
     /**

@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.types.variant.ShreddingSchema;
 import org.apache.fluss.types.variant.ShreddingSchemaInferrer;
 import org.apache.fluss.types.variant.VariantStatisticsCollector;
@@ -88,6 +89,17 @@ final class VariantShreddingManager {
     /** Returns state shared by this writer's Arrow log batches of the same table and schema. */
     @Nullable
     TableState forTable(TableInfo tableInfo) {
+        return forTable(tableInfo, tableInfo.getRowType());
+    }
+
+    /**
+     * Returns state shared by this writer's Arrow log batches of the same table and schema, for
+     * batches whose rows have {@code physicalRowType}: the row type of the table, or for a table
+     * with column groups (FIP-45) the row type of its base log, which holds only the default-group
+     * columns. VARIANT columns are tracked by their position in these rows.
+     */
+    @Nullable
+    TableState forTable(TableInfo tableInfo, RowType physicalRowType) {
         if (!enabled) {
             return null;
         }
@@ -95,7 +107,7 @@ final class VariantShreddingManager {
                 Tuple2.of(tableInfo.getTableId(), tableInfo.getSchemaId()),
                 ignored -> {
                     List<ColumnState> columns = new ArrayList<>();
-                    List<DataField> fields = tableInfo.getRowType().getFields();
+                    List<DataField> fields = physicalRowType.getFields();
                     for (int i = 0; i < fields.size(); i++) {
                         DataField field = fields.get(i);
                         if (field.getType().getTypeRoot() == DataTypeRoot.VARIANT) {

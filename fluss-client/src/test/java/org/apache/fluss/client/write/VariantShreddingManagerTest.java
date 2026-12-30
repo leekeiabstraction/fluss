@@ -375,6 +375,43 @@ class VariantShreddingManagerTest {
                                                 new ShreddedField("x", DataTypes.STRING())))));
     }
 
+    @Test
+    void testColumnGroupTableTracksBaseRowPositions() {
+        // FIP-45: the rows written to the base log hold only the default-group columns, so the
+        // VARIANT column that is third in the table row is the second one of the rows observed
+        Schema schema =
+                Schema.newBuilder()
+                        .column("geo", DataTypes.STRING())
+                        .columnGroup("geo_group")
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VARIANT())
+                        .column("meta", DataTypes.VARIANT())
+                        .columnGroup("meta_group")
+                        .build();
+        TableState state = manager(4).forTable(tableInfo(1, 1, schema), schema.getBaseRowType());
+        BatchStatistics batch = state.newBatchStatistics();
+        for (int i = 0; i < 4; i++) {
+            batch.observe(GenericRow.of(i, TEXT));
+        }
+        state.merge(batch);
+        Map<String, ShreddingSchema> layouts = state.schemaForNextBatch();
+        // the VARIANT column of the column group is not in the base rows and gets no layout
+        assertThat(layouts).containsOnlyKeys("payload");
+        assertThat(layouts.get("payload").getFields())
+                .extracting(ShreddedField::getFieldName)
+                .containsExactly("x");
+
+        // a table whose only VARIANT column is in a column group has nothing to shred
+        Schema groupOnly =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("meta", DataTypes.VARIANT())
+                        .columnGroup("meta_group")
+                        .build();
+        assertThat(manager(4).forTable(tableInfo(2, 1, groupOnly), groupOnly.getBaseRowType()))
+                .isNull();
+    }
+
     private static <T> void assertInvalid(ConfigOption<T> option, T value) {
         Configuration conf = new Configuration();
         conf.set(option, value);

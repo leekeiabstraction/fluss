@@ -37,7 +37,7 @@ merge-joins base and group rows by offset when it materialises `ScanRecord`s, so
 | Server read/write | `Replica` (gate, group payload, group high watermark, `appendColumnsAsLeader`, group `listOffsets`), `ReplicaManager.appendColumnsToLog`, `ColumnGroupFetchPlan`, `FetchParams`, `LogReadInfo`, `ColumnGroupRpcMessageUtils`, `TabletService.produceLogColumns`, `FileLogProjection.lastProjectedOffset` |
 | Client write | `AppendWriter.appendColumns`, `AppendWriterImpl` (base-only physical row), `ColumnGroupWriter`, `WriterClient`, `RecordAccumulator` (base row type) |
 | Client read | `RetainedRows`, `HeldBatches` and `LogScannerStatus` (rows of the base log and of column groups kept between fetches), `ColumnGroupReadStats` (counters for tests and measurements), `ColumnGroupReadPlan`, `ColumnGroupStitcher`, `CompletedFetch`, `DefaultCompletedFetch`, `RemoteCompletedFetch` and `RemotePendingFetch` (stitching onto remote base segments), `LogFetcher`, `LogRecordReadContext` (physical row type factory) |
-| Tests | Server: `ColumnGroupLogTest` (storage, validation, follower append, truncation, unclean recovery, index-based ranged read, lake start offset, reset rule, drop), `ColumnGroupOffsetCheckpointFileTest`, `ColumnGroupReplicaTest` (leader side: watermark over the ISR and under concurrency, ISR rules, `acks`, checkpoint, common-range responses, base and group batches shipped once to a reader that holds them, base-only, group-only and mixed responses, the plausibility rule for held rows, parked readers, a table without groups), `ColumnGroupRemoteFetchTest` (gated reader on the remote path wakes, one common range across groups, retention passing a parked reader that holds base rows or group rows, a reader below the log storage start of a lake table), `ColumnGroupReplicationTest` (three replicas with real fetcher threads: propagation, failover, failover with a trailing follower watermark, reset through the fetcher, bootstrap; its `TestingReplicaManager` re-implements `becomeLeaderOrFollower`, see the note on the class). `ColumnGroupFilterSegmentsTest` (a simulated reader over eleven combinations of group batch and fetch size gets exactly the matching rows, every batch once, no group batch that is not needed, and holds only base rows that follow one another; several segments with a lagging group: a filtered read stops at the end of the range, the filtered end offset stays in it, a reader moved beyond the watermark by a filtered batch waits and is woken), `ColumnGroupFilterFetchTest` (a record batch filter is decided on the base row, a response that only moves past filtered rows is answered at once, the request fields of readers and followers are kept apart). Client: `RetainedRowsTest` (run for append-only batches and batches with change types, compressed and not: nothing held reads a released response buffer, an open batch is not copied or decoded again when its records are decoded, random batch boundaries against a stand-in server, every drop forgets the rows once, group rows that do not start at the position are not announced, filtered runs with rows of either stream held), `ColumnGroupFilterSegmentsITCase` (own cluster with small segments and no remote log storage: no matching row is skipped while the group lags by segments, sparse matches across segments), `ColumnGroupFilterITCase` (filter with group projections by value, a run of base batches dropped while group rows or base rows are held, base-only projection on the unchanged path), `ColumnGroupITCase` (contract, two groups, partitioned table, a wide group read across many fetches with seeks and a mid-batch start), `ColumnGroupHeldRowsITCase` (50,000-row shadow batches against 64 KB base fetches with every row checked and every batch shipped once, seeks, a wide and a narrow group together, three buckets of a partitioned table with per-bucket contexts and their closing), `ColumnGroupReplicationITCase` (replication factor 3, leader failover, a reader holding group rows across a leader change), `ColumnGroupRemoteLogITCase` (tiering, late enrichment, mixed sourcing). Plus the schema tests from the first POC |
+| Tests | Server: `ColumnGroupLogTest` (storage, validation, follower append, truncation, unclean recovery, index-based ranged read, lake start offset, reset rule, drop), `ColumnGroupOffsetCheckpointFileTest`, `ColumnGroupReplicaTest` (leader side: watermark over the ISR and under concurrency, ISR rules, `acks`, checkpoint, common-range responses, base and group batches shipped once to a reader that holds them, base-only, group-only and mixed responses, the plausibility rule for held rows, parked readers, a table without groups), `ColumnGroupRemoteFetchTest` (gated reader on the remote path wakes, one common range across groups, retention passing a parked reader that holds base rows or group rows, a reader below the log storage start of a lake table), `ColumnGroupReplicationTest` (three replicas with real fetcher threads: propagation, failover, failover with a trailing follower watermark, reset through the fetcher, bootstrap; its `TestingReplicaManager` re-implements `becomeLeaderOrFollower`, see the note on the class). `ColumnGroupFilterSegmentsTest` (a simulated reader over eleven combinations of group batch and fetch size gets exactly the matching rows, every batch once, no group batch that is not needed, and holds only base rows that follow one another; several segments with a lagging group: a filtered read stops at the end of the range, the filtered end offset stays in it, a reader moved beyond the watermark by a filtered batch waits and is woken), `ColumnGroupFilterFetchTest` (a record batch filter is decided on the base row, a response that only moves past filtered rows is answered at once, the request fields of readers and followers are kept apart). Client: `RetainedRowsTest` (run for append-only batches and batches with change types, compressed and not: nothing held reads a released response buffer, an open batch is not copied or decoded again when its records are decoded, random batch boundaries against a stand-in server, every drop forgets the rows once, group rows that do not start at the position are not announced, filtered runs with rows of either stream held), `ColumnGroupFilterSegmentsITCase` (own cluster with small segments and no remote log storage: no matching row is skipped while the group lags by segments, sparse matches across segments), `ColumnGroupFilterITCase` (filter with group projections by value, a run of base batches dropped while group rows or base rows are held, base-only projection on the unchanged path), `ColumnGroupITCase` (contract, two groups, partitioned table, a wide group read across many fetches with seeks and a mid-batch start), `ColumnGroupHeldRowsITCase` (50,000-row shadow batches against 64 KB base fetches with every row checked and every batch shipped once, seeks, a wide and a narrow group together, three buckets of a partitioned table with per-bucket contexts and their closing), `ColumnGroupReplicationITCase` (replication factor 3, leader failover, a reader holding group rows across a leader change), `ColumnGroupRemoteLogITCase` (tiering, late enrichment, mixed sourcing), `ColumnGroupRescaleITCase` (a partitioned table whose bucket count was changed between two partitions: appends and stitched reads on every bucket of either layout, wrong and missing routing bucket counts rejected for `ProduceLogColumns` and for `listOffsets` with a group), `ColumnGroupVariantITCase` (a VARIANT column in the default group and one in a column group, unshredded and with the base one shredded: physical layout of the base batches, stitched reads with column projections and with Variant field projections of both), `ColumnGroupFetchPlanTest` (server: field hints moved to base-row positions), a case in `VariantShreddingManagerTest`. Plus the schema tests from the first POC |
 
 ## Contract implemented
 
@@ -64,6 +64,22 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   keeps rows below the log storage start (nothing reads them: readers and `listOffsets` use
   max(CEW_g, log storage start)).
 - `acks=0` is rejected with `InvalidRequiredAcksException`.
+- Bucket rescaling. `ALTER TABLE ... SET ('bucket.num')` applies to partitions created later; an
+  existing partition keeps its count, so the bucket of an `appendColumns` call always belongs
+  to one fixed layout. `PbProduceLogColumnsReqForBucket` carries `routing_bucket_count = 5`, the
+  count of that layout as the client's metadata has it, and `TabletService.produceLogColumns`
+  checks it per bucket where a base append is checked (`ReplicaManager.validateRoutingBucketCount`):
+  a wrong count, or none once the table's bucket count was changed, is answered with
+  `INVALID_BUCKET_ROUTING` for that bucket and the other buckets of the request are applied.
+  `ColumnGroupWriter` fills the count from the cluster metadata and fetches the metadata first
+  when it has no count for the table or partition. A rejected request is not sent again: a base
+  append that is rejected recomputes the bucket of its rows, but here the caller named the
+  bucket as part of the position of the rows, so the error is surfaced
+  (`InvalidBucketRoutingException`) and the writer fetches the metadata again before its next
+  request for that table or partition. `listOffsets` with a column group is checked by the
+  request-level count of a plain `listOffsets` (the check runs before the group is looked at;
+  there is no client API for it yet), and a reader's fetch carries the count per bucket as for
+  any table.
 - `acks=1` answers after the leader's append. `acks=all` answers once CEW_g has passed the last
   row of the batch (a `DelayedWrite` on the existing purgatory, timing out with
   `REQUEST_TIME_OUT`); this also holds for a duplicate of rows that are appended but not yet
@@ -244,6 +260,24 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
 - `listOffsets(LATEST)` returns the base high watermark for every caller. With `column_group` set
   it returns CEW_g (leader only); `LEADER_END_OFFSET_SNAPSHOT` returns EWM_g.
 
+### VARIANT columns
+
+- A VARIANT column works in the default group and in a column group; the rows are stitched by
+  the same getters as any other type and the values are copied out of the batch.
+- Top-level field projection (`ScanProjection.variantField`, `column:field[::TYPE]`) is done by
+  the reader on the stitched row, for a column of either kind. The field hints the reader sends
+  with a fetch only let the server leave out shredded fields nobody asked for; they name
+  columns by their position in the table row. For a table with column groups the server moves
+  the hints for default-group columns to positions in the base row
+  (`ColumnGroupFetchPlan.baseVariantFields`), like the projection and the filter predicate, and
+  leaves out the hints for columns of a column group. A hint for a column the table does not
+  have is rejected as before.
+- Shredding (`client.writer.variant.shredding.enabled`) applies to the VARIANT columns of the
+  default group: the writer tracks them by their position in the base row
+  (`VariantShreddingManager.forTable(tableInfo, physicalRowType)`) and writes base batches with
+  the inferred layout. Rows of a column group are never shredded: `ColumnGroupWriter` writes
+  plain Arrow batches, and no layout is inferred for a VARIANT column of a column group.
+
 ### Tiering
 
 - Remote tiering and local deletion of base segments do not look at any column group state.
@@ -304,6 +338,11 @@ not fail with `DiskWriteLockedException` on a disk that is more than 85% full.
 - With a filter and the base range in remote storage, the group rows are still sent for one
   common range from the fetch offset (the remote path is unchanged), and the reader's count of
   base rows received does not include rows read from remote segments.
+- Shredding of VARIANT columns that live in a column group, and pruning of anything in a group
+  batch by Variant field hints.
+- `ColumnGroupWriter` does not retry a request rejected with `INVALID_BUCKET_ROUTING`, and its
+  handling of that error (metadata fetched again before the next request) has no test of its
+  own. `listOffsets` with a column group has no client API.
 - Projection of a subset of a group's columns on the server (all group columns are shipped; the
   client selects) and Arrow-batch polling on projections touching groups.
 
@@ -331,11 +370,8 @@ conflicts). What the merge changed in the proof of concept:
   and `ColumnGroupRpcMessageUtils`. `ReplicaManager` still exceeds the limit with the calls
   alone (3082 lines) and has a `FileLength` suppression in `tools/maven/suppressions.xml`.
 - **New upstream features and column groups.**
-  - Variant shredding: the writer does not shred and the server ignores variant field hints
-    for a table with column groups (the hints are keyed by table column index, the base log
-    by position in the base row). Not tested with a variant column.
-  - Bucket rescaling: `ProduceLogColumns` and `listOffsets` with a column group do not carry or
-    check a routing bucket count. Not tested on a rescaled table.
+  - Variant shredding and bucket rescaling: see "VARIANT columns" and "Bucket rescaling" under
+    the contract.
   - Sync index watermark reads apply to primary key tables only and do not meet column groups.
   - Consumer groups and offset resets: the client drops retained rows when a bucket is
     assigned from a committed offset and when an offset reset completes.
