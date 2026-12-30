@@ -466,6 +466,14 @@ failover after the job has checkpointed past it, which would leave a permanent g
 `ProduceLogColumns` honours the table's minimum in-sync replica setting exactly as
 `ProduceLog` does.
 
+**Bucket counts that differ between partitions.** The bucket count of a partitioned table
+can be changed for partitions created afterwards; an existing partition keeps its count. An
+enrichment write is addressed by the position of the base row (partition, bucket, offset)
+and never by hashing a key, so nothing is remapped. `ProduceLogColumns` carries the routing
+bucket count per bucket, and the leader validates it as it does for a base append. A
+rejected request is returned to the caller and not retried: the bucket is part of the row's
+position and must not be recomputed.
+
 **Completeness contract.** Fills are contiguous. An offset that is never written holds
 `CEW_g`, and every reader of `g`, at that offset indefinitely. An enrichment job must
 therefore write a value for every base offset, including a null or sentinel for rows it
@@ -635,6 +643,7 @@ Client:
 | Limit scan | The request carries no projection, so the server returns base batches only and the client decodes them with the base physical schema. The client uses limit scan only when its projection touches no group; otherwise it uses the gated fetch path and stops at the limit. |
 | Arrow batch polling | Not supported for projections that touch a group in the first release; base-only projections are unaffected. |
 | Seek by offset or timestamp | Unchanged: both resolve against the base log. |
+| `VARIANT` columns | Allowed in the default group and in appended groups. A `VARIANT` column of the default group is shredded on write as on a plain table, with the writer's shredding state and the reader's field hints translated to positions in the base row. A `VARIANT` column of an appended group is stored unshredded in the first release: the enrichment writer does not shred, hints for it are dropped on the server, and a field projection on it is evaluated by the client. Shredding of group columns is a follow-up; it is a per-batch physical layout and does not interact with stitching, which works on decoded rows. |
 
 **Why client stitch rather than a server splice.** Anton's suggestion was to keep base
 column buffers as zero-copy slices and have the server splice the enrichment buffers into
@@ -1541,6 +1550,43 @@ batch that passed (see *Other read paths*). Both are shown.
   four-bucket read measured 3% lower in a single run in which the plain table moved by a
   similar amount; it was not repeated.
 
+**11. After the merge with current main.** Results 1 to 10 were measured on the POC's
+original base. The set was repeated after the merge with main at `438f3679b`, on the same
+machine with the same protocol. Upstream changed in between, so the plain tables moved as
+well; ratios are the comparison.
+
+| Case | Before the merge | After |
+|---|---|---|
+| Wide group, 1 MB, projected / unprojected (CG / B) | 0.80 / 0.92 | 0.78 / 0.90 |
+| Wide group, 8 MB, projected / unprojected | 0.88 / 1.01 | 0.88 / 1.01 |
+| Base-only read (CG / A) | 1.00 | 1.00 |
+| Wide base, 1,000-row shadow batches, projected / unprojected | 0.96 / 0.92 | 0.94 / 0.94 |
+| Wide base, 150,000-row shadow batches | 1.00 / 0.94 | 0.98 / 0.96 |
+| Four buckets, projected / unprojected | 0.84 to 0.88 / 0.96 to 0.99 | 0.87 to 0.88 / 0.97 to 1.00 |
+| Filter, one range, 1,000-row shadow batches | 0.93 to 0.95 | 0.93 to 0.95 |
+| Filter, 60 ranges / 600 ranges | 0.94 / 1.02 to 1.05 | 0.92 / 1.04 |
+| Storage, wide base (CG / B, CG / (A + B)) | 0.9996 / 0.510 | 0.9996 / 0.510 |
+| `appendColumns`, 1 / 1000 rows per call (rows/s) | 16,575 / 6,899,450 | 16,757 / 6,995,487 |
+| Gated reader, idle fetch requests/s | 4 | 4 |
+
+- Rows and bytes shipped per row used, the number of fetch requests, the bytes of the base
+  log, shadow bytes per row and the client's held memory are unchanged.
+- The wide-group ratios at 1 MB fell by 0.02 because the plain table became about 2% faster;
+  CG moved by less than 1%.
+- On a wide base, projected stitched reads became 2% to 3% slower in absolute terms while
+  the plain table lost 0.6%. This is outside the run-to-run spread and was not explained.
+- One measurement is unstable. A stitched read of the wide base, in a JVM that has first
+  scanned base-only projections, came out at 0.88 of B in three launches and 0.98 in a
+  fourth (poll CPU 240 against 205 ns per row), where a single launch before the merge gave
+  0.94. Other launch orders give 0.94. The cause was not found, and it is not known whether
+  it predates the merge. A single-launch ratio for a stitched read can therefore be off by
+  about 0.1.
+- Base append throughput cannot be distinguished between CG and A in either tree (the
+  spreads overlap completely).
+- A plain-table reader at the high watermark is now woken about 6 ms after an append; before
+  the merge it took 380 ms. A group reader is woken 0.6 ms after the enrichment write is
+  acknowledged, as before.
+
 **Not measured.** Filter pushdown at other fetch sizes, with more than one bucket or on other schemas; remote and tiered reads; revision 1 for comparison; response size and
 client memory with many groups projected; more than two groups projected together; follower
 fetch cost under enrichment load; concurrent base writes during reads; more than one
@@ -1632,8 +1678,8 @@ the Flink connector pages.
 
 Branch `fip45-v2-shadow-log` at https://github.com/leekeiabstraction/fluss. It was built on
 upstream main at `da69aee23` and has since been merged with main at `438f3679b`. The tests
-below were run again after the merge; the measurements in *Performance* were taken before
-it and have not been repeated.
+below were run again after the merge, and so were the measurements (see *Performance*,
+result 11).
 
 The POC was reviewed and tested after each change; the significant findings are listed
 below.
@@ -1650,9 +1696,11 @@ below.
 | ISR | Expansion requires group catch-up; time-based shrink on stuck shadow replication; immediate shrink below `CEW_g`; enrichment-job lag alone never shrinks the ISR | in `ColumnGroupReplicaTest` |
 | Durability and failover | Shadow high-watermark checkpoint, written after the base checkpoint and treated as empty when unreadable; nothing seeded from the local end offset on promotion; demoted replica drops its uncommitted shadow tail; failover while a follower's watermark trails | `ColumnGroupReplicationTest`, `ColumnGroupReplicationITCase` (3, replication factor 3, stops the leader tablet server) |
 | Decoupled tiering | Base tiers and frees local disk with zero enrichment; `appendColumns` succeeds for offsets whose base rows are remote only; read with remote base and inline group rows | `ColumnGroupRemoteLogITCase` (1), `ColumnGroupRemoteFetchTest` |
+| Bucket counts per partition | Routing bucket count on `ProduceLogColumns`, validated by the leader; writes and stitched reads on partitions with 2 and 4 buckets of one table | `ColumnGroupRescaleITCase` (3) |
+| `VARIANT` columns | Unshredded in the default group and in an appended group, with column and field projections; shredded in the default group with hints translated to base-row positions | `ColumnGroupVariantITCase` (2), `ColumnGroupFetchPlanTest` (3) |
 | End to end | Partitioned table at replication factor 3; two groups read alone and together with one lagging; wide group read across many fetches with seeks | `ColumnGroupITCase` |
 
-Test results: 80 column-group tests in the server module and 67 in the
+Test results: 83 column-group tests in the server module and 72 in the
 client module pass, as do the existing suites around the changed code (`ReplicaManagerTest`,
 `AdjustIsrTest`, `LogTabletTest`, `LocalLogTest`, `RemoteLogManagerTest`, `RemoteLogITCase`,
 `ReplicaFetcherITCase`, the scanner suites and others).
@@ -1669,10 +1717,11 @@ The merge changed the POC in these ways:
   dropped in favour of it.
 - The POC's API key, error codes and protobuf field numbers were moved behind the ones
   upstream has taken since.
-- Variant shredding is switched off for tables with column groups, because its field hints
-  are keyed by table column position and the base log by base-row position.
-- `ProduceLogColumns` and `listOffsets` with a group do not carry the routing bucket count
-  that upstream added for bucket rescaling.
+- Variant shredding and field hints, which upstream added, are keyed by column position;
+  the POC translates them to base-row positions for default-group columns (see *Other read
+  paths*).
+- `ProduceLogColumns` carries the routing bucket count that upstream added for partitions
+  with different bucket counts.
 - `ReplicaManager` exceeds the 3000-line file limit with the POC's hooks and has a
   checkstyle suppression in the POC.
 
@@ -1744,8 +1793,9 @@ The merge changed the POC in these ways:
 - The failover windows that need leader epochs (see *Replication and durability*) are
   described and partly tested, not closed. The state in which a second failover loses served
   rows is not produced by any test.
-- Not covered by a test: column groups together with variant columns, rescaled buckets or
-  consumer-group offset resets; flush failure isolation, an old server ignoring the held offsets,
+- Not covered by a test: the server pruning shredded children on a table with column
+  groups (a client cannot observe it); the writer's metadata refresh after a rejected
+  routing count; column groups with consumer-group offset resets; flush failure isolation, an old server ignoring the held offsets,
   a filter over more than 16 fully filtered segments, a filter with base rows in remote
   storage.
 
