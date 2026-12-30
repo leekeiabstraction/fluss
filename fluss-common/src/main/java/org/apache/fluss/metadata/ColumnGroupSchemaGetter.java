@@ -96,6 +96,12 @@ public final class ColumnGroupSchemaGetter implements SchemaGetter {
     }
 
     @Override
+    public SchemaInfo refreshLatestSchemaInfo() {
+        SchemaInfo latest = delegate.refreshLatestSchemaInfo();
+        return new SchemaInfo(mapper.apply(latest.getSchema()), latest.getSchemaId());
+    }
+
+    @Override
     public void release() {
         // the delegate is owned by its creator
         cache.clear();
