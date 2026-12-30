@@ -1630,8 +1630,10 @@ the Flink connector pages.
 
 ## POC status
 
-Branch `fip45-v2-shadow-log` at https://github.com/leekeiabstraction/fluss, based on upstream
-main at `da69aee23`.
+Branch `fip45-v2-shadow-log` at https://github.com/leekeiabstraction/fluss. It was built on
+upstream main at `da69aee23` and has since been merged with main at `438f3679b`. The tests
+below were run again after the merge; the measurements in *Performance* were taken before
+it and have not been repeated.
 
 The POC was reviewed and tested after each change; the significant findings are listed
 below.
@@ -1653,16 +1655,26 @@ below.
 Test results: 80 column-group tests in the server module and 67 in the
 client module pass, as do the existing suites around the changed code (`ReplicaManagerTest`,
 `AdjustIsrTest`, `LogTabletTest`, `LocalLogTest`, `RemoteLogManagerTest`, `RemoteLogITCase`,
-`ReplicaFetcherITCase`, the scanner suites and others). Three existing upstream test issues were observed, none caused by the POC:
+`ReplicaFetcherITCase`, the scanner suites and others).
 
-- `RemoteLogDownloaderTest.testPrefetchNum` fails intermittently when run with the other
-  client suites and not at all in isolation, on either tree; the POC does not touch
-  that code.
-- `FlussTableITCase.testAppendAndPoll` can hang when it runs after
-  `testAppendWhileTableMaybeNotReady` in one JVM: the client writes to a bucket of the
-  dropped table and retries for ever. It hangs equally on unmodified upstream.
-- Two storage-size gauge tests in `ReplicaTest` fail when that class shares a JVM with
-  `RemoteLogManagerTest`; this reproduces on unmodified upstream at `da69aee23`.
+Three test issues seen on the original base, none caused by the POC, did not occur after
+the merge with current main: an intermittent failure of
+`RemoteLogDownloaderTest.testPrefetchNum`, a hang of `FlussTableITCase.testAppendAndPoll`
+after `testAppendWhileTableMaybeNotReady`, and two storage-size gauge tests in `ReplicaTest`
+failing when sharing a JVM with `RemoteLogManagerTest`.
+
+The merge changed the POC in these ways:
+
+- Upstream now bounds the filtered scan in `LocalLog.read` itself; the POC's own bound was
+  dropped in favour of it.
+- The POC's API key, error codes and protobuf field numbers were moved behind the ones
+  upstream has taken since.
+- Variant shredding is switched off for tables with column groups, because its field hints
+  are keyed by table column position and the base log by base-row position.
+- `ProduceLogColumns` and `listOffsets` with a group do not carry the routing bucket count
+  that upstream added for bucket rescaling.
+- `ReplicaManager` exceeds the 3000-line file limit with the POC's hooks and has a
+  checkstyle suppression in the POC.
 
 **Found while building and reviewing it**
 
@@ -1690,9 +1702,8 @@ client module pass, as do the existing suites around the changed code (`ReplicaM
   into the next segment, and a reader whose group lagged by more than a segment skipped
   rows that were never evaluated. The loop is existing code that the base log rarely
   reaches, because its bound is the high watermark; a bound far below the log end made it
-  routine. The scan now stops at the bound for every read, and the client refuses a
-  response that would move it across such a gap. With that fix reverted, all three server
-  tests written for it fail, and the end-to-end test fails on the client's check.
+  routine. Upstream main has since bounded this scan, and the POC uses that; the client
+  also refuses a response that would move it across such a gap.
 - With a filter, the group was read for the whole offset range of a response, and that read
   set the end of the range. A selective filter received five group rows per row returned,
   and a long filtered run took many requests to cross. The server now reads the base log
@@ -1733,7 +1744,8 @@ client module pass, as do the existing suites around the changed code (`ReplicaM
 - The failover windows that need leader epochs (see *Replication and durability*) are
   described and partly tested, not closed. The state in which a second failover loses served
   rows is not produced by any test.
-- Not covered by a test: flush failure isolation, an old server ignoring the held offsets,
+- Not covered by a test: column groups together with variant columns, rescaled buckets or
+  consumer-group offset resets; flush failure isolation, an old server ignoring the held offsets,
   a filter over more than 16 fully filtered segments, a filter with base rows in remote
   storage.
 
