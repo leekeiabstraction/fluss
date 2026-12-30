@@ -21,9 +21,11 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /** Defines the interface to be used to access a tablet server that is a leader. */
 interface LeaderEndpoint {
@@ -54,7 +56,22 @@ interface LeaderEndpoint {
      * @param replicas A map of table replicas to their respective bucket fetch state.
      * @return fetchLogContext.
      */
-    Optional<FetchLogContext> buildFetchLogContext(Map<TableBucket, BucketFetchStatus> replicas);
+    default Optional<FetchLogContext> buildFetchLogContext(
+            Map<TableBucket, BucketFetchStatus> replicas) {
+        return buildFetchLogContext(replicas, tableBucket -> Collections.emptyMap());
+    }
+
+    /**
+     * Builds a fetch request, given a bucket map and the follower's column-group cursors (FIP-45).
+     *
+     * @param replicas A map of table replicas to their respective bucket fetch state.
+     * @param columnGroupFetchOffsets answers, for a bucket, the follower's local log end offset of
+     *     each column group declared on its table (empty for tables without column groups).
+     * @return fetchLogContext.
+     */
+    Optional<FetchLogContext> buildFetchLogContext(
+            Map<TableBucket, BucketFetchStatus> replicas,
+            Function<TableBucket, Map<String, Long>> columnGroupFetchOffsets);
 
     /** Closes access to fetch from leader. */
     void close();

@@ -262,8 +262,9 @@ message PbProduceLogColumnsRespForBucket {
   optional int64 log_end_offset = 5;
   // the column group's high watermark (committed enrichment watermark) after the append.
   optional int64 high_watermark = 6;
-  // set on INVALID_COLUMN_GROUP_OFFSET: the offset the server expected, so the client can
-  // re-slice a batch that straddles the group's log end offset after a replay.
+  // set on INVALID_COLUMN_GROUP_OFFSET and COLUMN_GROUP_SOURCE_OFFSET_TRUNCATED: the offset the
+  // server expects next for the group, so the client can re-slice a batch that straddles the
+  // group's log end offset after a replay, or skip rows whose base rows retention removed.
   optional int64 expected_source_offset = 7;
 }
 
@@ -960,15 +961,38 @@ message PbFetchLogReqForBucket {
   // TODO leader epoch
   required int64 fetch_offset = 3;
   required int32 max_fetch_bytes = 4;
-  // Follower-only (FIP-45): the follower's log end offset per column group, so the leader can
-  // ship the column-group records the follower is missing. Absent for client fetches.
+  // Follower-only (FIP-45): the follower's log end offset per column group declared on the table,
+  // so the leader can ship the column-group records the follower is missing and compute the
+  // column-group high watermark. An in-sync follower that sends no cursor for a group counts as
+  // holding nothing of it (offset 0). Ignored on a client fetch.
   repeated PbColumnGroupFetch column_group_fetches = 5;
+  // Client-only (FIP-45): set by a reader whose projection touches column groups and that still
+  // holds base rows it received earlier but could not emit yet for lack of column-group rows. It
+  // holds every base row in [fetch_offset, base_held_end_offset). The server then returns
+  // column-group rows from fetch_offset and base records only from base_held_end_offset, so that a
+  // base batch is shipped once. Absent when the reader holds nothing.
+  optional int64 base_held_end_offset = 6;
+  // Client-only (FIP-45): per column group the projection touches and of which the reader still
+  // holds rows it received earlier but could not emit yet (the unread rest of a group batch): it
+  // holds every row of the group in [fetch_offset, held_end_offset). The server then returns
+  // that group's records only from held_end_offset, so that a group batch is shipped once. No
+  // entry for a group the reader holds nothing of: its records are sent from fetch_offset. This
+  // is a hint that can at worst cause records to be sent again; it never feeds a watermark.
+  // Ignored on a follower fetch.
+  repeated PbColumnGroupHeld column_groups_held = 7;
 }
 
 // FIP-45: per column-group fetch cursor advertised by a follower.
 message PbColumnGroupFetch {
   required string group_name = 1;
   required int64 fetch_offset = 2;
+}
+
+// FIP-45: the column-group rows a reader holds from its fetch offset on (see
+// PbFetchLogReqForBucket.column_groups_held).
+message PbColumnGroupHeld {
+  required string group_name = 1;
+  required int64 held_end_offset = 2;
 }
 
 message PbFetchLogRespForTable {
@@ -1002,6 +1026,13 @@ message PbColumnGroupRecords {
   // The committed enrichment watermark (column-group high watermark) of the group.
   required int64 high_watermark = 2;
   optional bytes records = 3;
+  // Set on responses to followers: the first offset the leader's column-group log holds. A
+  // follower whose cursor is below it moves its own column-group log forward to this offset
+  // (the base rows below it were removed by retention, so they are trivially complete).
+  optional int64 log_start_offset = 4;
+  // Set on responses to followers: the leader's column-group log end offset (enrichment
+  // watermark). A follower whose own column-group log ends beyond it truncates down to it.
+  optional int64 log_end_offset = 5;
 }
 
 message PbPutKvReqForBucket {

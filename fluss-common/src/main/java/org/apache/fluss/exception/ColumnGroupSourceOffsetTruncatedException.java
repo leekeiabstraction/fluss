@@ -21,23 +21,41 @@ import org.apache.fluss.annotation.PublicEvolving;
 
 /**
  * Thrown when an {@code appendColumns} write targets a source offset that has already fallen below
- * the bucket's local log start — the base record has aged out under retention and the row can no
- * longer be enriched. This is terminal for that offset; the client should record the loss and
- * advance, not retry.
+ * the bucket's log start offset (gone from local and remote storage) — the base record has aged out
+ * under retention and the row can no longer be enriched. This is terminal for that offset; the
+ * client should record the loss and advance, not retry.
  *
  * @since 0.10
  */
 @PublicEvolving
 public class ColumnGroupSourceOffsetTruncatedException extends ApiException {
+    private static final long serialVersionUID = 1L;
+
+    /** The source offset the server expects next for the group, or -1 when unknown. */
+    private final long expectedSourceOffset;
+
+    public ColumnGroupSourceOffsetTruncatedException(String message, long expectedSourceOffset) {
+        super(message);
+        this.expectedSourceOffset = expectedSourceOffset;
+    }
+
     public ColumnGroupSourceOffsetTruncatedException(String message, Throwable cause) {
         super(message, cause);
+        this.expectedSourceOffset = -1L;
     }
 
     public ColumnGroupSourceOffsetTruncatedException(String message) {
         super(message);
+        this.expectedSourceOffset = -1L;
     }
 
     public ColumnGroupSourceOffsetTruncatedException(Throwable cause) {
         super(cause);
+        this.expectedSourceOffset = -1L;
+    }
+
+    /** The first offset the column group can still be written at, or -1 when unknown. */
+    public long getExpectedSourceOffset() {
+        return expectedSourceOffset;
     }
 }

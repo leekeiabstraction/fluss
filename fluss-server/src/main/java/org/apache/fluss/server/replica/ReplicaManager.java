@@ -22,6 +22,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
+import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
@@ -57,6 +58,7 @@ import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.RpcClient;
+import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LimitScanResultForBucket;
 import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
@@ -95,6 +97,8 @@ import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.DefaultSnapshotContext;
 import org.apache.fluss.server.log.ColumnGroupFetchPlan;
+import org.apache.fluss.server.log.ColumnGroupLog;
+import org.apache.fluss.server.log.ColumnGroupReads;
 import org.apache.fluss.server.log.FetchDataInfo;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.ListOffsetsParam;
@@ -103,6 +107,7 @@ import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.log.checkpoint.ColumnGroupOffsetCheckpointFile;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.metadata.ClusterMetadata;
@@ -177,6 +182,10 @@ public class ReplicaManager implements ServerReconfigurable {
 
     public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME = "high-watermark-checkpoint";
 
+    /** FIP-45: checkpoint of the column-group high watermarks, one file per data directory. */
+    public static final String COLUMN_GROUP_HIGH_WATERMARK_CHECKPOINT_FILE_NAME =
+            "column-group-high-watermark-checkpoint";
+
     /**
      * The first PUT_KV API version whose clients understand the {@link
      * Errors#STORAGE_BACKPRESSURE_EXCEPTION} error code (72). Rejections for older versions are
@@ -193,6 +202,7 @@ public class ReplicaManager implements ServerReconfigurable {
     protected final int serverId;
     private final AtomicBoolean highWatermarkCheckPointThreadStarted = new AtomicBoolean(false);
     private final Map<File, OffsetCheckpointFile> highWatermarkCheckpoints;
+    private final Map<File, ColumnGroupOffsetCheckpointFile> columnGroupHighWatermarkCheckpoints;
     private final LocalDiskManager localDiskManager;
 
     @GuardedBy("replicaStateChangeLock")
@@ -332,6 +342,13 @@ public class ReplicaManager implements ServerReconfigurable {
                     dataDir,
                     new OffsetCheckpointFile(
                             new File(dataDir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME)));
+        }
+        this.columnGroupHighWatermarkCheckpoints = new HashMap<>();
+        for (File dataDir : localDiskManager.dataDirs()) {
+            columnGroupHighWatermarkCheckpoints.put(
+                    dataDir,
+                    new ColumnGroupOffsetCheckpointFile(
+                            new File(dataDir, COLUMN_GROUP_HIGH_WATERMARK_CHECKPOINT_FILE_NAME)));
         }
         this.delayedWriteManager =
                 new DelayedOperationManager<>(
@@ -695,9 +712,10 @@ public class ReplicaManager implements ServerReconfigurable {
     /**
      * Appends the rows of one column group to the leader replicas of the given buckets (FIP-45).
      *
-     * <p>TODO (WP2/WP7): acks are not honoured yet; the response is sent once the leader has
-     * appended locally. With {@code acks=all} the response should wait until the group's high
-     * watermark covers the appended rows, like {@link #appendRecordsToLog} does for base rows.
+     * <p>With {@code acks=all} (-1) the response is held, through the same delayed-write machinery
+     * as {@link #appendRecordsToLog}, until the column group's high watermark (the committed
+     * enrichment watermark) has passed the last row of the request, or the request times out. With
+     * {@code acks=1} the response is sent after the local append. {@code acks=0} is rejected.
      */
     public void appendColumnsToLog(
             int timeoutMs,
@@ -705,23 +723,36 @@ public class ReplicaManager implements ServerReconfigurable {
             String columnGroup,
             Map<TableBucket, ColumnGroupWriteData> entriesPerBucket,
             Consumer<List<ProduceLogColumnsResultForBucket>> responseCallback) {
-        if (isRequiredAcksInvalid(requiredAcks)) {
-            throw new InvalidRequiredAcksException("Invalid required acks: " + requiredAcks);
+        // acks=0 is not offered for column appends: the writer needs the response to learn the
+        // group's log end offset (or the offset the group expects on an error)
+        if (isRequiredAcksInvalid(requiredAcks) || requiredAcks == 0) {
+            throw new InvalidRequiredAcksException(
+                    "Invalid required acks for a column group append: " + requiredAcks);
         }
         localDiskManager.ensureWritable();
-        List<ProduceLogColumnsResultForBucket> results = new ArrayList<>();
+        Map<TableBucket, ProduceLogColumnsResultForBucket> results = new HashMap<>();
         for (Map.Entry<TableBucket, ColumnGroupWriteData> entry : entriesPerBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             ColumnGroupWriteData writeData = entry.getValue();
             try {
                 Replica replica = getReplicaOrException(tb);
-                results.add(
+                results.put(
+                        tb,
                         replica.appendColumnsAsLeader(
                                 columnGroup,
                                 writeData.getRecords(),
-                                writeData.getFirstSourceOffset()));
+                                writeData.getFirstSourceOffset(),
+                                requiredAcks));
+                // new column-group rows: wake the follower fetches parked on this bucket
+                completeDelayedOperations(tb);
             } catch (InvalidColumnGroupOffsetException e) {
-                results.add(
+                results.put(
+                        tb,
+                        new ProduceLogColumnsResultForBucket(
+                                tb, ApiError.fromThrowable(e), e.getExpectedSourceOffset()));
+            } catch (ColumnGroupSourceOffsetTruncatedException e) {
+                results.put(
+                        tb,
                         new ProduceLogColumnsResultForBucket(
                                 tb, ApiError.fromThrowable(e), e.getExpectedSourceOffset()));
             } catch (Exception e) {
@@ -729,10 +760,61 @@ public class ReplicaManager implements ServerReconfigurable {
                     LOG.error(
                             "Error appending column group '{}' on replica {}", columnGroup, tb, e);
                 }
-                results.add(new ProduceLogColumnsResultForBucket(tb, ApiError.fromThrowable(e)));
+                results.put(
+                        tb, new ProduceLogColumnsResultForBucket(tb, ApiError.fromThrowable(e)));
             }
         }
-        responseCallback.accept(results);
+
+        if (!delayedWriteRequired(requiredAcks, entriesPerBucket.size(), results)) {
+            responseCallback.accept(new ArrayList<>(results.values()));
+            return;
+        }
+        Map<TableBucket, DelayedWrite.DelayedBucketStatus<ProduceLogColumnsResultForBucket>>
+                bucketStatusMap = new HashMap<>();
+        results.forEach(
+                (tb, result) ->
+                        bucketStatusMap.put(
+                                tb,
+                                new DelayedWrite.DelayedBucketStatus<>(
+                                        result.getWriteLogEndOffset(), result)));
+        DelayedWrite<ProduceLogColumnsResultForBucket> delayedWrite =
+                new DelayedWrite<>(
+                        timeoutMs,
+                        new DelayedWrite.DelayedWriteMetadata<>(
+                                requiredAcks, bucketStatusMap, columnGroup),
+                        this,
+                        delayedResults ->
+                                responseCallback.accept(
+                                        withCurrentColumnGroupHighWatermarks(
+                                                columnGroup, delayedResults)),
+                        serverMetricGroup);
+        delayedWriteManager.tryCompleteElseWatch(
+                delayedWrite,
+                bucketStatusMap.keySet().stream()
+                        .map(DelayedTableBucketKey::new)
+                        .collect(Collectors.toList()));
+    }
+
+    /** Refreshes the group high watermark reported by the successful results of a delayed write. */
+    private List<ProduceLogColumnsResultForBucket> withCurrentColumnGroupHighWatermarks(
+            String columnGroup, List<ProduceLogColumnsResultForBucket> results) {
+        List<ProduceLogColumnsResultForBucket> refreshed = new ArrayList<>(results.size());
+        for (ProduceLogColumnsResultForBucket result : results) {
+            ProduceLogColumnsResultForBucket current = result;
+            if (result.succeeded()) {
+                try {
+                    current =
+                            result.withHighWatermark(
+                                    getReplicaOrException(result.getTableBucket())
+                                            .getLogTablet()
+                                            .getColumnGroupHighWatermark(columnGroup));
+                } catch (Exception e) {
+                    // the replica moved away meanwhile: keep the value known at append time
+                }
+            }
+            refreshed.add(current);
+        }
+        return refreshed;
     }
 
     /**
@@ -1359,6 +1441,9 @@ public class ReplicaManager implements ServerReconfigurable {
                             notifyRemoteLogOffsetsData.getRemoteLogEndOffset());
                     responseCallback.accept(new NotifyRemoteLogOffsetsResponse());
                 });
+        // FIP-45: the log storage start offset may have moved, and with it what readers of
+        // column groups may read (offsets below it count as enriched): check the parked fetches
+        completeDelayedOperations(notifyRemoteLogOffsetsData.getTableBucket());
     }
 
     public void notifyKvSnapshotOffset(
@@ -1811,12 +1896,23 @@ public class ReplicaManager implements ServerReconfigurable {
                         columnGroupPlan.baseProjection(fetchReqInfo.getProjectFields()),
                         projectionsCache);
                 fetchParams.setCurrentColumnGroups(columnGroupPlan.touchedGroups());
+                fetchReqInfo.setTouchedColumnGroups(columnGroupPlan.touchedGroups());
+                fetchParams.setCurrentBaseHeldEndOffset(
+                        isFromFollower ? -1L : fetchReqInfo.getBaseHeldEndOffset());
+                fetchParams.setCurrentColumnGroupHeldEndOffsets(
+                        isFromFollower
+                                ? Collections.emptyMap()
+                                : fetchReqInfo.getColumnGroupHeldEndOffsets());
+                fetchParams.setCurrentColumnGroupFetchOffsets(
+                        isFromFollower
+                                ? fetchReqInfo.getColumnGroupFetchOffsets()
+                                : Collections.emptyMap());
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.
                 if (fetchParams.isRemoteFirstClientFetch()) {
                     FetchLogResultForBucket remoteFirstFetchResult =
-                            tryFetchRemoteFirst(replica, fetchOffset);
+                            tryFetchRemoteFirst(replica, fetchOffset, fetchParams);
                     if (remoteFirstFetchResult != null) {
                         logReadResult.put(
                                 tb,
@@ -1850,8 +1946,14 @@ public class ReplicaManager implements ServerReconfigurable {
                             new FetchLogResultForBucket(
                                     tb, fetchedData.getRecords(), readInfo.getHighWatermark());
                 }
+                // what goes out for the bucket: the base records and, for a table with column
+                // groups (FIP-45), the records of the groups that are sent with them
+                long bytesOut = recordBatchSize;
                 if (!readInfo.getColumnGroups().isEmpty()) {
                     fetchLogResult = fetchLogResult.withColumnGroups(readInfo.getColumnGroups());
+                    for (ColumnGroupFetchResult group : readInfo.getColumnGroups().values()) {
+                        bytesOut += group.getRecords().sizeInBytes();
+                    }
                 }
                 logReadResult.put(
                         tb,
@@ -1859,10 +1961,10 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 // update metrics
                 if (isFromFollower) {
-                    serverMetricGroup.replicationBytesOut().inc(recordBatchSize);
+                    serverMetricGroup.replicationBytesOut().inc(bytesOut);
                 } else {
-                    tableMetrics.incLogBytesOut(recordBatchSize);
-                    userMetrics.incBytesOut(userContext, replica.getTablePath(), recordBatchSize);
+                    tableMetrics.incLogBytesOut(bytesOut);
+                    userMetrics.incBytesOut(userContext, replica.getTablePath(), bytesOut);
                 }
             } catch (Exception e) {
                 if (isUnexpectedException(e)) {
@@ -1877,7 +1979,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 FetchLogResultForBucket result;
                 if (replica != null && e instanceof LogOffsetOutOfRangeException) {
-                    result = handleFetchOutOfRangeException(replica, fetchOffset, e);
+                    result = handleFetchOutOfRangeException(replica, fetchOffset, fetchParams, e);
                 } else {
                     result = new FetchLogResultForBucket(tb, ApiError.fromThrowable(e));
                 }
@@ -1889,7 +1991,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(
-            Replica replica, long fetchOffset) {
+            Replica replica, long fetchOffset, FetchParams fetchParams) {
         if (!replica.isLeader()) {
             throw new NotLeaderOrFollowerException(
                     String.format(
@@ -1910,8 +2012,12 @@ public class ReplicaManager implements ServerReconfigurable {
             RemoteLogFetchInfo remoteLogFetchInfo =
                     fetchLogFromRemote(replica, normalizedFetchOffset);
             if (remoteLogFetchInfo != null) {
-                return new FetchLogResultForBucket(
-                        tb, remoteLogFetchInfo, replica.getLogHighWatermark());
+                return withColumnGroupsForRemoteFetch(
+                        replica,
+                        fetchParams,
+                        normalizedFetchOffset,
+                        new FetchLogResultForBucket(
+                                tb, remoteLogFetchInfo, replica.getLogHighWatermark()));
             }
             // Remote log is expected to cover the offset, but segments/manifest may not be ready
             // yet.
@@ -1928,8 +2034,45 @@ public class ReplicaManager implements ServerReconfigurable {
         }
     }
 
+    /**
+     * FIP-45, mixed sourcing: a client fetch that touches column groups and whose base range is in
+     * remote storage. The base rows are read by the client from the remote segment, the rows of the
+     * touched groups (which are only held locally) ride inline in the response, for the offsets
+     * from {@code fetchOffset} up to the smallest committed enrichment watermark and within the
+     * fetch size. The client stitches them and stops where the inline group rows end. At or beyond
+     * the watermark the fetch is gated: an empty response, no remote segment.
+     */
+    private FetchLogResultForBucket withColumnGroupsForRemoteFetch(
+            Replica replica,
+            FetchParams fetchParams,
+            long fetchOffset,
+            FetchLogResultForBucket remoteResult)
+            throws IOException {
+        List<String> touchedGroups = fetchParams.currentColumnGroups();
+        if (touchedGroups.isEmpty() || fetchParams.isFromFollower()) {
+            return remoteResult;
+        }
+        LogTablet logTablet = replica.getLogTablet();
+        // one common offset range for the touched groups, like for a local base read
+        Map<String, ColumnGroupFetchResult> groupResults =
+                ColumnGroupReads.readForRemoteBase(
+                        logTablet, touchedGroups, fetchOffset, fetchParams.maxFetchBytes());
+        boolean gated = false;
+        for (ColumnGroupFetchResult groupResult : groupResults.values()) {
+            gated |= groupResult.getRecords().sizeInBytes() == 0;
+        }
+        FetchLogResultForBucket result =
+                gated
+                        ? new FetchLogResultForBucket(
+                                replica.getTableBucket(),
+                                MemoryLogRecords.EMPTY,
+                                remoteResult.getHighWatermark())
+                        : remoteResult;
+        return result.withColumnGroups(groupResults);
+    }
+
     private FetchLogResultForBucket handleFetchOutOfRangeException(
-            Replica replica, long fetchOffset, Exception e) {
+            Replica replica, long fetchOffset, FetchParams fetchParams, Exception e) {
         TableBucket tb = replica.getTableBucket();
         if (fetchOffset == FetchParams.FETCH_FROM_EARLIEST_OFFSET) {
             fetchOffset = replica.getLogStartOffset();
@@ -1950,8 +2093,12 @@ public class ReplicaManager implements ServerReconfigurable {
             try {
                 RemoteLogFetchInfo remoteLogFetchInfo = fetchLogFromRemote(replica, fetchOffset);
                 if (remoteLogFetchInfo != null) {
-                    return new FetchLogResultForBucket(
-                            tb, remoteLogFetchInfo, replica.getLogHighWatermark());
+                    return withColumnGroupsForRemoteFetch(
+                            replica,
+                            fetchParams,
+                            fetchOffset,
+                            new FetchLogResultForBucket(
+                                    tb, remoteLogFetchInfo, replica.getLogHighWatermark()));
                 }
             } catch (Exception ex) {
                 return new FetchLogResultForBucket(tb, ApiError.fromThrowable(ex));
@@ -2044,11 +2191,25 @@ public class ReplicaManager implements ServerReconfigurable {
         }
 
         Map<File, Map<TableBucket, Long>> highWatermarksByDir = new HashMap<>();
+        Map<File, Map<TableBucket, Map<String, Long>>> columnGroupHighWatermarksByDir =
+                new HashMap<>();
         for (Replica replica : onlineReplicasList) {
             LogTablet logTablet = replica.getLogTablet();
             highWatermarksByDir
                     .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
                     .put(logTablet.getTableBucket(), logTablet.getHighWatermark());
+            // FIP-45: the column-group high watermarks are checkpointed alongside.
+            Map<String, ColumnGroupLog> columnGroupLogs = logTablet.getColumnGroupLogs();
+            if (!columnGroupLogs.isEmpty()) {
+                Map<String, Long> groupHighWatermarks = new HashMap<>();
+                for (ColumnGroupLog columnGroupLog : columnGroupLogs.values()) {
+                    groupHighWatermarks.put(
+                            columnGroupLog.getGroupName(), columnGroupLog.highWatermark());
+                }
+                columnGroupHighWatermarksByDir
+                        .computeIfAbsent(logTablet.getDataDir(), ignored -> new HashMap<>())
+                        .put(logTablet.getTableBucket(), groupHighWatermarks);
+            }
         }
 
         for (Map.Entry<File, Map<TableBucket, Long>> entry : highWatermarksByDir.entrySet()) {
@@ -2058,6 +2219,27 @@ public class ReplicaManager implements ServerReconfigurable {
                 } catch (Exception e) {
                     throw new LogStorageException("Error while writing to high watermark file", e);
                 }
+            }
+        }
+
+        // FIP-45: after the base checkpoint, and never in its way. Every data directory is
+        // visited so that a dropped column group does not leave a stale entry behind; the file
+        // itself skips the write when it has nothing to write and nothing to clear.
+        for (Map.Entry<File, ColumnGroupOffsetCheckpointFile> entry :
+                columnGroupHighWatermarkCheckpoints.entrySet()) {
+            Map<TableBucket, Map<String, Long>> groupHighWatermarks =
+                    columnGroupHighWatermarksByDir.get(entry.getKey());
+            try {
+                entry.getValue()
+                        .write(
+                                groupHighWatermarks == null
+                                        ? Collections.emptyMap()
+                                        : groupHighWatermarks);
+            } catch (Exception e) {
+                LOG.error(
+                        "Error while writing the column group high watermark file of {}",
+                        entry.getKey(),
+                        e);
             }
         }
     }
@@ -2144,6 +2326,13 @@ public class ReplicaManager implements ServerReconfigurable {
             if (!fetchLogResultForBucket.fetchFromRemote()) {
                 hasFetchFromLocal = true;
                 bytesReadable += fetchLogResultForBucket.recordsOrEmpty().sizeInBytes();
+                // FIP-45: column-group rows count as fetched data. A follower caught up on the
+                // base log still gets them right away, and so does a reader that already holds
+                // the base rows they belong to (its response carries no base records).
+                for (ColumnGroupFetchResult groupResult :
+                        fetchLogResultForBucket.columnGroups().values()) {
+                    bytesReadable += groupResult.getRecords().sizeInBytes();
+                }
             }
 
             fetchBucketStatusMap.put(
@@ -2418,7 +2607,7 @@ public class ReplicaManager implements ServerReconfigurable {
         LOG.info("Swept orphan tablet directories for bucket {}", tb);
     }
 
-    private void truncateToHighWatermark(List<Replica> replicas) {
+    protected void truncateToHighWatermark(List<Replica> replicas) {
         for (Replica replica : replicas) {
             long highWatermark = replica.getLogTablet().getHighWatermark();
             LOG.info(
@@ -2428,6 +2617,15 @@ public class ReplicaManager implements ServerReconfigurable {
                     replica.getTableBucket(),
                     highWatermark);
             replica.truncateTo(highWatermark);
+            // FIP-45: each column-group log is cut back to its own high watermark as well. The
+            // base truncation alone only cuts group rows past the base log end, which would
+            // leave an uncommitted group tail that can diverge from the new leader's rows.
+            try {
+                replica.getLogTablet().truncateColumnGroupsToHighWatermark();
+            } catch (IOException e) {
+                throw new LogStorageException(
+                        "Error while truncating column groups of " + replica.getTableBucket(), e);
+            }
         }
     }
 
@@ -2515,6 +2713,12 @@ public class ReplicaManager implements ServerReconfigurable {
                                 scannerManager);
                 if (!existingLogTabletOpt.isPresent()) {
                     localDiskManager.recordReplicaLoad(dataDir, isKvTable);
+                }
+                // FIP-45: column-group high watermarks come from their checkpoint, like the
+                // base high watermark; never from the local column-group log end offsets.
+                if (!replica.getLogTablet().getColumnGroupLogs().isEmpty()) {
+                    replica.seedColumnGroupHighWatermarks(
+                            columnGroupHighWatermarkCheckpoints.get(dataDir).fetch(tb));
                 }
                 allReplicas.put(tb, new OnlineReplica(replica));
                 replicaOpt = Optional.of(replica);

@@ -23,6 +23,7 @@ import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.writer.AppendColumnsResult;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
@@ -224,6 +225,11 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 long expected =
                         resp.hasExpectedSourceOffset() ? resp.getExpectedSourceOffset() : -1L;
                 throw new InvalidColumnGroupOffsetException(message, expected);
+            }
+            if (error == Errors.COLUMN_GROUP_SOURCE_OFFSET_TRUNCATED) {
+                long expected =
+                        resp.hasExpectedSourceOffset() ? resp.getExpectedSourceOffset() : -1L;
+                throw new ColumnGroupSourceOffsetTruncatedException(message, expected);
             }
             throw error.exception(message);
         }

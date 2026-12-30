@@ -22,6 +22,9 @@ import org.apache.fluss.annotation.Internal;
 import javax.annotation.Nullable;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** The structure of fetch data. */
@@ -30,6 +33,15 @@ public final class FetchReqInfo {
     private final long tableId;
     private final long fetchOffset;
     @Nullable private final int[] projectFields;
+    // FIP-45: a follower's log end offset per column group; empty for client fetches
+    private final Map<String, Long> columnGroupFetchOffsets;
+    // FIP-45: per column group a reader holds rows of, the end of those rows; empty for follower
+    // fetches. Kept apart from the follower cursors, which feed the column-group high watermark
+    private final Map<String, Long> columnGroupHeldEndOffsets;
+    // FIP-45: a reader holds the base rows [fetchOffset, baseHeldEndOffset); -1 when it holds none
+    private final long baseHeldEndOffset;
+    // FIP-45: the column groups the projection touches, resolved once when the fetch is read
+    @Nullable private volatile List<String> touchedColumnGroups;
 
     private int maxBytes;
 
@@ -39,10 +51,85 @@ public final class FetchReqInfo {
 
     public FetchReqInfo(
             long tableId, long fetchOffset, int maxBytes, @Nullable int[] projectFields) {
+        this(tableId, fetchOffset, maxBytes, projectFields, Collections.emptyMap());
+    }
+
+    public FetchReqInfo(
+            long tableId,
+            long fetchOffset,
+            int maxBytes,
+            @Nullable int[] projectFields,
+            Map<String, Long> columnGroupFetchOffsets) {
+        this(tableId, fetchOffset, maxBytes, projectFields, columnGroupFetchOffsets, -1L);
+    }
+
+    public FetchReqInfo(
+            long tableId,
+            long fetchOffset,
+            int maxBytes,
+            @Nullable int[] projectFields,
+            Map<String, Long> columnGroupFetchOffsets,
+            long baseHeldEndOffset) {
+        this(
+                tableId,
+                fetchOffset,
+                maxBytes,
+                projectFields,
+                columnGroupFetchOffsets,
+                baseHeldEndOffset,
+                Collections.emptyMap());
+    }
+
+    public FetchReqInfo(
+            long tableId,
+            long fetchOffset,
+            int maxBytes,
+            @Nullable int[] projectFields,
+            Map<String, Long> columnGroupFetchOffsets,
+            long baseHeldEndOffset,
+            Map<String, Long> columnGroupHeldEndOffsets) {
+        this.columnGroupHeldEndOffsets = columnGroupHeldEndOffsets;
+        this.baseHeldEndOffset = baseHeldEndOffset;
         this.tableId = tableId;
         this.fetchOffset = fetchOffset;
         this.maxBytes = maxBytes;
         this.projectFields = projectFields;
+        this.columnGroupFetchOffsets = columnGroupFetchOffsets;
+    }
+
+    /** The follower's log end offset per column group (FIP-45); empty for client fetches. */
+    public Map<String, Long> getColumnGroupFetchOffsets() {
+        return columnGroupFetchOffsets;
+    }
+
+    /**
+     * Per column group a reader already holds rows of from {@link #getFetchOffset()} on (FIP-45):
+     * the exclusive end of those rows. Empty for follower fetches.
+     */
+    public Map<String, Long> getColumnGroupHeldEndOffsets() {
+        return columnGroupHeldEndOffsets;
+    }
+
+    /**
+     * The exclusive end of the base rows a reader already holds from {@link #getFetchOffset()} on
+     * (FIP-45), or -1 when it holds none.
+     */
+    public long getBaseHeldEndOffset() {
+        return baseHeldEndOffset;
+    }
+
+    /**
+     * The column groups the projection of this fetch touches (FIP-45), or null when that has not
+     * been resolved yet.
+     */
+    @Nullable
+    public List<String> getTouchedColumnGroups() {
+        return touchedColumnGroups;
+    }
+
+    /** Remembers the column groups the projection of this fetch touches. */
+    public void setTouchedColumnGroups(List<String> touchedColumnGroups) {
+        this.touchedColumnGroups = touchedColumnGroups;
     }
 
     public long getTableId() {
@@ -97,11 +184,18 @@ public final class FetchReqInfo {
             return false;
         }
 
-        return fetchOffset == fetchReqInfo.fetchOffset && maxBytes == fetchReqInfo.maxBytes;
+        return fetchOffset == fetchReqInfo.fetchOffset
+                && maxBytes == fetchReqInfo.maxBytes
+                && columnGroupFetchOffsets.equals(fetchReqInfo.columnGroupFetchOffsets);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(tableId, fetchOffset, maxBytes, Arrays.hashCode(projectFields));
+        return Objects.hash(
+                tableId,
+                fetchOffset,
+                maxBytes,
+                Arrays.hashCode(projectFields),
+                columnGroupFetchOffsets);
     }
 }

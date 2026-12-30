@@ -54,6 +54,8 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
@@ -641,6 +643,9 @@ public final class LogSegment {
         int adjustedMaxSize = maxSize;
         int filterEvalFailures = 0;
         boolean sizeBreak = false;
+        // the offsets of the batches that pass the filter (FIP-45: column-group rows are only
+        // sent for these)
+        List<long[]> includedRanges = new ArrayList<>();
 
         while (iter.hasNext()) {
             FileChannelLogRecordBatch batch = iter.next();
@@ -701,6 +706,7 @@ public final class LogSegment {
                 builder.addBytes(fileLogRecords.channel(), batch.position(), batchSize);
                 accumulatedSize += batchSize;
                 lastIncludedBatch = batch;
+                addOffsetRange(includedRanges, batch);
             } else {
                 // With projection: project first, then check size with projected size
                 BytesView projectedBytesView = projection.projectRecordBatch(batch);
@@ -720,6 +726,7 @@ public final class LogSegment {
                     builder.addBytes(projectedBytesView);
                     accumulatedSize += projectedSize;
                     lastIncludedBatch = batch;
+                    addOffsetRange(includedRanges, batch);
                 }
             }
         }
@@ -758,7 +765,20 @@ public final class LogSegment {
         }
 
         return new FetchDataInfo(
-                offsetMetadata, new BytesViewLogRecords(builder.build()), filteredEndOffset);
+                offsetMetadata,
+                new BytesViewLogRecords(builder.build()),
+                filteredEndOffset,
+                includedRanges);
+    }
+
+    /** Adds the offsets of {@code batch} to ascending ranges, extending the last one if it can. */
+    private static void addOffsetRange(List<long[]> ranges, LogRecordBatch batch) {
+        long[] last = ranges.isEmpty() ? null : ranges.get(ranges.size() - 1);
+        if (last != null && batch.baseLogOffset() <= last[1] + 1) {
+            last[1] = Math.max(last[1], batch.lastLogOffset());
+        } else {
+            ranges.add(new long[] {batch.baseLogOffset(), batch.lastLogOffset()});
+        }
     }
 
     private void ensureOffsetInRange(long offset) throws IOException {

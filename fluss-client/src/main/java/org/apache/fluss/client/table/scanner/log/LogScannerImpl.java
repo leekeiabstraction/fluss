@@ -19,6 +19,7 @@ package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.ScannerMetricGroup;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
@@ -301,5 +302,11 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         } finally {
             release();
         }
+    }
+
+    /** FIP-45: counters of the reads that touch column groups; for tests and measurements. */
+    @VisibleForTesting
+    public ColumnGroupReadStats columnGroupReadStats() {
+        return logFetcher.columnGroupReadStats();
     }
 }

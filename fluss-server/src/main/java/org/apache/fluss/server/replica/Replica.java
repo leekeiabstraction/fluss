@@ -51,9 +51,7 @@ import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.DefaultValueRecordBatch;
-import org.apache.fluss.record.FileLogProjection;
 import org.apache.fluss.record.KvRecordBatch;
-import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
@@ -89,6 +87,7 @@ import org.apache.fluss.server.kv.snapshot.SnapshotContext;
 import org.apache.fluss.server.log.ColumnGroupAppendInfo;
 import org.apache.fluss.server.log.ColumnGroupFetchPlan;
 import org.apache.fluss.server.log.ColumnGroupLog;
+import org.apache.fluss.server.log.ColumnGroupReads;
 import org.apache.fluss.server.log.FetchDataInfo;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
@@ -481,6 +480,10 @@ public final class Replica {
                             if (requestLeaderEpoch > leaderEpoch) {
                                 boolean isNewLeader = !isLeader();
                                 leaderEpoch = requestLeaderEpoch;
+                                // FIP-45: a new leader epoch knows nothing about what followers
+                                // hold of the column groups until they report again; the group
+                                // high watermarks keep their last known values meanwhile.
+                                followerColumnGroups.clear();
                                 onBecomeNewLeader();
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
@@ -489,6 +492,8 @@ public final class Replica {
                                 long leaderEndOffset = logTablet.localLogEndOffset();
                                 for (FollowerReplica followerReplica :
                                         followerReplicasMap.values()) {
+                                    followerColumnGroups.startLagPeriod(
+                                            followerReplica.getFollowerId(), currentTimeMs);
                                     followerReplica.resetFollowerReplicaState(
                                             currentTimeMs,
                                             leaderEndOffset,
@@ -522,10 +527,11 @@ public final class Replica {
                             bucketEpoch = requestBucketEpoch;
 
                             // FIP-45: column-group high watermarks follow the same rule.
-                            maybeIncrementColumnGroupHWs();
+                            boolean columnGroupHWIncremented = maybeIncrementColumnGroupHWs();
 
                             // We may need to increment high watermark since ISR could be down to 1.
-                            return maybeIncrementLeaderHW(logTablet, currentTimeMs);
+                            return maybeIncrementLeaderHW(logTablet, currentTimeMs)
+                                    || columnGroupHWIncremented;
                         });
 
         // Some delayed operations may be unblocked after HW changed.
@@ -548,6 +554,7 @@ public final class Replica {
                             false,
                             Collections.emptyList(),
                             Collections.emptyList());
+                    followerColumnGroups.clear();
 
                     int requestLeaderEpoch = data.getLeaderEpoch();
                     boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
@@ -622,6 +629,14 @@ public final class Replica {
     private void onBecomeNewLeader() {
         // Clear standby flag — a leader is never a standby replica.
         isStandbyReplica = false;
+
+        // FIP-45: a leader never holds column-group rows past its base log.
+        try {
+            logTablet.truncateColumnGroupsToBaseLogEnd();
+        } catch (IOException e) {
+            throw new LogStorageException(
+                    "Error while truncating column groups of " + tableBucket, e);
+        }
 
         updateLeaderEndOffsetSnapshot();
 
@@ -1371,13 +1386,24 @@ public final class Replica {
         }
         if (fetchParams.isFromFollower()) {
             long followerFetchTimeMs = clock.milliseconds();
+            boolean[] columnGroupHWIncremented = new boolean[1];
             LogReadInfo logReadInfo =
                     inReadLock(
                             leaderIsrUpdateLock,
                             () -> {
                                 LogTablet localLog = localLogOrThrow(fetchParams.fetchOnlyLeader());
+                                // FIP-45: record what the follower holds of each column group
+                                // before reading, so that the response already carries the
+                                // resulting column-group high watermarks.
+                                columnGroupHWIncremented[0] =
+                                        updateFollowerColumnGroupEndOffsets(
+                                                fetchParams.replicaId(),
+                                                fetchParams.currentColumnGroupFetchOffsets());
                                 return readRecords(fetchParams, localLog);
                             });
+            if (columnGroupHWIncremented[0]) {
+                tryCompleteDelayedOperations();
+            }
 
             FollowerReplica followerReplica = getFollowerReplicaOrThrown(fetchParams.replicaId());
             updateFollowerFetchState(
@@ -1945,18 +1971,41 @@ public final class Replica {
 
         FilterContext filterContext = createFilterContext(fetchParams);
 
-        // FIP-45: a fetch touching column groups is clamped at min(HW, CEW_g) over the groups.
+        // FIP-45: a client fetch touching column groups covers one offset range, bounded by
+        // min(HW, CEW_g) and by what each touched group can ship; see ColumnGroupReads. (A
+        // follower fetch is never gated: followers replicate the base log up to the leader's
+        // log end and each column group up to the leader's group log end.)
         List<String> touchedGroups = fetchParams.currentColumnGroups();
-        long upperBound = Long.MAX_VALUE;
-        if (!touchedGroups.isEmpty() && !fetchParams.isFromFollower()) {
-            for (String group : touchedGroups) {
-                upperBound = Math.min(upperBound, logTablet.getColumnGroupHighWatermark(group));
-            }
-        }
+        // Base rows the reader holds from the read offset on are not read again. They only
+        // count for offsets the log still has (see clientRange).
+        long baseHeld = fetchParams.currentBaseHeldEndOffset();
+        baseHeld = baseHeld <= initialHighWatermark ? baseHeld : -1L;
+        boolean readsGroups = !touchedGroups.isEmpty() && !fetchParams.isFromFollower();
+        // with a filter the base log is read first: group rows only for what passes it
+        ColumnGroupReads.FilteredRead filtered = null;
+        ColumnGroupReads.ClientRange groupRange =
+                !readsGroups || filterContext != null
+                        ? null
+                        : ColumnGroupReads.clientRange(
+                                logTablet,
+                                touchedGroups,
+                                readOffset,
+                                fetchParams.maxFetchBytes(),
+                                baseHeld,
+                                fetchParams.currentColumnGroupHeldEndOffsets());
+        long upperBound = groupRange == null ? Long.MAX_VALUE : groupRange.endOffset();
 
         FetchDataInfo fetchDataInfo;
         try {
-            if (upperBound == Long.MAX_VALUE) {
+            if (readsGroups && filterContext != null) {
+                filtered =
+                        ColumnGroupReads.readFiltered(
+                                logTablet, fetchParams, readOffset, baseHeld, filterContext);
+                fetchDataInfo = filtered.baseData();
+            } else if (groupRange != null && groupRange.coveredByHeldBaseRows()) {
+                // column-group rows for base rows the reader holds: no base records at all
+                fetchDataInfo = new FetchDataInfo(MemoryLogRecords.EMPTY);
+            } else if (upperBound == Long.MAX_VALUE) {
                 fetchDataInfo =
                         logTablet.read(
                                 readOffset,
@@ -1968,7 +2017,7 @@ public final class Replica {
             } else {
                 fetchDataInfo =
                         logTablet.read(
-                                readOffset,
+                                groupRange.baseReadOffset(),
                                 fetchParams.maxFetchBytes(),
                                 fetchParams.isolation(),
                                 fetchParams.minOneMessage(),
@@ -1984,61 +2033,86 @@ public final class Replica {
             }
         }
 
-        if (touchedGroups.isEmpty() || fetchParams.isFromFollower()) {
+        if (fetchParams.isFromFollower()) {
+            Map<String, Long> groupCursors = fetchParams.currentColumnGroupFetchOffsets();
+            if (groupCursors.isEmpty()) {
+                // a table without column groups: nothing more to do or to look up
+                return new LogReadInfo(fetchDataInfo, initialHighWatermark, initialLogEndOffset);
+            }
+            return new LogReadInfo(
+                    fetchDataInfo,
+                    initialHighWatermark,
+                    initialLogEndOffset,
+                    ColumnGroupReads.readForFollower(
+                            logTablet,
+                            groupCursors,
+                            schemaGetter.getLatestSchemaInfo().getSchema(),
+                            fetchParams.maxFetchBytes()));
+        }
+        if (groupRange == null && filtered == null) {
             return new LogReadInfo(fetchDataInfo, initialHighWatermark, initialLogEndOffset);
         }
-
-        // Ship the column-group records covering the base range that was just read. The base
-        // bytes are untouched file slices; the client stitches group rows onto them by offset.
-        Map<String, ColumnGroupFetchResult> groupResults = new HashMap<>();
-        // the base read may include a batch running past the bound; group rows never do
-        long lastBaseOffset =
-                Math.min(lastOffsetOf(fetchDataInfo, fetchParams.projection()), upperBound - 1);
-        for (String group : touchedGroups) {
-            LogRecords groupRecords =
-                    lastBaseOffset < readOffset
-                            ? MemoryLogRecords.EMPTY
-                            : logTablet.readColumnGroup(
-                                    group, readOffset, lastBaseOffset, fetchParams.maxFetchBytes());
-            groupResults.put(
-                    group,
-                    new ColumnGroupFetchResult(
-                            group, logTablet.getColumnGroupHighWatermark(group), groupRecords));
-        }
+        // The base bytes are untouched file slices; the client stitches group rows onto them.
         return new LogReadInfo(
-                fetchDataInfo, initialHighWatermark, initialLogEndOffset, groupResults);
-    }
-
-    /** The last base offset contained in a read result, or -1 when it holds no records. */
-    private static long lastOffsetOf(
-            FetchDataInfo fetchDataInfo, @Nullable FileLogProjection projection) {
-        LogRecords records = fetchDataInfo.getRecords();
-        if (records.sizeInBytes() == 0) {
-            return -1L;
-        }
-        if (projection != null) {
-            // the projection walked the batch headers already
-            return projection.lastProjectedOffset();
-        }
-        long last = -1L;
-        for (LogRecordBatch batch : records.batches()) {
-            last = batch.lastLogOffset();
-        }
-        return last;
+                fetchDataInfo,
+                initialHighWatermark,
+                initialLogEndOffset,
+                filtered != null
+                        ? filtered.groupResults()
+                        : groupRange.groupResults(
+                                logTablet, fetchDataInfo, fetchParams.projection()));
     }
 
     // ------------------------------------------------------------------------------------------
     //  FIP-45: column groups
     // ------------------------------------------------------------------------------------------
 
-    /**
-     * Follower log end offsets per column group, keyed by follower id then group name. Populated by
-     * follower fetches carrying column-group cursors.
-     */
-    private final Map<Integer, Map<String, Long>> followerColumnGroupEndOffsets =
-            new ConcurrentHashMap<>();
+    /** What followers reported of the column groups in this leader epoch. */
+    private final FollowerColumnGroupState followerColumnGroups = new FollowerColumnGroupState();
 
     @Nullable private volatile ColumnGroupSchemaGetter baseSchemaGetter;
+
+    /**
+     * The smallest committed enrichment watermark among {@code touchedGroups}, as exposed to
+     * readers; {@link Long#MAX_VALUE} when the list is empty.
+     */
+    public long columnGroupFetchCeiling(List<String> touchedGroups) {
+        long ceiling = Long.MAX_VALUE;
+        for (String group : touchedGroups) {
+            ceiling = Math.min(ceiling, logTablet.getColumnGroupHighWatermark(group));
+        }
+        return ceiling;
+    }
+
+    /**
+     * Whether a client fetch at {@code fetchOffset} touching {@code touchedGroups} would get
+     * something that lets the reader emit at least one more row, given the rows it says it holds
+     * (see {@link ColumnGroupReads#clientRange}): the response then carries records of every stream
+     * the reader has nothing of at the fetch offset. Being below {@link #columnGroupFetchCeiling}
+     * is not enough: a batch that straddles a group's watermark is never sent.
+     */
+    public boolean hasRowsForColumnGroupReader(
+            List<String> touchedGroups,
+            long fetchOffset,
+            long baseHeldEndOffset,
+            Map<String, Long> groupHeldEndOffsets) {
+        try {
+            return ColumnGroupReads.clientRange(
+                                    logTablet,
+                                    touchedGroups,
+                                    fetchOffset,
+                                    1,
+                                    baseHeldEndOffset <= logTablet.getHighWatermark()
+                                            ? baseHeldEndOffset
+                                            : -1L,
+                                    groupHeldEndOffsets)
+                            .endOffset()
+                    > fetchOffset;
+        } catch (IOException e) {
+            // let the read itself report it
+            return true;
+        }
+    }
 
     /** Schema getter answering the base physical schema of this column-group table. */
     private ColumnGroupSchemaGetter baseSchemaGetter() {
@@ -2061,7 +2135,8 @@ public final class Replica {
 
     /** Appends the rows of one column group at existing base offsets (leader only). */
     public ProduceLogColumnsResultForBucket appendColumnsAsLeader(
-            String groupName, MemoryLogRecords records, long firstSourceOffset) throws Exception {
+            String groupName, MemoryLogRecords records, long firstSourceOffset, int requiredAcks)
+            throws Exception {
         return inReadLock(
                 leaderIsrUpdateLock,
                 () -> {
@@ -2078,6 +2153,7 @@ public final class Replica {
                                         "Column group '%s' is not declared on table %s.",
                                         groupName, physicalPath.getTablePath()));
                     }
+                    validateInSyncReplicaSize(requiredAcks);
                     ColumnGroupAppendInfo appendInfo;
                     try {
                         appendInfo =
@@ -2099,30 +2175,120 @@ public final class Replica {
                             appendInfo,
                             groupName,
                             tableBucket);
+                    // with acks=all the response waits until the group high watermark has
+                    // passed the last row of this request (also for an acknowledged duplicate)
+                    long writeEndOffset =
+                            appendInfo.rowCount() == 0 && !appendInfo.isDuplicated()
+                                    ? 0L
+                                    : appendInfo.lastOffset() + 1;
                     return new ProduceLogColumnsResultForBucket(
                             tableBucket,
+                            writeEndOffset,
                             logTablet.getColumnGroupLogEndOffset(groupName),
                             logTablet.getColumnGroupHighWatermark(groupName));
                 });
     }
 
-    private void maybeIncrementColumnGroupHWs() {
+    private boolean maybeIncrementColumnGroupHWs() {
+        boolean incremented = false;
         for (String group : logTablet.getColumnGroupLogs().keySet()) {
-            maybeIncrementColumnGroupHW(group);
+            incremented |= maybeIncrementColumnGroupHW(group);
+        }
+        return incremented;
+    }
+
+    /**
+     * Whether the column group's high watermark (committed enrichment watermark) has reached {@code
+     * requiredOffset}; the column-group counterpart of {@link
+     * #checkEnoughReplicasReachOffset(long)} used by {@code acks=all} column appends.
+     */
+    public Tuple2<Boolean, Errors> checkEnoughReplicasReachColumnGroupOffset(
+            String groupName, long requiredOffset) {
+        if (isLeader()) {
+            if (logTablet.getColumnGroupHighWatermark(groupName) >= requiredOffset) {
+                if (minInSyncReplicasSupplier.getAsInt() <= isrState.maximalIsr().size()) {
+                    return Tuple2.of(true, Errors.NONE);
+                } else {
+                    return Tuple2.of(true, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION);
+                }
+            } else {
+                return Tuple2.of(false, Errors.NONE);
+            }
+        } else {
+            return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
         }
     }
 
     /**
-     * Advances the high watermark of a column group to the smallest log end offset of the group
-     * among the leader and the in-sync followers, mirroring {@link #maybeIncrementLeaderHW}.
+     * Seeds the column-group high watermarks of a freshly created replica from the checkpoint: each
+     * one becomes the checkpointed value (0 when absent) capped at the group's local log end
+     * offset. Nothing is ever seeded from the local log end offset itself.
+     */
+    public void seedColumnGroupHighWatermarks(Map<String, Long> checkpointedHighWatermarks) {
+        for (ColumnGroupLog columnGroupLog : logTablet.getColumnGroupLogs().values()) {
+            Long checkpointed = checkpointedHighWatermarks.get(columnGroupLog.getGroupName());
+            columnGroupLog.seedHighWatermark(checkpointed == null ? 0L : checkpointed);
+            LOG.info(
+                    "Column group '{}' of bucket {} loaded with initial high watermark {}",
+                    columnGroupLog.getGroupName(),
+                    tableBucket,
+                    columnGroupLog.highWatermark());
+        }
+    }
+
+    /**
+     * The fetch cursors a follower sends for this bucket: its local log end offset of every column
+     * group declared on the table (0 for a group it holds nothing of). Empty for tables without
+     * column groups.
+     */
+    public Map<String, Long> columnGroupFetchOffsets() {
+        Schema schema = schemaGetter.getLatestSchemaInfo().getSchema();
+        if (!schema.hasColumnGroups()) {
+            return Collections.emptyMap();
+        }
+        Map<String, Long> cursors = new HashMap<>();
+        for (String group : schema.getColumnGroups().keySet()) {
+            cursors.put(group, logTablet.getColumnGroupLocalLogEndOffset(group));
+        }
+        return cursors;
+    }
+
+    /**
+     * Whether a parked follower fetch has something new to pick up for a column group: group rows
+     * beyond the follower's cursor, or a group high watermark above the one it was last told.
+     */
+    public boolean hasColumnGroupUpdateForFollower(
+            Map<String, Long> cursors, Map<String, ColumnGroupFetchResult> previousResults) {
+        for (Map.Entry<String, Long> cursor : cursors.entrySet()) {
+            ColumnGroupLog columnGroupLog = logTablet.getColumnGroupLog(cursor.getKey());
+            if (columnGroupLog == null) {
+                continue;
+            }
+            if (columnGroupLog.logEndOffset() > cursor.getValue()) {
+                return true;
+            }
+            ColumnGroupFetchResult previous = previousResults.get(cursor.getKey());
+            if (previous == null || columnGroupLog.highWatermark() > previous.getHighWatermark()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Advances the high watermark of a column group (the committed enrichment watermark) to the
+     * smallest log end offset of the group among the leader and the in-sync followers, mirroring
+     * {@link #maybeIncrementLeaderHW}.
      *
-     * <p>TODO (WP2): followers do not replicate column groups yet, so a follower with no reported
-     * cursor is not counted. Once follower fetches carry {@code PbColumnGroupFetch} cursors and
-     * followers append the shipped group records, an in-sync follower without a cursor must hold
-     * the watermark back exactly like the base high watermark.
+     * <p>An in-sync follower that has not reported a cursor for the group in this leader epoch
+     * counts as holding nothing (offset 0): it holds the watermark back, it is never ignored. The
+     * watermark only moves forward, so a new leader keeps the value it last knew (from the old
+     * leader's fetch responses or the checkpoint) until every in-sync follower has reported.
+     *
+     * <p>Callers hold the leaderIsrUpdate lock.
      */
     private boolean maybeIncrementColumnGroupHW(String groupName) {
-        if (isUnderMinIsr()) {
+        if (!isLeader() || isUnderMinIsr()) {
             return false;
         }
         ColumnGroupLog columnGroupLog = logTablet.getColumnGroupLog(groupName);
@@ -2130,16 +2296,16 @@ public final class Replica {
             return false;
         }
         long newHighWatermark = columnGroupLog.logEndOffset();
+        List<Integer> maximalIsr = isrState.maximalIsr();
         for (FollowerReplica follower : followerReplicasMap.values()) {
             int followerId = follower.getFollowerId();
-            if (!isrState.maximalIsr().contains(followerId)) {
+            if (!maximalIsr.contains(followerId)) {
                 continue;
             }
-            Map<String, Long> cursors = followerColumnGroupEndOffsets.get(followerId);
-            Long followerEndOffset = cursors == null ? null : cursors.get(groupName);
-            if (followerEndOffset != null && followerEndOffset < newHighWatermark) {
-                newHighWatermark = followerEndOffset;
-            }
+            newHighWatermark =
+                    Math.min(
+                            newHighWatermark,
+                            followerColumnGroups.endOffset(followerId, groupName));
         }
         boolean incremented = columnGroupLog.maybeIncrementHighWatermark(newHighWatermark);
         if (incremented) {
@@ -2152,17 +2318,45 @@ public final class Replica {
         return incremented;
     }
 
-    /** Records a follower's column-group log end offsets reported in a fetch (WP2 hook). */
-    public void updateFollowerColumnGroupEndOffsets(int followerId, Map<String, Long> endOffsets) {
-        followerColumnGroupEndOffsets.put(followerId, endOffsets);
-        for (String group : endOffsets.keySet()) {
-            maybeIncrementColumnGroupHW(group);
+    /**
+     * Records the column-group log end offsets a follower reported in a fetch and advances the
+     * group high watermarks they unblock.
+     *
+     * @return true if any column-group high watermark advanced
+     */
+    private boolean updateFollowerColumnGroupEndOffsets(
+            int followerId, Map<String, Long> endOffsets) {
+        if (!isLeader() || !followerReplicasMap.containsKey(followerId)) {
+            return false;
         }
+        if (endOffsets.isEmpty() && logTablet.getColumnGroupLogs().isEmpty()) {
+            return false;
+        }
+        followerColumnGroups.recordFetch(
+                followerId,
+                endOffsets,
+                logTablet.getColumnGroupLogs().values(),
+                clock.milliseconds());
+        return maybeIncrementColumnGroupHWs();
+    }
+
+    /** The column-group log end offsets followers reported in this leader epoch. */
+    @VisibleForTesting
+    public Map<Integer, Map<String, Long>> getFollowerColumnGroupEndOffsets() {
+        return followerColumnGroups.reportedEndOffsets();
     }
 
     /** Answers list-offsets for a column group (FIP-45). */
     private long getColumnGroupOffset(ListOffsetsParam listOffsetsParam) {
         String group = listOffsetsParam.getColumnGroup();
+        // the base log start offset that makes offsets "trivially complete" is only reliable on
+        // the leader, which loaded the remote log manifest before becoming leader
+        if (!isLeader()) {
+            throw new NotLeaderOrFollowerException(
+                    String.format(
+                            "Leader not local for bucket %s on tabletServer %d",
+                            tableBucket, localTabletServerId));
+        }
         Schema schema = schemaGetter.getLatestSchemaInfo().getSchema();
         if (!schema.getColumnGroups().containsKey(group)) {
             throw new UnknownColumnGroupException(
@@ -2180,8 +2374,8 @@ public final class Replica {
         } else if (offsetType == ListOffsetsParam.EARLIEST_OFFSET_TYPE) {
             ColumnGroupLog columnGroupLog = logTablet.getColumnGroupLog(group);
             return columnGroupLog == null
-                    ? logTablet.logStartOffset()
-                    : Math.max(columnGroupLog.logStartOffset(), logTablet.logStartOffset());
+                    ? logTablet.logStorageStartOffset()
+                    : Math.max(columnGroupLog.logStartOffset(), logTablet.logStorageStartOffset());
         } else {
             throw new IllegalArgumentException(
                     "Unsupported list offset type " + offsetType + " for column group " + group);
@@ -2220,11 +2414,19 @@ public final class Replica {
             RowType rowType = filterSchema.getRowType();
             Predicate resolvedFilter =
                     PredicateMessageUtils.toPredicate(filterInfo.getPbPredicate(), rowType);
+            SchemaGetter filterSchemaGetter = schemaGetter;
+            if (resolvedFilter != null && filterSchema.hasColumnGroups()) {
+                // FIP-45: base batches and their statistics only have the default-group columns
+                resolvedFilter = ColumnGroupReads.toBasePredicate(resolvedFilter, filterSchema);
+                rowType = filterSchema.getBaseRowType();
+                filterSchemaGetter = baseSchemaGetter();
+            }
             if (resolvedFilter != null) {
                 readContext =
                         LogRecordReadContext.createArrowReadContext(
-                                rowType, filterSchemaId, schemaGetter);
-                return new FilterContext(resolvedFilter, readContext, filterSchemaId, schemaGetter);
+                                rowType, filterSchemaId, filterSchemaGetter);
+                return new FilterContext(
+                        resolvedFilter, readContext, filterSchemaId, filterSchemaGetter);
             }
             return null;
         } catch (Exception e) {
@@ -2509,8 +2711,10 @@ public final class Replica {
             }
 
             // We may need to increment high watermark since ISR could be down to 1.
+            boolean columnGroupHWIncremented = maybeIncrementColumnGroupHWs();
             try {
-                return maybeIncrementLeaderHW(logTablet, clock.milliseconds());
+                return maybeIncrementLeaderHW(logTablet, clock.milliseconds())
+                        || columnGroupHWIncremented;
             } catch (IOException e) {
                 LOG.error("Failed to increment leader HW for bucket {}", tableBucket, e);
                 return false;
@@ -2638,7 +2842,9 @@ public final class Replica {
 
     private boolean isFollowerInSync(FollowerReplica followerReplica) {
         long followerEndOffset = followerReplica.stateSnapshot().getLogEndOffset();
-        return followerEndOffset >= logTablet.getHighWatermark();
+        return followerEndOffset >= logTablet.getHighWatermark()
+                && followerColumnGroups.holdsUpToHighWatermarks(
+                        followerReplica.getFollowerId(), logTablet.getColumnGroupLogs().values());
     }
 
     private boolean isFollowerOutOfSync(
@@ -2648,8 +2854,13 @@ public final class Replica {
             return true;
         }
         return !followerReplica
-                .stateSnapshot()
-                .isCaughtUp(leaderEndOffset, currentTimeMs, replicaMaxLagTime);
+                        .stateSnapshot()
+                        .isCaughtUp(leaderEndOffset, currentTimeMs, replicaMaxLagTime)
+                || followerColumnGroups.isOutOfSync(
+                        replicaId,
+                        logTablet.getColumnGroupLogs().values(),
+                        currentTimeMs,
+                        replicaMaxLagTime);
     }
 
     private void validateInSyncReplicaSize(int requiredAcks) {

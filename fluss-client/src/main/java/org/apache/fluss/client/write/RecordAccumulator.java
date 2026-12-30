@@ -50,6 +50,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -643,6 +644,24 @@ public final class RecordAccumulator {
         return new RecordAppendResult(deque.size() > 1 || batch.isClosed(), true, false);
     }
 
+    /**
+     * The statistics columns of a table with column groups (FIP-45) as positions in the base row:
+     * those of {@code statsIndexMapping} (positions in the table row) that are columns of the
+     * default group. Columns of column groups are not in base batches and have no statistics.
+     */
+    private static int[] baseStatsIndexMapping(int[] statsIndexMapping, int[] baseColumns) {
+        int[] mapping = new int[statsIndexMapping.length];
+        int count = 0;
+        for (int tableIndex : statsIndexMapping) {
+            for (int baseIndex = 0; baseIndex < baseColumns.length; baseIndex++) {
+                if (baseColumns[baseIndex] == tableIndex) {
+                    mapping[count++] = baseIndex;
+                }
+            }
+        }
+        return Arrays.copyOf(mapping, count);
+    }
+
     private WriteBatch createWriteBatch(
             WriteRecord writeRecord,
             int bucketId,
@@ -669,7 +688,8 @@ public final class RecordAccumulator {
 
             case ARROW_LOG:
                 // FIP-45: the base log of a column-group table physically holds only the
-                // default-group columns; statistics are keyed by table columns and are skipped.
+                // default-group columns; statistics are collected for those of them that are
+                // configured, keyed by their position in the base row.
                 boolean hasColumnGroups = tableInfo.getSchema().hasColumnGroups();
                 ArrowWriter arrowWriter =
                         arrowWriterPool.getOrCreateWriter(
@@ -685,6 +705,16 @@ public final class RecordAccumulator {
                     statisticsCollector =
                             new LogRecordBatchStatisticsCollector(
                                     tableInfo.getRowType(), tableInfo.getStatsIndexMapping());
+                } else if (tableInfo.isStatisticsEnabled()) {
+                    int[] baseStatsMapping =
+                            baseStatsIndexMapping(
+                                    tableInfo.getStatsIndexMapping(),
+                                    tableInfo.getSchema().getDefaultGroupColumnIndices());
+                    if (baseStatsMapping.length > 0) {
+                        statisticsCollector =
+                                new LogRecordBatchStatisticsCollector(
+                                        tableInfo.getSchema().getBaseRowType(), baseStatsMapping);
+                    }
                 }
                 return new ArrowLogWriteBatch(
                         tableInfo.getTableId(),

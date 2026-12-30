@@ -243,24 +243,26 @@ public class CommonRpcMessageUtils {
                             new FetchLogResultForBucket(
                                     tb, records, respForBucket.getHighWatermark());
                 }
-                if (respForBucket.getColumnGroupsCount() > 0) {
-                    Map<String, ColumnGroupFetchResult> columnGroups = new HashMap<>();
-                    for (PbColumnGroupRecords pbGroup : respForBucket.getColumnGroupsList()) {
-                        LogRecords groupRecords =
-                                pbGroup.hasRecords()
-                                        ? MemoryLogRecords.pointToByteBuffer(
-                                                toByteBuffer(pbGroup.getRecordsSlice()))
-                                        : MemoryLogRecords.EMPTY;
-                        columnGroups.put(
-                                pbGroup.getGroupName(),
-                                new ColumnGroupFetchResult(
-                                        pbGroup.getGroupName(),
-                                        pbGroup.getHighWatermark(),
-                                        groupRecords));
-                    }
-                    fetchLogResultForBucket =
-                            fetchLogResultForBucket.withColumnGroups(columnGroups);
+            }
+            // FIP-45: column-group records accompany local records and remote fetch info alike
+            if (respForBucket.getColumnGroupsCount() > 0) {
+                Map<String, ColumnGroupFetchResult> columnGroups = new HashMap<>();
+                for (PbColumnGroupRecords pbGroup : respForBucket.getColumnGroupsList()) {
+                    LogRecords groupRecords =
+                            pbGroup.hasRecords()
+                                    ? MemoryLogRecords.pointToByteBuffer(
+                                            toByteBuffer(pbGroup.getRecordsSlice()))
+                                    : MemoryLogRecords.EMPTY;
+                    columnGroups.put(
+                            pbGroup.getGroupName(),
+                            new ColumnGroupFetchResult(
+                                    pbGroup.getGroupName(),
+                                    pbGroup.getHighWatermark(),
+                                    groupRecords,
+                                    pbGroup.hasLogStartOffset() ? pbGroup.getLogStartOffset() : -1L,
+                                    pbGroup.hasLogEndOffset() ? pbGroup.getLogEndOffset() : -1L));
                 }
+                fetchLogResultForBucket = fetchLogResultForBucket.withColumnGroups(columnGroups);
             }
         }
 

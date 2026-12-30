@@ -32,11 +32,13 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.log.ListOffsetsParam;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.getFetchLogResultForBucket;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeListOffsetsRequest;
@@ -127,14 +129,16 @@ final class RemoteLeaderEndpoint implements LeaderEndpoint {
 
     @Override
     public Optional<FetchLogContext> buildFetchLogContext(
-            Map<TableBucket, BucketFetchStatus> replicas) {
+            Map<TableBucket, BucketFetchStatus> replicas,
+            Function<TableBucket, Map<String, Long>> columnGroupFetchOffsets) {
         return buildFetchLogContext(
                 replicas,
                 followerServerId,
                 maxFetchSize,
                 maxFetchSizeForBucket,
                 minFetchBytes,
-                maxFetchWaitMs);
+                maxFetchWaitMs,
+                columnGroupFetchOffsets);
     }
 
     @Override
@@ -149,6 +153,24 @@ final class RemoteLeaderEndpoint implements LeaderEndpoint {
             int maxFetchSizeForBucket,
             int minFetchBytes,
             int maxFetchWaitMs) {
+        return buildFetchLogContext(
+                replicas,
+                followerServerId,
+                maxFetchSize,
+                maxFetchSizeForBucket,
+                minFetchBytes,
+                maxFetchWaitMs,
+                tableBucket -> Collections.emptyMap());
+    }
+
+    static Optional<FetchLogContext> buildFetchLogContext(
+            Map<TableBucket, BucketFetchStatus> replicas,
+            int followerServerId,
+            int maxFetchSize,
+            int maxFetchSizeForBucket,
+            int minFetchBytes,
+            int maxFetchWaitMs,
+            Function<TableBucket, Map<String, Long>> columnGroupFetchOffsets) {
         Map<Long, TablePath> tableIdToTablePath = new HashMap<>();
         FetchLogRequest fetchRequest =
                 new FetchLogRequest()
@@ -169,6 +191,14 @@ final class RemoteLeaderEndpoint implements LeaderEndpoint {
                                 .setMaxFetchBytes(maxFetchSizeForBucket);
                 if (tb.getPartitionId() != null) {
                     fetchLogReqForBucket.setPartitionId(tb.getPartitionId());
+                }
+                // FIP-45: advertise how far this follower holds each column group.
+                for (Map.Entry<String, Long> groupCursor :
+                        columnGroupFetchOffsets.apply(tb).entrySet()) {
+                    fetchLogReqForBucket
+                            .addColumnGroupFetche()
+                            .setGroupName(groupCursor.getKey())
+                            .setFetchOffset(groupCursor.getValue());
                 }
                 fetchLogReqForBuckets
                         .computeIfAbsent(tb.getTableId(), key -> new ArrayList<>())

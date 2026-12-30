@@ -21,9 +21,11 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.BytesViewLogRecords;
 import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
@@ -41,6 +43,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFetchLogData;
 import static org.apache.fluss.utils.function.ThrowingRunnable.unchecked;
@@ -164,9 +167,16 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
 
     @Override
     public Optional<FetchLogContext> buildFetchLogContext(
-            Map<TableBucket, BucketFetchStatus> replicas) {
+            Map<TableBucket, BucketFetchStatus> replicas,
+            Function<TableBucket, Map<String, Long>> columnGroupFetchOffsets) {
         return RemoteLeaderEndpoint.buildFetchLogContext(
-                replicas, localNode.id(), maxFetchSize, maxFetchSizeForBucket, -1, -1);
+                replicas,
+                localNode.id(),
+                maxFetchSize,
+                maxFetchSizeForBucket,
+                -1,
+                -1,
+                columnGroupFetchOffsets);
     }
 
     @Override
@@ -181,19 +191,41 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
         fetchDataMap.forEach(
                 (tb, value) -> {
                     LogRecords logRecords = value.recordsOrEmpty();
+                    FetchLogResultForBucket converted = value;
                     if (logRecords instanceof FileLogRecords) {
                         FileLogRecords fileRecords = (FileLogRecords) logRecords;
                         // convert FileLogRecords to MemoryLogRecords
                         ByteBuffer buffer = ByteBuffer.allocate(fileRecords.sizeInBytes());
                         unchecked(() -> fileRecords.readInto(buffer, 0)).run();
                         MemoryLogRecords memRecords = MemoryLogRecords.pointToByteBuffer(buffer);
-                        result.put(
-                                tb,
+                        converted =
                                 new FetchLogResultForBucket(
-                                        tb, memRecords, value.getHighWatermark()));
-                    } else {
-                        result.put(tb, value);
+                                        tb, memRecords, value.getHighWatermark());
                     }
+                    if (!value.columnGroups().isEmpty()) {
+                        // column-group records are file slices too: bring them into memory like
+                        // the network would
+                        Map<String, ColumnGroupFetchResult> groups = new HashMap<>();
+                        for (ColumnGroupFetchResult group : value.columnGroups().values()) {
+                            LogRecords groupRecords = group.getRecords();
+                            if (groupRecords instanceof BytesViewLogRecords) {
+                                groupRecords =
+                                        MemoryLogRecords.pointToBytesView(
+                                                ((BytesViewLogRecords) groupRecords)
+                                                        .getBytesView());
+                            }
+                            groups.put(
+                                    group.getGroupName(),
+                                    new ColumnGroupFetchResult(
+                                            group.getGroupName(),
+                                            group.getHighWatermark(),
+                                            groupRecords,
+                                            group.getLogStartOffset(),
+                                            group.getLogEndOffset()));
+                        }
+                        converted = converted.withColumnGroups(groups);
+                    }
+                    result.put(tb, converted);
                 });
 
         return result;

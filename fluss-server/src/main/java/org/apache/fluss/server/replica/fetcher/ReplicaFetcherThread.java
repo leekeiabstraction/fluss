@@ -19,6 +19,7 @@ package org.apache.fluss.server.replica.fetcher;
 
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
+import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.InvalidOffsetException;
 import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
@@ -26,9 +27,11 @@ import org.apache.fluss.exception.RemoteStorageException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.server.log.LogAppendInfo;
@@ -148,7 +151,8 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                             try {
                                 fetchLogContext =
                                         leader.buildFetchLogContext(
-                                                fairBucketStatusMap.bucketStatusMap());
+                                                fairBucketStatusMap.bucketStatusMap(),
+                                                this::columnGroupFetchOffsets);
                                 if (!fetchLogContext.isPresent()) {
                                     LOG.trace(
                                             "There are no active buckets. Back off for {} ms before "
@@ -164,6 +168,20 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                         });
 
         fetchLogContextOpt.ifPresent(this::processFetchLogRequest);
+    }
+
+    /**
+     * The column-group cursors to send for a bucket (FIP-45): the local log end offset of every
+     * column group declared on its table. Empty when the table has no column groups or the replica
+     * is gone.
+     */
+    private Map<String, Long> columnGroupFetchOffsets(TableBucket tableBucket) {
+        try {
+            return replicaManager.getReplicaOrException(tableBucket).columnGroupFetchOffsets();
+        } catch (Exception e) {
+            LOG.debug("Cannot resolve column group cursors of bucket {}", tableBucket, e);
+            return Collections.emptyMap();
+        }
     }
 
     void removeBuckets(Set<TableBucket> tableBuckets) throws InterruptedException {
@@ -597,7 +615,60 @@ final class ReplicaFetcherThread extends ShutdownableThread {
 
         serverMetricGroup.replicationBytesIn().inc(records.sizeInBytes());
 
+        // FIP-45: append the column-group batches the leader shipped from our cursors. This runs
+        // after the base append, so group rows never run past the local base log.
+        for (ColumnGroupFetchResult groupResult : replicaData.columnGroups().values()) {
+            appendColumnGroupToFollower(tableBucket, logTablet, groupResult);
+        }
+
         return logAppendInfo;
+    }
+
+    /**
+     * Appends the batches of one column group replicated from the leader and moves the local group
+     * high watermark to {@code min(leader group high watermark, local group log end offset)}.
+     *
+     * <p>A group batch that does not line up with the local group log (possible only after an
+     * unclean leader change, as the group logs carry no leader epoch either) resets the local group
+     * log, which is then replicated again from the leader's start: holding less is always safe,
+     * holding rows the leader does not have is not.
+     */
+    private void appendColumnGroupToFollower(
+            TableBucket tableBucket, LogTablet logTablet, ColumnGroupFetchResult groupResult)
+            throws IOException {
+        String group = groupResult.getGroupName();
+        LogRecords groupRecords = groupResult.getRecords();
+        MemoryLogRecords memoryRecords =
+                groupRecords instanceof MemoryLogRecords
+                        ? (MemoryLogRecords) groupRecords
+                        : MemoryLogRecords.EMPTY;
+        try {
+            int appendedBytes =
+                    logTablet.appendColumnsAsFollower(
+                            group,
+                            memoryRecords,
+                            groupResult.getLogStartOffset(),
+                            groupResult.getLogEndOffset(),
+                            groupResult.getHighWatermark());
+            serverMetricGroup.replicationBytesIn().inc(appendedBytes);
+            LOG.trace(
+                    "Follower appended {} bytes of column group '{}' for replica {}, group log end "
+                            + "offset {}, leader group high watermark {}",
+                    appendedBytes,
+                    group,
+                    tableBucket,
+                    logTablet.getColumnGroupLocalLogEndOffset(group),
+                    groupResult.getHighWatermark());
+        } catch (InvalidColumnGroupOffsetException e) {
+            LOG.error(
+                    "Column group '{}' of bucket {} does not line up with the leader's, dropping "
+                            + "its rows above the local high watermark (or all of them if there "
+                            + "are none)",
+                    group,
+                    tableBucket,
+                    e);
+            logTablet.resetColumnGroup(group);
+        }
     }
 
     private long processFetchResultFromRemoteStorage(

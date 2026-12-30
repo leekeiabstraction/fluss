@@ -110,6 +110,8 @@ import org.apache.fluss.rpc.messages.PbAdjustIsrRespForTable;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
 import org.apache.fluss.rpc.messages.PbBucketMetadata;
 import org.apache.fluss.rpc.messages.PbBucketOffset;
+import org.apache.fluss.rpc.messages.PbColumnGroupFetch;
+import org.apache.fluss.rpc.messages.PbColumnGroupHeld;
 import org.apache.fluss.rpc.messages.PbColumnGroupRecords;
 import org.apache.fluss.rpc.messages.PbCreateAclRespInfo;
 import org.apache.fluss.rpc.messages.PbDatabaseSummary;
@@ -1027,6 +1029,7 @@ public class ServerRpcMessageUtils {
 
     public static Map<TableBucket, FetchReqInfo> getFetchLogData(FetchLogRequest request) {
         Map<TableBucket, FetchReqInfo> fetchDataMap = new HashMap<>();
+        boolean fromFollower = request.getFollowerServerId() >= 0;
         for (PbFetchLogReqForTable fetchLogReqForTable : request.getTablesReqsList()) {
             long tableId = fetchLogReqForTable.getTableId();
             final int[] projectionFields;
@@ -1039,6 +1042,26 @@ public class ServerRpcMessageUtils {
             List<PbFetchLogReqForBucket> bucketsReqsList = fetchLogReqForTable.getBucketsReqsList();
             for (PbFetchLogReqForBucket fetchLogReqForBucket : bucketsReqsList) {
                 int bucketId = fetchLogReqForBucket.getBucketId();
+                // FIP-45: a follower's cursors and a reader's held rows are different fields and
+                // each is only read from its kind of sender; the other one is ignored if it is
+                // present (also when both are), so that a reader's hint can never be taken for
+                // a follower's log end offset.
+                Map<String, Long> columnGroupFetchOffsets = Collections.emptyMap();
+                Map<String, Long> columnGroupHeldEndOffsets = Collections.emptyMap();
+                if (!fromFollower && fetchLogReqForBucket.getColumnGroupsHeldsCount() > 0) {
+                    columnGroupHeldEndOffsets = new HashMap<>();
+                    for (PbColumnGroupHeld held : fetchLogReqForBucket.getColumnGroupsHeldsList()) {
+                        columnGroupHeldEndOffsets.put(held.getGroupName(), held.getHeldEndOffset());
+                    }
+                }
+                if (fromFollower && fetchLogReqForBucket.getColumnGroupFetchesCount() > 0) {
+                    columnGroupFetchOffsets = new HashMap<>();
+                    for (PbColumnGroupFetch groupFetch :
+                            fetchLogReqForBucket.getColumnGroupFetchesList()) {
+                        columnGroupFetchOffsets.put(
+                                groupFetch.getGroupName(), groupFetch.getFetchOffset());
+                    }
+                }
                 fetchDataMap.put(
                         new TableBucket(
                                 tableId,
@@ -1050,7 +1073,12 @@ public class ServerRpcMessageUtils {
                                 tableId,
                                 fetchLogReqForBucket.getFetchOffset(),
                                 fetchLogReqForBucket.getMaxFetchBytes(),
-                                projectionFields));
+                                projectionFields,
+                                columnGroupFetchOffsets,
+                                !fromFollower && fetchLogReqForBucket.hasBaseHeldEndOffset()
+                                        ? fetchLogReqForBucket.getBaseHeldEndOffset()
+                                        : -1L,
+                                columnGroupHeldEndOffsets));
             }
         }
 
@@ -1169,6 +1197,12 @@ public class ServerRpcMessageUtils {
                                     .addColumnGroup()
                                     .setGroupName(groupResult.getGroupName())
                                     .setHighWatermark(groupResult.getHighWatermark());
+                    if (groupResult.getLogStartOffset() >= 0) {
+                        pbGroup.setLogStartOffset(groupResult.getLogStartOffset());
+                    }
+                    if (groupResult.getLogEndOffset() >= 0) {
+                        pbGroup.setLogEndOffset(groupResult.getLogEndOffset());
+                    }
                     setRecords(pbGroup, groupResult.getRecords());
                 }
             }

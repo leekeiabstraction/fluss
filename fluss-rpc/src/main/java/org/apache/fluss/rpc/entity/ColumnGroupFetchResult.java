@@ -33,11 +33,40 @@ public final class ColumnGroupFetchResult {
     private final String groupName;
     private final long highWatermark;
     private final LogRecords records;
+    private final long logStartOffset;
+    private final long logEndOffset;
 
     public ColumnGroupFetchResult(String groupName, long highWatermark, LogRecords records) {
+        this(groupName, highWatermark, records, -1L, -1L);
+    }
+
+    public ColumnGroupFetchResult(
+            String groupName,
+            long highWatermark,
+            LogRecords records,
+            long logStartOffset,
+            long logEndOffset) {
         this.groupName = checkNotNull(groupName, "groupName");
         this.highWatermark = highWatermark;
         this.records = checkNotNull(records, "records");
+        this.logStartOffset = logStartOffset;
+        this.logEndOffset = logEndOffset;
+    }
+
+    /**
+     * The leader's column-group log end offset, or -1 when not reported. Only set on responses to
+     * follower fetches.
+     */
+    public long getLogEndOffset() {
+        return logEndOffset;
+    }
+
+    /**
+     * The first offset the leader's column-group log holds, or -1 when not reported. Only set on
+     * responses to follower fetches.
+     */
+    public long getLogStartOffset() {
+        return logStartOffset;
     }
 
     public String getGroupName() {

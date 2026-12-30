@@ -24,6 +24,7 @@ import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ArrowBatchData;
+import org.apache.fluss.record.BufferIndependentRecords;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.CompactedLogRecord;
 import org.apache.fluss.record.IndexedLogRecord;
@@ -68,7 +69,7 @@ public abstract class CompletedFetch {
 
     private final boolean isCheckCrcs;
     private final Iterator<LogRecordBatch> batches;
-    private final LogScannerStatus logScannerStatus;
+    protected final LogScannerStatus logScannerStatus;
     protected final LogRecordReadContext readContext;
 
     private LogRecordBatch currentBatch;
@@ -82,7 +83,15 @@ public abstract class CompletedFetch {
     private boolean isConsumed = false;
     private boolean initialized = false;
     // FIP-45: stitches column-group rows onto base rows; null when no group is projected
-    @Nullable private final ColumnGroupStitcher columnGroupStitcher;
+    @Nullable private ColumnGroupStitcher columnGroupStitcher;
+    // FIP-45: a decoded base record carried over from the previous fetch of this bucket, which
+    // ended at it for lack of column-group rows; it is the next record to emit
+    @Nullable private LogRecord pendingRecord;
+    // FIP-45: when rows that cannot be emitted are kept for the next fetch of the bucket, the
+    // base batches this fetch reads (the same object as "batches"); null when they are dropped
+    @Nullable private HeldBatches heldBaseBatches;
+    // the node this fetch was answered by, -1 when unknown
+    private int sourceNode = -1;
 
     public CompletedFetch(
             TableBucket tableBucket,
@@ -124,7 +133,54 @@ public abstract class CompletedFetch {
             long fetchOffset,
             long filteredEndOffset,
             @Nullable ColumnGroupStitcher columnGroupStitcher) {
+        this(
+                tableBucket,
+                tablePath,
+                error,
+                sizeInBytes,
+                highWatermark,
+                batches,
+                readContext,
+                logScannerStatus,
+                isCheckCrcs,
+                fetchOffset,
+                filteredEndOffset,
+                columnGroupStitcher,
+                null,
+                null);
+    }
+
+    /**
+     * @param carriedOver rows of the bucket held from the previous fetch (FIP-45): the base row and
+     *     batch this fetch resumes at, if base rows are held; their remaining batches are the head
+     *     of {@code heldBaseBatches}. Null when there are none
+     * @param heldBaseBatches when not null, the fetch keeps the rows it cannot emit (base rows and
+     *     the column-group rows in {@code columnGroupStitcher}), and {@code batches} must be this
+     *     object
+     */
+    CompletedFetch(
+            TableBucket tableBucket,
+            TablePath tablePath,
+            ApiError error,
+            int sizeInBytes,
+            long highWatermark,
+            Iterator<LogRecordBatch> batches,
+            LogRecordReadContext readContext,
+            LogScannerStatus logScannerStatus,
+            boolean isCheckCrcs,
+            long fetchOffset,
+            long filteredEndOffset,
+            @Nullable ColumnGroupStitcher columnGroupStitcher,
+            @Nullable RetainedRows carriedOver,
+            @Nullable HeldBatches heldBaseBatches) {
+        checkArgument(
+                heldBaseBatches == null || heldBaseBatches == batches,
+                "the held base batches must be the batches the fetch reads");
+        checkArgument(
+                heldBaseBatches == null || columnGroupStitcher != null,
+                "rows are only held with column groups projected");
         this.columnGroupStitcher = columnGroupStitcher;
+        this.heldBaseBatches = heldBaseBatches;
         this.tableBucket = tableBucket;
         this.tablePath = tablePath;
         this.error = error;
@@ -144,6 +200,13 @@ public abstract class CompletedFetch {
                 tableBucket);
         this.filteredEndOffset = filteredEndOffset;
         this.nextFetchOffset = fetchOffset;
+        if (carriedOver != null && carriedOver.pendingRecord() != null) {
+            // last, so that a failed construction leaves the carried-over rows with the caller
+            this.pendingRecord = carriedOver.pendingRecord();
+            this.currentBatch = carriedOver.currentBatch();
+            this.currentBatchSchemaId = carriedOver.currentBatchSchemaId();
+            this.records = carriedOver.takeRecords();
+        }
     }
 
     // TODO: optimize this to avoid deep copying the record.
@@ -221,6 +284,86 @@ public abstract class CompletedFetch {
         this.initialized = true;
     }
 
+    /** Records the node that answered this fetch. */
+    void setSourceNode(int sourceNode) {
+        this.sourceNode = sourceNode;
+    }
+
+    /**
+     * FIP-45: this fetch ends at {@link #nextFetchOffset} with rows of some stream left over: base
+     * rows from {@code record} on (it carried column-group rows for fewer offsets), or, with {@code
+     * record} null, column-group rows beyond the last base row. Keeps them for the next fetch of
+     * the bucket, if this fetch supports that. They are moved out of the response buffer, which is
+     * released with this fetch.
+     */
+    private void retainRows(@Nullable LogRecord record) {
+        if (heldBaseBatches == null || columnGroupStitcher == null) {
+            return;
+        }
+        if (record != null && record.logOffset() < heldBaseBatches.lastRunStart()) {
+            // Base batches behind a gap follow (a record batch filter dropped rows in
+            // between): "every base row up to the end" could not be said of them. The server
+            // sends base batches only as far as the group rows reach, so this is not expected;
+            // the rows are fetched again.
+            record = null;
+        }
+        boolean holdsGroupRows = columnGroupStitcher.retain(nextFetchOffset);
+        if (record == null && !holdsGroupRows) {
+            return;
+        }
+        LogRecord pending = null;
+        CloseableIterator<LogRecord> remaining = null;
+        LogRecordBatch batch = null;
+        HeldBatches held = null;
+        if (record != null) {
+            held = heldBaseBatches;
+            pending = record;
+            remaining = records;
+            batch = currentBatch;
+            // an open batch that was decoded into memory of the read context goes on as it is
+            HeldBatches.Detached replacement =
+                    held.detach(true, remaining instanceof BufferIndependentRecords);
+            if (replacement != null && !replacement.reopen) {
+                batch = replacement.batch;
+            } else if (replacement != null) {
+                // the batch moved into memory of its own: open it there, at the same record
+                if (remaining != null) {
+                    remaining.close();
+                }
+                batch = replacement.batch;
+                remaining = batch.records(readContext);
+                pending = null;
+                while (pending == null && remaining.hasNext()) {
+                    LogRecord next = remaining.next();
+                    if (next.logOffset() >= record.logOffset()) {
+                        pending = next;
+                    }
+                }
+                checkArgument(
+                        pending != null && pending.logOffset() == record.logOffset(),
+                        "Lost the record at offset %s of bucket %s while keeping it.",
+                        record.logOffset(),
+                        tableBucket);
+            }
+            // ownership of the open batch and of the batches moves: drain() must not touch them
+            records = null;
+            heldBaseBatches = null;
+        }
+        ColumnGroupStitcher stitcher = columnGroupStitcher;
+        columnGroupStitcher = null;
+        logScannerStatus.retainRows(
+                tableBucket,
+                new RetainedRows(
+                        nextFetchOffset,
+                        sourceNode,
+                        pending,
+                        remaining,
+                        batch,
+                        currentBatchSchemaId,
+                        held,
+                        stitcher));
+    }
+
     /**
      * Draining a {@link CompletedFetch} will signal that the data has been consumed and the
      * underlying resources are closed. This is somewhat analogous to {@link Closeable#close()
@@ -232,6 +375,11 @@ public abstract class CompletedFetch {
             maybeCloseRecordStream();
             if (columnGroupStitcher != null) {
                 columnGroupStitcher.close();
+            }
+            if (heldBaseBatches != null) {
+                // base batches that were not handed on to the next fetch
+                heldBaseBatches.clear();
+                heldBaseBatches = null;
             }
             cachedRecordException = null;
             isConsumed = true;
@@ -397,28 +545,52 @@ public abstract class CompletedFetch {
 
     private LogRecord nextFetchedRecord() throws Exception {
         while (true) {
-            if (records == null || !records.hasNext()) {
+            LogRecord record;
+            if (pendingRecord != null) {
+                record = pendingRecord;
+                pendingRecord = null;
+            } else if (records == null || !records.hasNext()) {
                 LogRecordBatch batch = nextFetchedBatch();
                 if (batch == null) {
                     return null;
                 }
-
                 currentBatchSchemaId = batch.schemaId();
                 records = batch.records(readContext);
+                continue;
             } else {
-                LogRecord record = records.next();
-                // skip any records out of range.
-                if (record.logOffset() >= nextFetchOffset) {
-                    if (columnGroupStitcher != null
-                            && !columnGroupStitcher.prepare(record.logOffset())) {
-                        // FIP-45: the fetch carried fewer column-group rows than base rows;
-                        // stop here and fetch again from this offset.
-                        nextFetchOffset = record.logOffset();
-                        drain();
-                        return null;
+                record = records.next();
+            }
+            // skip any records out of range.
+            if (record.logOffset() >= nextFetchOffset) {
+                if (columnGroupStitcher != null
+                        && !columnGroupStitcher.prepare(record.logOffset())) {
+                    // FIP-45: the fetch carried column-group rows for fewer offsets than base
+                    // rows. Stop here and fetch again from this offset; the base rows from here
+                    // on are kept so that they are not shipped and decoded again.
+                    if (record.logOffset() > nextFetchOffset
+                            && record.logOffset() >= columnGroupStitcher.responseWatermark()) {
+                        // The response leaves out base rows (a record batch filter dropped
+                        // them) and goes on at or beyond a watermark of a column group. A
+                        // response covers a range below every such watermark, and only base
+                        // rows of that range were looked at by the filter: moving on to
+                        // this record would skip rows nobody looked at. Fail instead.
+                        throw new IllegalStateException(
+                                String.format(
+                                        "The fetch of bucket %s at offset %s returned a base "
+                                                + "record at offset %s, behind a gap and not "
+                                                + "below the column group watermark %s of the "
+                                                + "same response.",
+                                        tableBucket,
+                                        nextFetchOffset,
+                                        record.logOffset(),
+                                        columnGroupStitcher.responseWatermark()));
                     }
-                    return record;
+                    nextFetchOffset = record.logOffset();
+                    retainRows(record);
+                    drain();
+                    return null;
                 }
+                return record;
             }
         }
     }
@@ -449,6 +621,8 @@ public abstract class CompletedFetch {
         } else if (filteredEndOffset != NO_FILTERED_END_OFFSET) {
             nextFetchOffset = filteredEndOffset;
         }
+        // FIP-45: the base rows are used up; column-group rows beyond them are kept
+        retainRows(null);
         drain();
     }
 

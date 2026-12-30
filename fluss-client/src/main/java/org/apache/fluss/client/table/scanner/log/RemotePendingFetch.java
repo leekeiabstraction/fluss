@@ -23,6 +23,8 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.remote.RemoteLogSegment;
 
+import javax.annotation.Nullable;
+
 /**
  * {@link RemotePendingFetch} is a {@link PendingFetch} that represents a pending fetch that waiting
  * for the remote log file fetched to local disk.
@@ -39,6 +41,7 @@ class RemotePendingFetch implements PendingFetch {
     private final LogRecordReadContext readContext;
     private final LogScannerStatus logScannerStatus;
     private final boolean isCheckCrc;
+    @Nullable private final ColumnGroupStitcher columnGroupStitcher;
 
     RemotePendingFetch(
             RemoteLogSegment remoteLogSegment,
@@ -49,7 +52,9 @@ class RemotePendingFetch implements PendingFetch {
             long highWatermark,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
-            boolean isCheckCrc) {
+            boolean isCheckCrc,
+            @Nullable ColumnGroupStitcher columnGroupStitcher) {
+        this.columnGroupStitcher = columnGroupStitcher;
         this.remoteLogSegment = remoteLogSegment;
         this.downloadFuture = downloadFuture;
         this.tablePath = tablePath;
@@ -83,11 +88,15 @@ class RemotePendingFetch implements PendingFetch {
                 logScannerStatus,
                 isCheckCrc,
                 fetchOffset,
-                downloadFuture.getRecycleCallback());
+                downloadFuture.getRecycleCallback(),
+                columnGroupStitcher);
     }
 
     @Override
     public void discard() {
+        if (columnGroupStitcher != null) {
+            columnGroupStitcher.close();
+        }
         downloadFuture.discard();
     }
 

@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
@@ -230,6 +231,17 @@ public final class LogTablet {
     /** The available start offset of the log tablet, maybe on local log or remote log. */
     public long logStartOffset() {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
+    }
+
+    /**
+     * The first offset whose rows this log still stores itself, locally or in remote log storage.
+     * Unlike {@link #logStartOffset()} it ignores the lake: rows that only survive in the lake
+     * cannot be enriched or stitched any more, and the lake start offset is loaded best effort, so
+     * it must not move the column groups (FIP-45). Only meaningful on the leader, which has loaded
+     * the remote log manifest.
+     */
+    public long logStorageStartOffset() {
+        return Math.min(localLogStartOffset(), remoteLogStartOffset);
     }
 
     public long localLogStartOffset() {
@@ -447,6 +459,10 @@ public final class LogTablet {
             ColumnGroupLog columnGroupLog =
                     ColumnGroupLog.load(
                             tabletDir, group, logConf, getTableBucket(), isCleanShutdown);
+            // the base log may have lost its unflushed tail: a replica never holds group rows
+            // for base rows it does not have
+            columnGroupLog.truncateTo(localLog.getLocalLogEndOffset());
+            flushOnRoll(columnGroupLog);
             columnGroupLogs.put(group, columnGroupLog);
             LOG.info("Loaded {} for bucket {}", columnGroupLog, getTableBucket());
         }
@@ -477,18 +493,19 @@ public final class LogTablet {
             ColumnGroupLog created =
                     ColumnGroupLog.load(
                             localLog.getLogTabletDir(), groupName, logConf, getTableBucket(), true);
+            flushOnRoll(created);
             columnGroupLogs.put(groupName, created);
             return created;
         }
     }
 
     /**
-     * The log end offset (enrichment watermark) of {@code groupName}; offsets below the base log
-     * start are trivially complete, so an absent group answers the base log start offset.
+     * The log end offset (enrichment watermark) of {@code groupName}; offsets below the log storage
+     * start offset are trivially complete, so an absent group answers that offset.
      */
     public long getColumnGroupLogEndOffset(String groupName) {
         ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
-        long logStart = logStartOffset();
+        long logStart = logStorageStartOffset();
         return columnGroupLog == null
                 ? logStart
                 : Math.max(columnGroupLog.logEndOffset(), logStart);
@@ -497,7 +514,7 @@ public final class LogTablet {
     /** The high watermark (committed enrichment watermark) of {@code groupName}. */
     public long getColumnGroupHighWatermark(String groupName) {
         ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
-        long logStart = logStartOffset();
+        long logStart = logStorageStartOffset();
         return columnGroupLog == null
                 ? logStart
                 : Math.max(columnGroupLog.highWatermark(), logStart);
@@ -512,7 +529,11 @@ public final class LogTablet {
      *       it is acknowledged as a duplicate (client replay), a batch straddling it or leaving a
      *       gap is rejected with the expected offset.
      *   <li>the last row must be below the base high watermark: enrichment never runs ahead of
-     *       replicated base rows.
+     *       replicated base rows. A batch that starts at the right offset but runs past it fails
+     *       with the retriable {@link ColumnGroupSourceNotCommittedException}.
+     *   <li>checks are made in this order: duplicate, truncated (below the base log start offset),
+     *       offset mismatch, not committed. Both the truncated and the mismatch error carry the
+     *       offset the group expects next.
      *   <li>offsets that base retention already removed are trivially complete: the group log is
      *       advanced to the base log start offset before validation.
      * </ul>
@@ -522,7 +543,7 @@ public final class LogTablet {
         synchronized (lock) {
             localLog.checkIfMemoryMappedBufferClosed();
             ColumnGroupLog columnGroupLog = getOrCreateColumnGroupLog(groupName);
-            long baseLogStart = logStartOffset();
+            long baseLogStart = logStorageStartOffset();
             long baseHighWatermark = getHighWatermark();
             if (columnGroupLog.logEndOffset() < baseLogStart) {
                 columnGroupLog.advanceStartOffsetTo(baseLogStart);
@@ -553,7 +574,8 @@ public final class LogTablet {
                         String.format(
                                 "Column group '%s' source offset %d of bucket %s is below the base "
                                         + "log start offset %d; the base rows have been deleted.",
-                                groupName, firstSourceOffset, getTableBucket(), baseLogStart));
+                                groupName, firstSourceOffset, getTableBucket(), baseLogStart),
+                        expected);
             }
             if (firstSourceOffset != expected) {
                 throw new InvalidColumnGroupOffsetException(
@@ -564,7 +586,9 @@ public final class LogTablet {
                         expected);
             }
             if (lastSourceOffset >= baseHighWatermark) {
-                throw new InvalidColumnGroupOffsetException(
+                // retriable and distinct from an offset mismatch: the batch is well placed, the
+                // base rows are just not committed yet (e.g. a fresh leader's HW trails briefly)
+                throw new ColumnGroupSourceNotCommittedException(
                         String.format(
                                 "Column group '%s' rows [%d, %d] of bucket %s run past the base "
                                         + "log high watermark %d; enrichment cannot run ahead of "
@@ -573,10 +597,158 @@ public final class LogTablet {
                                 firstSourceOffset,
                                 lastSourceOffset,
                                 getTableBucket(),
-                                baseHighWatermark),
-                        expected);
+                                baseHighWatermark));
             }
             return columnGroupLog.append(records, firstSourceOffset, clock.milliseconds());
+        }
+    }
+
+    /**
+     * The log end offset of {@code groupName} exactly as this replica holds it (0 when it holds
+     * nothing). This is what a follower reports to the leader and what the column-group high
+     * watermark is computed from: unlike {@link #getColumnGroupLogEndOffset(String)} it never
+     * credits the base log start offset, which only the leader knows reliably.
+     */
+    public long getColumnGroupLocalLogEndOffset(String groupName) {
+        ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
+        return columnGroupLog == null ? 0L : columnGroupLog.logEndOffset();
+    }
+
+    /**
+     * Appends column-group batches replicated from the leader (follower only).
+     *
+     * <ul>
+     *   <li>when the local group log ends beyond the leader's ({@code leaderLogEndOffset}), it is
+     *       truncated down to it: those rows are not the leader's;
+     *   <li>when the leader's group log starts beyond the local group log end (the leader dropped
+     *       the range through base retention), the local group log moves forward to the leader's
+     *       start, provided the local base log has reached it. This is the only way a follower's
+     *       group log start moves: a follower never applies the retention rule from its own view of
+     *       the base log start offset, which is unreliable until the leader's remote offsets reach
+     *       it;
+     *   <li>batches entirely below the local group log end are skipped, the remaining ones must be
+     *       contiguous with it;
+     *   <li>only batches that end below the local base log end offset are appended: a replica never
+     *       holds group rows for base rows it does not have. The rest is fetched again later;
+     *   <li>the local group high watermark becomes {@code min(leaderHighWatermark, local group log
+     *       end offset)}, never moving backwards.
+     * </ul>
+     *
+     * @return the number of bytes appended
+     */
+    public int appendColumnsAsFollower(
+            String groupName,
+            MemoryLogRecords records,
+            long leaderLogStartOffset,
+            long leaderLogEndOffset,
+            long leaderHighWatermark)
+            throws IOException {
+        synchronized (lock) {
+            localLog.checkIfMemoryMappedBufferClosed();
+            ColumnGroupLog columnGroupLog = getOrCreateColumnGroupLog(groupName);
+            long baseLogEndOffset = localLog.getLocalLogEndOffset();
+            if (leaderLogEndOffset >= 0 && columnGroupLog.logEndOffset() > leaderLogEndOffset) {
+                LOG.warn(
+                        "Column group '{}' of bucket {} ends at {} beyond the leader's {}, "
+                                + "truncating it",
+                        groupName,
+                        getTableBucket(),
+                        columnGroupLog.logEndOffset(),
+                        leaderLogEndOffset);
+                columnGroupLog.truncateTo(leaderLogEndOffset);
+            }
+            if (leaderLogStartOffset > columnGroupLog.logEndOffset()
+                    && leaderLogStartOffset <= baseLogEndOffset) {
+                columnGroupLog.advanceStartOffsetTo(leaderLogStartOffset);
+            }
+
+            long groupLogEndOffset = columnGroupLog.logEndOffset();
+            int start = -1;
+            int end = 0;
+            int position = 0;
+            for (LogRecordBatch batch : records.batches()) {
+                int batchSize = batch.sizeInBytes();
+                if (batch.lastLogOffset() >= baseLogEndOffset) {
+                    break;
+                }
+                if (start < 0) {
+                    if (batch.lastLogOffset() < groupLogEndOffset) {
+                        // already held, e.g. the leader re-sent a batch
+                        position += batchSize;
+                        continue;
+                    }
+                    start = position;
+                }
+                position += batchSize;
+                end = position;
+            }
+
+            int appendedBytes = 0;
+            if (start >= 0 && end > start) {
+                MemoryLogRecords toAppend =
+                        MemoryLogRecords.pointToMemory(
+                                records.getMemorySegment(),
+                                records.getPosition() + start,
+                                end - start);
+                columnGroupLog.appendAsFollower(toAppend);
+                appendedBytes = end - start;
+            }
+            columnGroupLog.maybeIncrementHighWatermark(leaderHighWatermark);
+            return appendedBytes;
+        }
+    }
+
+    /**
+     * Truncates every column-group log to its own high watermark. Called when this replica becomes
+     * a follower of a new leader epoch, together with the truncation of the base log to its high
+     * watermark: group rows above the group high watermark were never committed, and the new leader
+     * may accept different rows for those offsets.
+     */
+    public void truncateColumnGroupsToHighWatermark() throws IOException {
+        synchronized (lock) {
+            for (ColumnGroupLog columnGroupLog : columnGroupLogs.values()) {
+                columnGroupLog.truncateTo(columnGroupLog.highWatermark());
+            }
+        }
+    }
+
+    /**
+     * Cuts every column-group log back to the local base log end offset. Called when this replica
+     * becomes leader: a replica must never serve group rows for offsets whose base rows it does not
+     * hold (the base rows a new leader accepts there may be different ones).
+     */
+    public void truncateColumnGroupsToBaseLogEnd() throws IOException {
+        synchronized (lock) {
+            long baseLogEndOffset = localLog.getLocalLogEndOffset();
+            for (ColumnGroupLog columnGroupLog : columnGroupLogs.values()) {
+                columnGroupLog.truncateTo(baseLogEndOffset);
+            }
+        }
+    }
+
+    /**
+     * Called by a follower whose log of {@code groupName} does not line up with the batches the
+     * leader ships. The rows above the local group high watermark are the ones that can differ from
+     * the leader's, so they are dropped first and the committed rows are kept. Only when nothing
+     * above the high watermark is left to drop is the whole group log dropped and restarted at 0,
+     * to be replicated again from the leader's start.
+     *
+     * @return true when the whole group log was dropped
+     */
+    public boolean resetColumnGroup(String groupName) throws IOException {
+        synchronized (lock) {
+            ColumnGroupLog columnGroupLog = columnGroupLogs.get(groupName);
+            if (columnGroupLog == null) {
+                return false;
+            }
+            long highWatermark = columnGroupLog.highWatermark();
+            if (columnGroupLog.logEndOffset() > highWatermark
+                    && highWatermark > columnGroupLog.logStartOffset()) {
+                columnGroupLog.truncateTo(highWatermark);
+                return false;
+            }
+            columnGroupLog.truncateFullyAndStartAt(0L);
+            return true;
         }
     }
 
@@ -592,6 +764,42 @@ public final class LogTablet {
             return MemoryLogRecords.EMPTY;
         }
         return columnGroupLog.read(startOffset, endOffsetInclusive, maxBytes);
+    }
+
+    /**
+     * Flushes every column-group log to disk. A group that fails to flush is logged and does not
+     * keep the others, or the base log, from being flushed: its rows are re-established from the
+     * other replicas or appended again, and recovery checks every group segment anyway.
+     */
+    public void flushColumnGroups() {
+        // Not under the tablet lock: appends go on while segments are synced, as for the base
+        // log. The map is concurrent; a group created meanwhile is flushed the next time.
+        for (Map.Entry<String, ColumnGroupLog> entry : columnGroupLogs.entrySet()) {
+            try {
+                entry.getValue().flush();
+            } catch (Exception e) {
+                LOG.error(
+                        "Failed to flush column group '{}' of bucket {}.",
+                        entry.getKey(),
+                        getTableBucket(),
+                        e);
+            }
+        }
+    }
+
+    /** Has a rolled segment of a column-group log flushed on the scheduler, like a base segment. */
+    private void flushOnRoll(ColumnGroupLog columnGroupLog) {
+        columnGroupLog.setRollListener(
+                () ->
+                        scheduler.scheduleOnce(
+                                "flush-column-group-log",
+                                () -> {
+                                    try {
+                                        columnGroupLog.flush();
+                                    } catch (IOException e) {
+                                        throw new LogStorageException(e);
+                                    }
+                                }));
     }
 
     /**
@@ -1246,6 +1454,14 @@ public final class LogTablet {
         long flushOffset = includingOffset ? offset + 1 : offset;
         String includingOffsetStr = includingOffset ? "inclusive" : "exclusive";
 
+        // FIP-45: the column-group logs are flushed whenever the base log is (when a base
+        // segment rolls, on the scheduler, and on clean shutdown); each of their own segments
+        // is also flushed on the scheduler when it rolls. Rows of a group can arrive long after
+        // their base rows were flushed, so this does not depend on the base recovery point.
+        if (!columnGroupLogs.isEmpty()) {
+            flushColumnGroups();
+        }
+
         if (flushOffset > localLog.getRecoveryPoint()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug(
@@ -1376,8 +1592,13 @@ public final class LogTablet {
         synchronized (lock) {
             try {
                 localLog.truncateFullyAndStartAt(newOffset);
+                // FIP-45: restarting the base log at a later offset (a follower bootstrapping
+                // from remote storage or from the leader's local start) says nothing about the
+                // column groups: their rows for the skipped range are not in remote storage, so
+                // the group logs keep what they hold and keep replicating from their own end
+                // offsets. They are only cut back when they would run past the base log.
                 for (ColumnGroupLog columnGroupLog : columnGroupLogs.values()) {
-                    columnGroupLog.truncateFullyAndStartAt(newOffset);
+                    columnGroupLog.truncateTo(newOffset);
                 }
                 writerStateManager.truncateFullyAndStartAt(newOffset);
                 rebuildWriterState(newOffset, writerStateManager);
@@ -1401,6 +1622,10 @@ public final class LogTablet {
             try {
                 localLog.checkIfMemoryMappedBufferClosed();
                 writerExpireCheck.cancel(true);
+                for (ColumnGroupLog columnGroupLog : columnGroupLogs.values()) {
+                    columnGroupLog.drop();
+                }
+                columnGroupLogs.clear();
                 localLog.deleteAllSegments();
                 localLog.deleteEmptyDir();
             } catch (IOException e) {

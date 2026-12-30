@@ -88,6 +88,76 @@ class DefaultCompletedFetch extends CompletedFetch {
         this.parsedByteBuf = parsedByteBuf;
     }
 
+    /**
+     * A fetch of a projection touching column groups (FIP-45) that continues the rows held from the
+     * previous fetch of the bucket ({@code carriedOver}, may be null) and keeps the rows it cannot
+     * emit itself. {@code columnGroupStitcher} is the one of {@code carriedOver}, if there is one,
+     * and already has the column-group rows of this result. If the constructor throws, {@code
+     * carriedOver} is still the caller's to release.
+     */
+    DefaultCompletedFetch(
+            TableBucket tableBucket,
+            TablePath tablePath,
+            FetchLogResultForBucket fetchLogResultForBucket,
+            LogRecordReadContext readContext,
+            LogScannerStatus logScannerStatus,
+            boolean isCheckCrc,
+            Long fetchOffset,
+            @Nullable ByteBuf parsedByteBuf,
+            ColumnGroupStitcher columnGroupStitcher,
+            @Nullable RetainedRows carriedOver) {
+        this(
+                tableBucket,
+                tablePath,
+                fetchLogResultForBucket,
+                readContext,
+                logScannerStatus,
+                isCheckCrc,
+                fetchOffset,
+                parsedByteBuf,
+                columnGroupStitcher,
+                carriedOver,
+                carriedOver == null || carriedOver.baseBatches() == null
+                        ? new HeldBatches()
+                        : carriedOver.baseBatches());
+    }
+
+    private DefaultCompletedFetch(
+            TableBucket tableBucket,
+            TablePath tablePath,
+            FetchLogResultForBucket fetchLogResultForBucket,
+            LogRecordReadContext readContext,
+            LogScannerStatus logScannerStatus,
+            boolean isCheckCrc,
+            Long fetchOffset,
+            @Nullable ByteBuf parsedByteBuf,
+            ColumnGroupStitcher columnGroupStitcher,
+            @Nullable RetainedRows carriedOver,
+            HeldBatches heldBaseBatches) {
+        super(
+                tableBucket,
+                tablePath,
+                fetchLogResultForBucket.getError(),
+                fetchLogResultForBucket.recordsOrEmpty().sizeInBytes(),
+                fetchLogResultForBucket.getHighWatermark(),
+                heldBaseBatches,
+                readContext,
+                logScannerStatus,
+                isCheckCrc,
+                fetchOffset,
+                fetchLogResultForBucket.getFilteredEndOffset(),
+                columnGroupStitcher,
+                carriedOver,
+                heldBaseBatches);
+        // The response buffer is kept until drain(): the base and column-group batches of the
+        // response are read in place. What is left over then is copied out of it.
+        this.parsedByteBuf = parsedByteBuf;
+        heldBaseBatches.add(fetchLogResultForBucket.recordsOrEmpty());
+        if (carriedOver != null) {
+            carriedOver.markHandedOver();
+        }
+    }
+
     @Override
     void drain() {
         try {

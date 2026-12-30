@@ -24,6 +24,8 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.protocol.ApiError;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 
 /**
@@ -48,6 +50,35 @@ class RemoteCompletedFetch extends CompletedFetch {
             boolean isCheckCrc,
             long fetchOffset,
             Runnable recycleCallback) {
+        this(
+                tableBucket,
+                tablePath,
+                fileLogRecords,
+                highWatermark,
+                readContext,
+                logScannerStatus,
+                isCheckCrc,
+                fetchOffset,
+                recycleCallback,
+                null);
+    }
+
+    /**
+     * @param columnGroupStitcher FIP-45: the rows of the projected column groups that came inline
+     *     with the fetch response, to stitch onto the base rows of the remote segment; null when no
+     *     column group is projected
+     */
+    RemoteCompletedFetch(
+            TableBucket tableBucket,
+            TablePath tablePath,
+            FileLogRecords fileLogRecords,
+            long highWatermark,
+            LogRecordReadContext readContext,
+            LogScannerStatus logScannerStatus,
+            boolean isCheckCrc,
+            long fetchOffset,
+            Runnable recycleCallback,
+            @Nullable ColumnGroupStitcher columnGroupStitcher) {
         super(
                 tableBucket,
                 tablePath,
@@ -59,7 +90,8 @@ class RemoteCompletedFetch extends CompletedFetch {
                 logScannerStatus,
                 isCheckCrc,
                 fetchOffset,
-                CompletedFetch.NO_FILTERED_END_OFFSET);
+                CompletedFetch.NO_FILTERED_END_OFFSET,
+                columnGroupStitcher);
         this.fileLogRecords = fileLogRecords;
         this.recycleCallback = recycleCallback;
     }

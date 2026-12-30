@@ -21,35 +21,46 @@ package org.apache.fluss.rpc.entity;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 
-/** Result of a produce-log-columns (FIP-45 column-group append) request for one bucket. */
+/**
+ * Result of a produce-log-columns (FIP-45 column-group append) request for one bucket. The write
+ * log end offset of the result is the exclusive end of the appended rows: with {@code acks=all} the
+ * response is held until the column group's high watermark reaches it.
+ */
 @Internal
-public class ProduceLogColumnsResultForBucket extends ResultForBucket {
+public class ProduceLogColumnsResultForBucket extends WriteResultForBucket {
     private final long logEndOffset;
     private final long highWatermark;
     private final long expectedSourceOffset;
 
     public ProduceLogColumnsResultForBucket(
             TableBucket tableBucket, long logEndOffset, long highWatermark) {
-        this(tableBucket, logEndOffset, highWatermark, -1L, ApiError.NONE);
+        this(tableBucket, logEndOffset, logEndOffset, highWatermark, -1L, ApiError.NONE);
+    }
+
+    public ProduceLogColumnsResultForBucket(
+            TableBucket tableBucket, long writeEndOffset, long logEndOffset, long highWatermark) {
+        this(tableBucket, writeEndOffset, logEndOffset, highWatermark, -1L, ApiError.NONE);
     }
 
     public ProduceLogColumnsResultForBucket(TableBucket tableBucket, ApiError error) {
-        this(tableBucket, -1L, -1L, -1L, error);
+        this(tableBucket, -1L, -1L, -1L, -1L, error);
     }
 
     public ProduceLogColumnsResultForBucket(
             TableBucket tableBucket, ApiError error, long expectedSourceOffset) {
-        this(tableBucket, -1L, -1L, expectedSourceOffset, error);
+        this(tableBucket, -1L, -1L, -1L, expectedSourceOffset, error);
     }
 
     private ProduceLogColumnsResultForBucket(
             TableBucket tableBucket,
+            long writeEndOffset,
             long logEndOffset,
             long highWatermark,
             long expectedSourceOffset,
             ApiError error) {
-        super(tableBucket, error);
+        super(tableBucket, writeEndOffset, error);
         this.logEndOffset = logEndOffset;
         this.highWatermark = highWatermark;
         this.expectedSourceOffset = expectedSourceOffset;
@@ -68,5 +79,29 @@ public class ProduceLogColumnsResultForBucket extends ResultForBucket {
     /** The source offset the server expected, or -1 if not applicable. */
     public long getExpectedSourceOffset() {
         return expectedSourceOffset;
+    }
+
+    /** A copy of this result reporting {@code highWatermark} as the group's high watermark. */
+    public ProduceLogColumnsResultForBucket withHighWatermark(long highWatermark) {
+        return new ProduceLogColumnsResultForBucket(
+                tableBucket,
+                getWriteLogEndOffset(),
+                logEndOffset,
+                highWatermark,
+                expectedSourceOffset,
+                getError());
+    }
+
+    @Override
+    public <T extends WriteResultForBucket> T copy(Errors newError) {
+        //noinspection unchecked
+        return (T)
+                new ProduceLogColumnsResultForBucket(
+                        tableBucket,
+                        getWriteLogEndOffset(),
+                        logEndOffset,
+                        highWatermark,
+                        expectedSourceOffset,
+                        newError.toApiError());
     }
 }

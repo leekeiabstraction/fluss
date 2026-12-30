@@ -20,6 +20,7 @@ package org.apache.fluss.rpc.protocol;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.CorruptMessageException;
@@ -293,7 +294,7 @@ public enum Errors {
     INVALID_COLUMN_GROUP_OFFSET(
             74,
             "The appendColumns first source offset does not match the column group's log end "
-                    + "offset, or the batch runs past the base log high watermark.",
+                    + "offset.",
             InvalidColumnGroupOffsetException::new),
     COLUMN_GROUP_SOURCE_OFFSET_TRUNCATED(
             75,
@@ -307,7 +308,12 @@ public enum Errors {
     INVALID_COLUMN_GROUP_CONFIG(
             77,
             "The column-group declaration is structurally invalid.",
-            InvalidColumnGroupConfigException::new);
+            InvalidColumnGroupConfigException::new),
+    COLUMN_GROUP_SOURCE_NOT_COMMITTED(
+            78,
+            "The appendColumns batch runs past the base log high watermark; the base rows are "
+                    + "not committed yet. Retry once the high watermark has advanced.",
+            ColumnGroupSourceNotCommittedException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

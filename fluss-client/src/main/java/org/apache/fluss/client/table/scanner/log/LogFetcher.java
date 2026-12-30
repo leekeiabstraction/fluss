@@ -30,6 +30,7 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
@@ -37,11 +38,13 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
+import org.apache.fluss.rpc.entity.ColumnGroupFetchResult;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
@@ -71,12 +74,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.getFetchLogResultForBucket;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /* This file is based on source code of Apache Kafka Project (https://kafka.apache.org/), licensed by the Apache
@@ -100,6 +107,10 @@ public class LogFetcher implements Closeable {
     private final boolean isCheckCrcs;
     private final LogScannerStatus logScannerStatus;
     private final LogFetchBuffer logFetchBuffer;
+    // FIP-45: rows received for projections touching column groups, from the batch headers
+    private final AtomicLong baseRowsReceived = new AtomicLong();
+    private final AtomicLong columnGroupRowsReceived = new AtomicLong();
+    private final AtomicLong columnGroupBucketResponses = new AtomicLong();
     private final LogFetchCollector logFetchCollector;
     private final ArrowLogFetchCollector arrowLogFetchCollector;
     private final RemoteLogDownloader remoteLogDownloader;
@@ -184,6 +195,7 @@ public class LogFetcher implements Closeable {
         Set<TableBucket> retainedBuckets =
                 new HashSet<>(logScannerStatus.fetchableBuckets(ignored -> true));
         logFetchBuffer.retainAll(retainedBuckets);
+        logScannerStatus.dropRetainedRows(tb -> tb.getTableId() == tableId);
         tableReadContext.close();
     }
 
@@ -327,8 +339,22 @@ public class LogFetcher implements Closeable {
         Map<Long, TableReadContext> requestedTableContexts = new HashMap<>();
         Set<Long> tableIdsInFetchRequest = new HashSet<>();
         Set<TablePartition> tablePartitionsInFetchRequest = new HashSet<>();
+        Map<TableBucket, RetainedRows> retainedRows = new HashMap<>();
         for (PbFetchLogReqForTable fetchTableRequest : fetchLogRequest.getTablesReqsList()) {
             long tableId = fetchTableRequest.getTableId();
+            for (PbFetchLogReqForBucket bucketReq : fetchTableRequest.getBucketsReqsList()) {
+                if (bucketReq.hasBaseHeldEndOffset() || bucketReq.getColumnGroupsHeldsCount() > 0) {
+                    TableBucket tb =
+                            new TableBucket(
+                                    tableId,
+                                    bucketReq.hasPartitionId() ? bucketReq.getPartitionId() : null,
+                                    bucketReq.getBucketId());
+                    RetainedRows retained = logScannerStatus.retainedRows(tb);
+                    if (retained != null) {
+                        retainedRows.put(tb, retained);
+                    }
+                }
+            }
             TableReadContext tableReadContext = tableReadContexts.get(tableId);
             if (tableReadContext == null) {
                 LOG.warn(
@@ -350,6 +376,7 @@ public class LogFetcher implements Closeable {
         }
         return new FetchRequestContext(
                 requestedTableContexts,
+                retainedRows,
                 new TableOrPartitions(
                         tableIdsInFetchRequest.isEmpty() ? null : tableIdsInFetchRequest,
                         tablePartitionsInFetchRequest.isEmpty()
@@ -386,6 +413,9 @@ public class LogFetcher implements Closeable {
             }
 
             LOG.error("Failed to fetch log from node {}", destination, e);
+            // FIP-45: base rows held for the failed fetch are dropped, the next fetch of those
+            // buckets starts from scratch
+            fetchRequestContext.retainedRows.forEach(logScannerStatus::dropRetainedRows);
             // if is invalid metadata exception, we need to clear table bucket meta
             // to enable another round of log fetch to request new medata
             if (e instanceof InvalidMetadataException) {
@@ -458,37 +488,123 @@ public class LogFetcher implements Closeable {
                                         + "unsubscribed.",
                                 tb);
                     } else {
-                        if (fetchResultForBucket.fetchFromRemote()) {
+                        // FIP-45: the request may have announced rows held for this bucket;
+                        // the response then carries, for each stream, only the records beyond
+                        // them.
+                        RetainedRows announced = fetchRequestContext.retainedRows.get(tb);
+                        RetainedRows carriedOver = null;
+                        if (trc.stitchesColumnGroups()) {
+                            columnGroupBucketResponses.incrementAndGet();
+                        }
+                        if (announced != null) {
+                            boolean selfContained =
+                                    fetchResultForBucket.getErrorCode() != Errors.NONE.code()
+                                            || fetchResultForBucket.fetchFromRemote();
+                            if (selfContained || fetchOffset != announced.nextOffset()) {
+                                // an error, a fetch answered from remote storage, or a
+                                // position that moved meanwhile: drop what was held
+                                logScannerStatus.dropRetainedRows(tb, announced);
+                                if (!selfContained) {
+                                    // the response only makes sense with the held rows
+                                    continue;
+                                }
+                            } else if (carriesNoRecords(fetchResultForBucket)
+                                    && !fetchResultForBucket.hasFilteredEndOffset()) {
+                                // Nothing new to emit: keep holding the rows. (A response
+                                // without records but with a filtered end offset is not
+                                // nothing: the position moves past base rows that the filter
+                                // dropped, and the rows held are looked at again from there.)
+                                continue;
+                            } else if (!logScannerStatus.takeRetainedRows(tb, announced)) {
+                                // dropped meanwhile (seek, unsubscribe)
+                                continue;
+                            } else {
+                                carriedOver = announced;
+                            }
+                        } else if (trc.stitchesColumnGroups()) {
+                            // a response that was not asked for with the rows held now cannot
+                            // be combined with them
+                            logScannerStatus.dropRetainedRows(tb);
+                        }
+                        if (fetchResultForBucket.fetchFromRemote()
+                                && trc.missesColumnGroupRows(fetchResultForBucket)) {
+                            // FIP-45: remote base rows can only be returned together with
+                            // the rows of the projected column groups, which the server sends
+                            // inline. Without them nothing can be stitched: do not download
+                            // the segment, fetch again.
+                            LOG.debug(
+                                    "Ignoring remote log fetch info for bucket {} at offset {} "
+                                            + "as it carries no rows of the projected column "
+                                            + "groups.",
+                                    tb,
+                                    fetchOffset);
+                        } else if (fetchResultForBucket.fetchFromRemote()) {
+                            if (trc.stitchesColumnGroups()) {
+                                // the group rows sent inline with the remote segment; the
+                                // base rows of the segment are downloaded, not sent
+                                countReceivedRows(fetchResultForBucket);
+                            }
                             pendRemoteFetches(
                                     trc,
                                     fetchResultForBucket.remoteLogFetchInfo(),
                                     fetchOffset,
-                                    fetchResultForBucket.getHighWatermark());
+                                    fetchResultForBucket.getHighWatermark(),
+                                    trc.newColumnGroupStitcher(
+                                            copyColumnGroupsToHeap(fetchResultForBucket),
+                                            isCheckCrcs));
                         } else {
                             LogRecords logRecords = fetchResultForBucket.recordsOrEmpty();
                             boolean hasRecords = !MemoryLogRecords.EMPTY.equals(logRecords);
+                            ColumnGroupStitcher stitcher =
+                                    carriedOver != null
+                                            ? carriedOver.stitcher()
+                                            : trc.newBucketStitcher(tb, isCheckCrcs);
+                            if (stitcher != null) {
+                                stitcher.add(fetchResultForBucket.columnGroups());
+                                countReceivedRows(fetchResultForBucket);
+                            }
                             if (hasRecords
+                                    || carriedOver != null
                                     || fetchResultForBucket.getErrorCode() != Errors.NONE.code()
                                     || fetchResultForBucket.hasFilteredEndOffset()) {
                                 // Retain the parsed buffer so it stays alive while
-                                // this CompletedFetch's records are being consumed.
-                                if (hasRecords && parsedByteBuf != null) {
+                                // this CompletedFetch's records are being consumed. (With
+                                // carried-over base rows the response may hold column-group
+                                // rows only, which live in the same buffer.)
+                                boolean usesBuffer =
+                                        (hasRecords || stitcher != null) && parsedByteBuf != null;
+                                if (usesBuffer) {
                                     parsedByteBuf.retain();
                                 }
-                                logFetchBuffer.add(
-                                        new DefaultCompletedFetch(
-                                                tb,
-                                                tablePathForResp,
-                                                fetchResultForBucket,
-                                                trc.readContext,
-                                                logScannerStatus,
-                                                // skipping CRC check if projection push downed as
-                                                // the data is pruned
-                                                isCheckCrcs,
-                                                fetchOffset,
-                                                hasRecords ? parsedByteBuf : null,
-                                                trc.newColumnGroupStitcher(
-                                                        fetchResultForBucket, isCheckCrcs)));
+                                DefaultCompletedFetch completedFetch;
+                                try {
+                                    completedFetch =
+                                            newCompletedFetch(
+                                                    tb,
+                                                    tablePathForResp,
+                                                    fetchResultForBucket,
+                                                    trc.baseContext(tb),
+                                                    fetchOffset,
+                                                    usesBuffer ? parsedByteBuf : null,
+                                                    stitcher,
+                                                    carriedOver);
+                                } catch (RuntimeException e) {
+                                    // nothing took over the rows held or the buffer
+                                    if (carriedOver != null) {
+                                        carriedOver.release();
+                                    }
+                                    if (stitcher != null) {
+                                        stitcher.close();
+                                    }
+                                    if (usesBuffer) {
+                                        parsedByteBuf.release();
+                                    }
+                                    throw e;
+                                }
+                                completedFetch.setSourceNode(destination);
+                                logFetchBuffer.add(completedFetch);
+                            } else if (stitcher != null) {
+                                stitcher.close();
                             }
                         }
                     }
@@ -504,6 +620,129 @@ public class LogFetcher implements Closeable {
             LOG.debug("Removing pending request for node: {}", destination);
             nodesWithPendingFetchRequests.remove(destination);
         }
+    }
+
+    /** Whether a result has neither base records nor records of any column group. */
+    private static boolean carriesNoRecords(FetchLogResultForBucket result) {
+        if (result.recordsOrEmpty().sizeInBytes() > 0) {
+            return false;
+        }
+        for (ColumnGroupFetchResult group : result.columnGroups().values()) {
+            if (group.getRecords().sizeInBytes() > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** FIP-45: counts, from the batch headers, the rows a response brought for a stitched read. */
+    private void countReceivedRows(FetchLogResultForBucket result) {
+        for (LogRecordBatch batch : result.recordsOrEmpty().batches()) {
+            baseRowsReceived.addAndGet(batch.getRecordCount());
+        }
+        for (ColumnGroupFetchResult group : result.columnGroups().values()) {
+            for (LogRecordBatch batch : group.getRecords().batches()) {
+                columnGroupRowsReceived.addAndGet(batch.getRecordCount());
+            }
+        }
+    }
+
+    /** FIP-45: what was received for projections touching column groups, and what is held. */
+    ColumnGroupReadStats columnGroupReadStats() {
+        return new ColumnGroupReadStats(
+                baseRowsReceived.get(),
+                columnGroupRowsReceived.get(),
+                logScannerStatus.retainedBytes(),
+                logScannerStatus.maxRetainedBytes(),
+                logScannerStatus.retainedRows(),
+                logScannerStatus.maxRetainedRows(),
+                openBucketContexts(),
+                bucketContextAllocatedBytes(),
+                columnGroupBucketResponses.get());
+    }
+
+    private synchronized long bucketContextAllocatedBytes() {
+        long bytes = 0;
+        for (TableReadContext trc : tableReadContexts.values()) {
+            bytes += trc.bucketContextAllocatedBytes();
+        }
+        return bytes;
+    }
+
+    /** The number of per-bucket read contexts that are open. */
+    @VisibleForTesting
+    synchronized int openBucketContexts() {
+        int count = 0;
+        for (TableReadContext trc : tableReadContexts.values()) {
+            count += trc.openBucketContexts();
+        }
+        return count;
+    }
+
+    /**
+     * FIP-45: closes the per-bucket read contexts of buckets that are no longer subscribed and have
+     * nothing buffered.
+     *
+     * <p>This cannot close contexts under a fetch that is being built: the response handler builds
+     * a fetch from the contexts of its bucket and adds it to the buffer while it holds the monitor
+     * of this fetcher, which this method needs too, so the fetch is either not started or already
+     * buffered when the buckets in use are looked up here. Fetches leave the buffer on the thread
+     * that polls the scanner, which is also the only one that calls this method.
+     */
+    private synchronized void closeContextsOfUnassignedBuckets() {
+        Set<TableBucket> buffered = null;
+        for (TableReadContext trc : tableReadContexts.values()) {
+            if (trc.openBucketContexts() == 0) {
+                continue;
+            }
+            if (buffered == null) {
+                buffered = logFetchBuffer.bufferedBuckets();
+            }
+            Set<TableBucket> inUse = buffered;
+            trc.closeBucketContexts(
+                    tb -> logScannerStatus.getBucketOffset(tb) == null && !inUse.contains(tb));
+        }
+    }
+
+    /**
+     * The completed fetch of a response answered from the tablet server's local log. With column
+     * groups projected (FIP-45) it resumes the base rows held from the previous fetch of the bucket
+     * ({@code carriedOver}) and keeps those it cannot emit itself.
+     */
+    private DefaultCompletedFetch newCompletedFetch(
+            TableBucket tb,
+            TablePath tablePath,
+            FetchLogResultForBucket fetchResultForBucket,
+            LogRecordReadContext readContext,
+            long fetchOffset,
+            @Nullable ByteBuf parsedByteBuf,
+            @Nullable ColumnGroupStitcher stitcher,
+            @Nullable RetainedRows carriedOver) {
+        if (stitcher != null && fetchResultForBucket.getErrorCode() == Errors.NONE.code()) {
+            return new DefaultCompletedFetch(
+                    tb,
+                    tablePath,
+                    fetchResultForBucket,
+                    readContext,
+                    logScannerStatus,
+                    isCheckCrcs,
+                    fetchOffset,
+                    parsedByteBuf,
+                    stitcher,
+                    carriedOver);
+        }
+        checkArgument(carriedOver == null, "base rows are only held with column groups projected");
+        return new DefaultCompletedFetch(
+                tb,
+                tablePath,
+                fetchResultForBucket,
+                readContext,
+                logScannerStatus,
+                // skipping CRC check if projection push downed as the data is pruned
+                isCheckCrcs,
+                fetchOffset,
+                parsedByteBuf,
+                stitcher);
     }
 
     private void handleFetchLogExceptionForBucket(TableBucket tb, int destination, ApiError error) {
@@ -533,13 +772,25 @@ public class LogFetcher implements Closeable {
             TableReadContext tableReadContext,
             RemoteLogFetchInfo remoteLogFetchInfo,
             long firstFetchOffset,
-            long highWatermark) {
+            long highWatermark,
+            @Nullable ColumnGroupStitcher columnGroupStitcher) {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
         List<RemoteLogSegment> remoteLogSegments = remoteLogFetchInfo.remoteLogSegmentList();
         int posInLogSegment = remoteLogFetchInfo.firstStartPos();
         long fetchOffset = firstFetchOffset;
-        for (int i = 0; i < remoteLogSegments.size(); i++) {
+        // FIP-45: when column groups are projected, their rows came inline for a range starting
+        // at the fetch offset. Only the first segment can be stitched with them; the reader
+        // fetches again from where the group rows (or the segment) end.
+        int segmentCount =
+                columnGroupStitcher == null
+                        ? remoteLogSegments.size()
+                        : Math.min(1, remoteLogSegments.size());
+        if (segmentCount == 0 && columnGroupStitcher != null) {
+            // no segment to stitch onto: nothing takes ownership of the stitcher
+            columnGroupStitcher.close();
+        }
+        for (int i = 0; i < segmentCount; i++) {
             RemoteLogSegment segment = remoteLogSegments.get(i);
             if (i > 0) {
                 posInLogSegment = 0;
@@ -557,10 +808,39 @@ public class LogFetcher implements Closeable {
                             highWatermark,
                             tableReadContext.remoteReadContext,
                             logScannerStatus,
-                            isCheckCrcs);
+                            isCheckCrcs,
+                            columnGroupStitcher);
             logFetchBuffer.pend(pendingFetch);
             downloadFuture.onComplete(() -> logFetchBuffer.tryComplete(segment.tableBucket()));
         }
+    }
+
+    /**
+     * Copies the column-group records of a fetch result out of the network buffer: a remote fetch
+     * is completed asynchronously, after the response buffer has been released.
+     */
+    private static FetchLogResultForBucket copyColumnGroupsToHeap(FetchLogResultForBucket result) {
+        if (result.columnGroups().isEmpty()) {
+            return result;
+        }
+        Map<String, ColumnGroupFetchResult> copies = new HashMap<>();
+        for (ColumnGroupFetchResult group : result.columnGroups().values()) {
+            LogRecords records = group.getRecords();
+            LogRecords copy = MemoryLogRecords.EMPTY;
+            if (records instanceof MemoryLogRecords && records.sizeInBytes() > 0) {
+                MemoryLogRecords memoryRecords = (MemoryLogRecords) records;
+                byte[] bytes = new byte[memoryRecords.sizeInBytes()];
+                memoryRecords
+                        .getMemorySegment()
+                        .get(memoryRecords.getPosition(), bytes, 0, bytes.length);
+                copy = MemoryLogRecords.pointToBytes(bytes);
+            }
+            copies.put(
+                    group.getGroupName(),
+                    new ColumnGroupFetchResult(
+                            group.getGroupName(), group.getHighWatermark(), copy));
+        }
+        return result.withColumnGroups(copies);
     }
 
     @VisibleForTesting
@@ -569,6 +849,7 @@ public class LogFetcher implements Closeable {
         Map<Integer, Map<Long, List<PbFetchLogReqForBucket>>> fetchReqsByLeaderAndTable =
                 new HashMap<>();
         int readyForFetchCount = 0;
+        closeContextsOfUnassignedBuckets();
         for (TableBucket tb : fetchableBuckets) {
             Long offset = logScannerStatus.getBucketOffset(tb);
             if (offset == null) {
@@ -600,6 +881,26 @@ public class LogFetcher implements Closeable {
                                 .setMaxFetchBytes(maxBucketFetchBytes);
                 if (tb.getPartitionId() != null) {
                     fetchLogReqForBucket.setPartitionId(tb.getPartitionId());
+                }
+                // FIP-45: tell the server which rows of the base log and of each column group
+                // are already held for this position, so that it only sends what is missing
+                RetainedRows retained = logScannerStatus.retainedRows(tb);
+                if (retained != null) {
+                    if (retained.nextOffset() == offset && retained.sourceNode() == leader) {
+                        if (retained.baseHeldEndOffset() > offset) {
+                            fetchLogReqForBucket.setBaseHeldEndOffset(retained.baseHeldEndOffset());
+                        }
+                        for (Map.Entry<String, Long> held :
+                                retained.groupHeldEndOffsets().entrySet()) {
+                            fetchLogReqForBucket
+                                    .addColumnGroupsHeld()
+                                    .setGroupName(held.getKey())
+                                    .setHeldEndOffset(held.getValue());
+                        }
+                    } else {
+                        // the position moved (seek) or the leader changed: fetch from scratch
+                        logScannerStatus.dropRetainedRows(tb, retained);
+                    }
                 }
                 fetchReqsByLeaderAndTable
                         .computeIfAbsent(leader, k -> new HashMap<>())
@@ -643,7 +944,7 @@ public class LogFetcher implements Closeable {
 
                     PbFetchLogReqForTable reqForTable =
                             new PbFetchLogReqForTable().setTableId(tableId);
-                    if (trc.readContext.isProjectionPushDowned()) {
+                    if (trc.projectionPushDowned) {
                         assert trc.projection != null;
                         reqForTable
                                 .setProjectionPushdownEnabled(true)
@@ -697,6 +998,7 @@ public class LogFetcher implements Closeable {
             isClosed = true;
             IOUtils.closeQuietly(logFetchBuffer, "logFetchBuffer");
             IOUtils.closeQuietly(remoteLogDownloader, "remoteLogDownloader");
+            logScannerStatus.dropRetainedRows(tb -> true);
             for (TableReadContext tableReadContext : tableReadContexts.values()) {
                 tableReadContext.close();
             }
@@ -723,11 +1025,15 @@ public class LogFetcher implements Closeable {
     /** Request-scoped context snapshot. */
     private static class FetchRequestContext {
         private final Map<Long, TableReadContext> requestedTableContexts;
+        // FIP-45: the base rows held for a bucket that the request announced to the server
+        private final Map<TableBucket, RetainedRows> retainedRows;
         private final TableOrPartitions tableOrPartitions;
 
         private FetchRequestContext(
                 Map<Long, TableReadContext> requestedTableContexts,
+                Map<TableBucket, RetainedRows> retainedRows,
                 TableOrPartitions tableOrPartitions) {
+            this.retainedRows = retainedRows;
             this.requestedTableContexts = requestedTableContexts;
             this.tableOrPartitions = tableOrPartitions;
         }
@@ -738,14 +1044,25 @@ public class LogFetcher implements Closeable {
     static class TableReadContext {
         final TablePath tablePath;
         final boolean isPartitioned;
-        final LogRecordReadContext readContext;
+        // the context for records sent by a tablet server; null when column groups are
+        // projected, each bucket then has contexts of its own
+        @Nullable final LogRecordReadContext readContext;
+        final boolean projectionPushDowned;
         final LogRecordReadContext remoteReadContext;
         @Nullable final Projection projection;
         @Nullable final org.apache.fluss.rpc.messages.PbPredicate cachedPbPredicate;
         final int filterSchemaId;
         // FIP-45: how the projection maps onto the base log and the column groups
         @Nullable final ColumnGroupReadPlan columnGroupPlan;
+        // the group contexts for the rows that go with a remote base segment
         final Map<String, LogRecordReadContext> groupReadContexts;
+        // FIP-45: with column groups projected, read contexts per bucket for the fetches answered
+        // from the tablet server's log: one for the base log and one per touched group. A read
+        // context decodes every Arrow batch into the one vector root it owns, so batches that
+        // are kept open between fetches (see RetainedRows) must not share their context with
+        // the batches of other buckets.
+        @Nullable private final Supplier<BucketContexts> bucketContextsFactory;
+        private final Map<TableBucket, BucketContexts> bucketContexts = new HashMap<>();
 
         TableReadContext(
                 TableInfo tableInfo,
@@ -759,18 +1076,49 @@ public class LogFetcher implements Closeable {
             this.columnGroupPlan = ColumnGroupReadPlan.of(tableInfo.getSchema(), projection);
             // Share the LogFetcher-owned chunked factory so all tables reuse one chunk
             // pool and LogFetcher.close() releases the chunks after contexts are closed.
-            if (columnGroupPlan != null) {
-                // the base log holds only the default-group columns; group columns are stitched
+            if (columnGroupPlan != null && columnGroupPlan.touchedGroups().isEmpty()) {
+                // A table with column groups read without any of them: the base log holds
+                // only the default-group columns, which is all that differs from a table
+                // without groups. Nothing is stitched or held, so the contexts are shared by
+                // the buckets as for any other table.
+                this.bucketContextsFactory = null;
                 this.readContext =
                         columnGroupPlan.createBaseContext(
                                 tableInfo, false, schemaResolution, schemaGetter, chunkedFactory);
+                this.projectionPushDowned = readContext.isProjectionPushDowned();
                 this.remoteReadContext =
                         columnGroupPlan.createBaseContext(
                                 tableInfo, true, schemaResolution, schemaGetter, chunkedFactory);
+                this.groupReadContexts = Collections.emptyMap();
+            } else if (columnGroupPlan != null) {
+                // the base log holds only the default-group columns; group columns are stitched
+                this.bucketContextsFactory =
+                        () ->
+                                new BucketContexts(
+                                        columnGroupPlan.createBaseContext(
+                                                tableInfo,
+                                                false,
+                                                schemaResolution,
+                                                schemaGetter,
+                                                chunkedFactory),
+                                        columnGroupPlan.createGroupContexts(
+                                                tableInfo, schemaGetter, chunkedFactory));
+                this.readContext = null;
+                this.remoteReadContext =
+                        columnGroupPlan.createBaseContext(
+                                tableInfo, true, schemaResolution, schemaGetter, chunkedFactory);
+                // whether the tablet server projects the base records is a property of the
+                // contexts for its records, which are created per bucket: ask one
+                try (LogRecordReadContext probe =
+                        columnGroupPlan.createBaseContext(
+                                tableInfo, false, schemaResolution, schemaGetter, chunkedFactory)) {
+                    this.projectionPushDowned = probe.isProjectionPushDowned();
+                }
                 this.groupReadContexts =
                         columnGroupPlan.createGroupContexts(
                                 tableInfo, schemaGetter, chunkedFactory);
             } else {
+                this.bucketContextsFactory = null;
                 this.readContext =
                         LogRecordReadContext.createReadContext(
                                 tableInfo,
@@ -779,6 +1127,7 @@ public class LogFetcher implements Closeable {
                                 projection,
                                 schemaGetter,
                                 chunkedFactory);
+                this.projectionPushDowned = readContext.isProjectionPushDowned();
                 this.remoteReadContext =
                         LogRecordReadContext.createReadContext(
                                 tableInfo,
@@ -798,6 +1147,36 @@ public class LogFetcher implements Closeable {
             this.filterSchemaId = tableInfo.getSchemaId();
         }
 
+        /** Whether the projection touches a column group, whose rows are stitched on. */
+        boolean stitchesColumnGroups() {
+            return bucketContextsFactory != null;
+        }
+
+        /** The bytes the Arrow allocators of the per-bucket read contexts hold now. */
+        synchronized long bucketContextAllocatedBytes() {
+            long bytes = 0;
+            for (BucketContexts contexts : bucketContexts.values()) {
+                bytes += contexts.allocatedBytes();
+            }
+            return bytes;
+        }
+
+        /**
+         * Whether column groups are projected and {@code fetchResult} lacks rows for one of them.
+         */
+        boolean missesColumnGroupRows(FetchLogResultForBucket fetchResult) {
+            if (columnGroupPlan == null) {
+                return false;
+            }
+            for (String group : columnGroupPlan.touchedGroups()) {
+                ColumnGroupFetchResult groupResult = fetchResult.columnGroups().get(group);
+                if (groupResult == null || groupResult.getRecords().sizeInBytes() == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** A stitcher for one fetch result, or null when no column group is projected. */
         @Nullable
         ColumnGroupStitcher newColumnGroupStitcher(
@@ -809,11 +1188,88 @@ public class LogFetcher implements Closeable {
                     columnGroupPlan, groupReadContexts, fetchResult.columnGroups(), checkCrcs);
         }
 
-        void close() {
-            readContext.close();
+        /**
+         * A stitcher for the fetches of {@code tb} answered from the tablet server's log, without
+         * rows yet; null when no column group is projected.
+         */
+        @Nullable
+        synchronized ColumnGroupStitcher newBucketStitcher(TableBucket tb, boolean checkCrcs) {
+            if (columnGroupPlan == null || columnGroupPlan.touchedGroups().isEmpty()) {
+                return null;
+            }
+            return new ColumnGroupStitcher(columnGroupPlan, contextsOf(tb).groups, checkCrcs);
+        }
+
+        /** The context that decodes the base records a tablet server sends for {@code tb}. */
+        synchronized LogRecordReadContext baseContext(TableBucket tb) {
+            if (bucketContextsFactory == null) {
+                return readContext;
+            }
+            return contextsOf(tb).base;
+        }
+
+        private BucketContexts contextsOf(TableBucket tb) {
+            return bucketContexts.computeIfAbsent(tb, k -> bucketContextsFactory.get());
+        }
+
+        synchronized int openBucketContexts() {
+            return bucketContexts.size();
+        }
+
+        /** Closes the contexts of the buckets that match. */
+        synchronized void closeBucketContexts(java.util.function.Predicate<TableBucket> filter) {
+            Iterator<Map.Entry<TableBucket, BucketContexts>> iterator =
+                    bucketContexts.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<TableBucket, BucketContexts> entry = iterator.next();
+                if (filter.test(entry.getKey())) {
+                    entry.getValue().close();
+                    iterator.remove();
+                }
+            }
+        }
+
+        synchronized void close() {
+            closeBucketContexts(tb -> true);
+            if (readContext != null) {
+                readContext.close();
+            }
             remoteReadContext.close();
             for (LogRecordReadContext groupReadContext : groupReadContexts.values()) {
                 groupReadContext.close();
+            }
+        }
+    }
+
+    /** The read contexts of one bucket of a table read with column groups projected. */
+    private static final class BucketContexts {
+        private final LogRecordReadContext base;
+        private final Map<String, LogRecordReadContext> groups;
+
+        private BucketContexts(
+                LogRecordReadContext base, Map<String, LogRecordReadContext> groups) {
+            this.base = base;
+            this.groups = groups;
+        }
+
+        private long allocatedBytes() {
+            long bytes = allocated(base);
+            for (LogRecordReadContext group : groups.values()) {
+                bytes += allocated(group);
+            }
+            return bytes;
+        }
+
+        private static long allocated(LogRecordReadContext context) {
+            return context.getLogFormat() == LogFormat.ARROW
+                    ? context.getBufferAllocator().getAllocatedMemory()
+                    : 0L;
+        }
+
+        private void close() {
+            base.close();
+            for (LogRecordReadContext group : groups.values()) {
+                group.close();
             }
         }
     }

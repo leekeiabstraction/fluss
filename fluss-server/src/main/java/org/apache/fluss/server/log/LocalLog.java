@@ -455,6 +455,7 @@ public final class LocalLog {
             // Limit the number of segments scanned when filtering to prevent a single fetch
             // request from scanning the entire log when the filter rejects all data.
             int filteredSegmentsScanned = 0;
+            long maxOffset = maxOffsetMetadata.getMessageOffset();
             while (fetchDataInfo == null && segmentOpt.isPresent()) {
                 LogSegment segment = segmentOpt.get();
                 long baseOffset = segment.getBaseOffset();
@@ -473,7 +474,7 @@ public final class LocalLog {
                                 projection,
                                 filterContext);
                 if (fetchDataInfo == null) {
-                    segmentOpt = segments.higherSegment(baseOffset);
+                    segmentOpt = higherSegmentBelow(segment, maxOffsetMetadata);
                 } else if (filterContext != null
                         && fetchDataInfo.hasFilteredEndOffset()
                         && fetchDataInfo.getRecords().sizeInBytes() == 0) {
@@ -496,7 +497,11 @@ public final class LocalLog {
                         // The client will retry from lastFilteredEndOffset.
                         break;
                     }
-                    segmentOpt = segments.higherSegment(baseOffset);
+                    // Never beyond the max offset: the segment that holds it was read up to
+                    // its position only, so going on to the next segment would skip the
+                    // batches behind that position without looking at them, and read
+                    // records the caller must not see yet.
+                    segmentOpt = higherSegmentBelow(segment, maxOffsetMetadata);
                 }
             }
             if (fetchDataInfo != null) {
@@ -513,13 +518,33 @@ public final class LocalLog {
                     return FetchDataInfo.createFilteredEmptyResponse(
                             nextOffsetMetadata, lastFilteredEndOffset);
                 } else if (filterContext != null) {
+                    // nothing was found up to the max offset, and nothing beyond it was read
                     return FetchDataInfo.createFilteredEmptyResponse(
-                            nextOffsetMetadata, nextOffsetMetadata.getMessageOffset());
+                            nextOffsetMetadata,
+                            Math.min(nextOffsetMetadata.getMessageOffset(), maxOffset));
                 } else {
                     return new FetchDataInfo(nextOffsetMetadata, MemoryLogRecords.EMPTY);
                 }
             }
         }
+    }
+
+    /**
+     * The segment to go on reading with after {@code segment} gave nothing, if the read may go on:
+     * not when {@code segment} is the one that holds the max offset of the read, and not when the
+     * next segment starts at or beyond that offset.
+     */
+    private Optional<LogSegment> higherSegmentBelow(
+            LogSegment segment, LogOffsetMetadata maxOffsetMetadata) {
+        if (maxOffsetMetadata.getSegmentBaseOffset() == segment.getBaseOffset()) {
+            return Optional.empty();
+        }
+        Optional<LogSegment> next = segments.higherSegment(segment.getBaseOffset());
+        if (next.isPresent()
+                && next.get().getBaseOffset() >= maxOffsetMetadata.getMessageOffset()) {
+            return Optional.empty();
+        }
+        return next;
     }
 
     void append(

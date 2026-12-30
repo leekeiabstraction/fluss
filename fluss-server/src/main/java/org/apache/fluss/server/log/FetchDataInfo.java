@@ -21,12 +21,17 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 
+import javax.annotation.Nullable;
+
+import java.util.List;
+
 /** FetchDataInfo is used to store the data of a fetch request. */
 @Internal
 public class FetchDataInfo {
     private final LogOffsetMetadata fetchOffsetMetadata;
     private final LogRecords records;
     private final long filteredEndOffset;
+    @Nullable private final List<long[]> includedOffsetRanges;
 
     public LogRecords getRecords() {
         return records;
@@ -46,9 +51,33 @@ public class FetchDataInfo {
 
     public FetchDataInfo(
             LogOffsetMetadata fetchOffsetMetadata, LogRecords records, long filteredEndOffset) {
+        this(fetchOffsetMetadata, records, filteredEndOffset, null);
+    }
+
+    /**
+     * @param includedOffsetRanges for a read with a record batch filter: the offset ranges (first
+     *     and last offset, ascending, not adjacent) of the batches in {@code records}, which are
+     *     those the filter did not drop
+     */
+    public FetchDataInfo(
+            LogOffsetMetadata fetchOffsetMetadata,
+            LogRecords records,
+            long filteredEndOffset,
+            @Nullable List<long[]> includedOffsetRanges) {
         this.fetchOffsetMetadata = fetchOffsetMetadata;
         this.records = records;
         this.filteredEndOffset = filteredEndOffset;
+        this.includedOffsetRanges = includedOffsetRanges;
+    }
+
+    /**
+     * The offset ranges of the batches in the records of a read with a record batch filter (first
+     * and last offset each, ascending, not adjacent), null when the read did not record them (a
+     * read without a filter: its batches follow one another).
+     */
+    @Nullable
+    public List<long[]> getIncludedOffsetRanges() {
+        return includedOffsetRanges;
     }
 
     /**

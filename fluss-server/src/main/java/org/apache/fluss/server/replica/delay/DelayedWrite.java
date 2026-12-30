@@ -30,6 +30,8 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -122,9 +124,13 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
                 Tuple2<Boolean, Errors> result;
                 try {
                     Replica replica = replicaManager.getReplicaOrException(tableBucket);
+                    String columnGroup = delayedWriteMetadata.getColumnGroup();
                     result =
-                            replica.checkEnoughReplicasReachOffset(
-                                    delayedBucketStatus.getRequiredOffset());
+                            columnGroup == null
+                                    ? replica.checkEnoughReplicasReachOffset(
+                                            delayedBucketStatus.getRequiredOffset())
+                                    : replica.checkEnoughReplicasReachColumnGroupOffset(
+                                            columnGroup, delayedBucketStatus.getRequiredOffset());
                 } catch (Exception e) {
                     result = Tuple2.of(false, Errors.forException(e));
                 }
@@ -185,11 +191,28 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
     public static final class DelayedWriteMetadata<T extends WriteResultForBucket> {
         private final int requiredAcks;
         private final Map<TableBucket, DelayedBucketStatus<T>> bucketStatusMap;
+        // FIP-45: set for column appends, which wait on the column group's high watermark
+        // instead of the base log's
+        @Nullable private final String columnGroup;
 
         public DelayedWriteMetadata(
                 int requiredAcks, Map<TableBucket, DelayedBucketStatus<T>> bucketStatusMap) {
+            this(requiredAcks, bucketStatusMap, null);
+        }
+
+        public DelayedWriteMetadata(
+                int requiredAcks,
+                Map<TableBucket, DelayedBucketStatus<T>> bucketStatusMap,
+                @Nullable String columnGroup) {
             this.requiredAcks = requiredAcks;
             this.bucketStatusMap = bucketStatusMap;
+            this.columnGroup = columnGroup;
+        }
+
+        /** The column group the write waits on, or null for a base log write. */
+        @Nullable
+        public String getColumnGroup() {
+            return columnGroup;
         }
 
         public Map<TableBucket, DelayedBucketStatus<T>> getBucketStatusMap() {

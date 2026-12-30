@@ -72,6 +72,10 @@ public final class FetchParams {
     @Nullable private FileLogProjection fileLogProjection;
     // FIP-45: the column groups touched by the current fetch, empty for base-only fetches
     private List<String> currentColumnGroups = Collections.emptyList();
+    // FIP-45: the per column-group cursors of the current follower fetch, empty for client fetches
+    private Map<String, Long> currentColumnGroupFetchOffsets = Collections.emptyMap();
+    private long currentBaseHeldEndOffset = -1L;
+    private Map<String, Long> currentColumnGroupHeldEndOffsets = Collections.emptyMap();
     private final int minFetchBytes;
     private final long maxWaitMs;
     private final FetchLogReadPreference readPreference;
@@ -182,6 +186,45 @@ public final class FetchParams {
     /** The column groups touched by the current fetch; empty when none. */
     public List<String> currentColumnGroups() {
         return currentColumnGroups;
+    }
+
+    /**
+     * Sets how far the reader of the current bucket already holds base rows (FIP-45), -1 when it
+     * holds none.
+     */
+    public void setCurrentBaseHeldEndOffset(long baseHeldEndOffset) {
+        this.currentBaseHeldEndOffset = baseHeldEndOffset;
+    }
+
+    /**
+     * The exclusive end of the base rows the reader of the current bucket already holds from the
+     * fetch offset on, or -1 when it holds none.
+     */
+    public long currentBaseHeldEndOffset() {
+        return currentBaseHeldEndOffset;
+    }
+
+    /** Sets the column-group cursors a follower sent for the current bucket (FIP-45). */
+    /**
+     * FIP-45: for a client fetch, per touched column group the offset up to which (exclusive) the
+     * reader already holds the group's rows from the fetch offset on.
+     */
+    public void setCurrentColumnGroupHeldEndOffsets(Map<String, Long> heldEndOffsets) {
+        this.currentColumnGroupHeldEndOffsets = heldEndOffsets;
+    }
+
+    /** See {@link #setCurrentColumnGroupHeldEndOffsets}; empty when the reader holds none. */
+    public Map<String, Long> currentColumnGroupHeldEndOffsets() {
+        return currentColumnGroupHeldEndOffsets;
+    }
+
+    public void setCurrentColumnGroupFetchOffsets(Map<String, Long> columnGroupFetchOffsets) {
+        this.currentColumnGroupFetchOffsets = columnGroupFetchOffsets;
+    }
+
+    /** The column-group cursors of the current follower fetch; empty for client fetches. */
+    public Map<String, Long> currentColumnGroupFetchOffsets() {
+        return currentColumnGroupFetchOffsets;
     }
 
     /** Returns the filter info for the given table, or null if no filter is registered. */

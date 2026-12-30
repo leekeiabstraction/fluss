@@ -404,12 +404,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             ArrowReader reader =
                     ArrowUtils.createArrowReader(
                             segment, arrowOffset, arrowLength, root, allocator, rowType);
-            return new ArrowLogRecordIterator(root, reader, timestamp, outputProjection) {
-                @Override
-                protected ChangeType getChangeType(int rowId) {
-                    return ChangeType.APPEND_ONLY;
-                }
-            };
+            return new AppendOnlyArrowLogRecordIterator(root, reader, timestamp, outputProjection);
         } else {
             // with change type, decode the change type vector first,
             // the arrow data starts after the change type vector
@@ -485,6 +480,29 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             // Clear old buffers before the next batch load to avoid temporary
             // duplication of buffers (old + new) during loadFieldBuffers.
             root.clear();
+        }
+    }
+
+    /**
+     * The iterator of an append-only Arrow batch. The Arrow data was read into buffers of the read
+     * context when the iterator was created (see {@link ArrowUtils#createArrowReader}: the body is
+     * copied out of the batch, and decompressed if it is compressed), and the base offset, record
+     * count and timestamp were taken from the header then, so nothing reads the memory of the batch
+     * afterwards. (A batch with change types keeps reading its change type vector there.)
+     */
+    private final class AppendOnlyArrowLogRecordIterator extends ArrowLogRecordIterator
+            implements BufferIndependentRecords {
+        private AppendOnlyArrowLogRecordIterator(
+                VectorSchemaRoot root,
+                ArrowReader reader,
+                long timestamp,
+                @Nullable ProjectedRow outputProjection) {
+            super(root, reader, timestamp, outputProjection);
+        }
+
+        @Override
+        protected ChangeType getChangeType(int rowId) {
+            return ChangeType.APPEND_ONLY;
         }
     }
 
