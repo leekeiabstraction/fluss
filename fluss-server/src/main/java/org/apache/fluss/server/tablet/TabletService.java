@@ -40,6 +40,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
+import org.apache.fluss.rpc.entity.ProduceLogColumnsResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.entity.ResultForBucket;
@@ -367,14 +368,40 @@ public final class TabletService extends RpcServiceBase
     public CompletableFuture<ProduceLogColumnsResponse> produceLogColumns(
             ProduceLogColumnsRequest request) {
         authorizeTable(WRITE, request.getTableId());
-        CompletableFuture<ProduceLogColumnsResponse> response = new CompletableFuture<>();
+        long tableId = request.getTableId();
+        // validated like a base append: a bucket of a column-group append is part of the position
+        // of its rows, so a request built on another bucket layout must not be applied
+        Map<TableBucket, ProduceLogColumnsResultForBucket> routingErrors = new HashMap<>();
+        collectRoutingErrors(
+                request.getBucketsReqsList(),
+                pbBucket ->
+                        new TableBucket(
+                                tableId,
+                                pbBucket.hasPartitionId() ? pbBucket.getPartitionId() : null,
+                                pbBucket.getBucketId()),
+                pbBucket -> pbBucket.hasRoutingBucketCount() ? pbBucket.getRoutingBucketCount() : 0,
+                ProduceLogColumnsResultForBucket::new,
+                routingErrors);
+
         Map<TableBucket, ColumnGroupWriteData> writeData = getProduceLogColumnsData(request);
+        if (!routingErrors.isEmpty()) {
+            writeData.keySet().removeAll(routingErrors.keySet());
+            if (writeData.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                        makeProduceLogColumnsResponse(routingErrors.values()));
+            }
+        }
+
+        CompletableFuture<ProduceLogColumnsResponse> response = new CompletableFuture<>();
         replicaManager.appendColumnsToLog(
                 request.getTimeoutMs(),
                 request.getAcks(),
                 request.getColumnGroup(),
                 writeData,
-                bucketResults -> response.complete(makeProduceLogColumnsResponse(bucketResults)));
+                bucketResults ->
+                        response.complete(
+                                makeProduceLogColumnsResponse(
+                                        withRoutingErrors(bucketResults, routingErrors))));
         return response;
     }
 

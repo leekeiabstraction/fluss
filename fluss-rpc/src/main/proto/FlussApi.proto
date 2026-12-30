@@ -302,6 +302,9 @@ message PbProduceLogColumnsReqForBucket {
   // the base-log offset enriched by the first row of `records`; rows are contiguous from here.
   required int64 first_source_offset = 3;
   required bytes records = 4;
+  // the bucket count of the table or partition as the client knows it, validated like the one of
+  // a base append: the bucket is part of a row's position and is given by the caller
+  optional int32 routing_bucket_count = 5;
 }
 
 message PbProduceLogColumnsRespForBucket {

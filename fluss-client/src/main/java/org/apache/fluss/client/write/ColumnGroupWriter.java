@@ -32,6 +32,7 @@ import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
@@ -53,6 +54,8 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -79,6 +82,9 @@ public final class ColumnGroupWriter implements AutoCloseable {
     private final int batchBufferSize;
     private final BufferAllocator allocator;
     private final Map<String, ArrowWriterPool> writerPools = new ConcurrentHashMap<>();
+    // tables and partitions for which a request was rejected with INVALID_BUCKET_ROUTING: their
+    // metadata is fetched again before the next request
+    private final Set<TableOrPartition> staleRouting = ConcurrentHashMap.newKeySet();
 
     public ColumnGroupWriter(
             TablePath tablePath,
@@ -131,8 +137,10 @@ public final class ColumnGroupWriter implements AutoCloseable {
         }
 
         TabletServerGateway gateway;
+        Optional<Integer> routingBucketCount;
         try {
             gateway = leaderGateway(bucket);
+            routingBucketCount = routingBucketCount(bucket);
         } catch (Exception e) {
             CompletableFuture<AppendColumnsResult> failed = new CompletableFuture<>();
             failed.completeExceptionally(e);
@@ -152,9 +160,37 @@ public final class ColumnGroupWriter implements AutoCloseable {
         if (bucket.getPartitionId() != null) {
             bucketReq.setPartitionId(bucket.getPartitionId());
         }
+        // The count of the bucket layout the caller's bucket id belongs to, as for a base append.
+        // The bucket is part of the position of the rows and is never recomputed here.
+        routingBucketCount.ifPresent(bucketReq::setRoutingBucketCount);
         bucketReq.setRecordsBytesView(records);
 
         return gateway.produceLogColumns(request).thenApply(response -> toResult(bucket, response));
+    }
+
+    /**
+     * The bucket count of the table or partition of {@code bucket} as the client's metadata has it,
+     * which the server checks against its own ({@code INVALID_BUCKET_ROUTING}). The metadata is
+     * fetched first when it has no count for it, or when a request for it was rejected: a count of
+     * an existing table or partition never changes, so a rejected one was missing or belongs to
+     * something that was replaced.
+     *
+     * <p>A rejected request is not sent again by this writer. A base append that is rejected
+     * recomputes the bucket of its rows; here the caller named the bucket as part of the position
+     * of the rows, so the error goes to the caller, who has to look at where its positions come
+     * from. Empty if the metadata has no count even after a refresh; the server then accepts the
+     * request only for a table that was never rescaled.
+     */
+    private Optional<Integer> routingBucketCount(TableBucket bucket) {
+        TableOrPartition tableOrPartition =
+                TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId());
+        boolean stale = staleRouting.remove(tableOrPartition);
+        Optional<Integer> count = metadataUpdater.getCluster().getBucketCount(tableOrPartition);
+        if (stale || !count.isPresent()) {
+            metadataUpdater.updateTableOrPartitionMetadata(tablePath, bucket.getPartitionId());
+            count = metadataUpdater.getCluster().getBucketCount(tableOrPartition);
+        }
+        return count;
     }
 
     private TabletServerGateway leaderGateway(TableBucket bucket) {
@@ -207,8 +243,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
         }
     }
 
-    private static AppendColumnsResult toResult(
-            TableBucket bucket, ProduceLogColumnsResponse response) {
+    private AppendColumnsResult toResult(TableBucket bucket, ProduceLogColumnsResponse response) {
         if (response.getBucketsRespsCount() == 0) {
             throw new FlussRuntimeException(
                     "Empty produceLogColumns response for bucket " + bucket);
@@ -221,6 +256,9 @@ public final class ColumnGroupWriter implements AutoCloseable {
                             + bucket
                             + " failed: "
                             + resp.getErrorMessage();
+            if (error == Errors.INVALID_BUCKET_ROUTING) {
+                staleRouting.add(TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId()));
+            }
             if (error == Errors.INVALID_COLUMN_GROUP_OFFSET) {
                 long expected =
                         resp.hasExpectedSourceOffset() ? resp.getExpectedSourceOffset() : -1L;
