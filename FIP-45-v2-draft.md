@@ -1578,17 +1578,48 @@ well; ratios are the comparison.
   CG moved by less than 1%.
 - On a wide base, projected stitched reads became 2% to 3% slower in absolute terms while
   the plain table lost 0.6%. This is outside the run-to-run spread and was not explained.
-- One measurement is unstable. A stitched read of the wide base, in a JVM that has first
-  scanned base-only projections, came out at 0.88 of B in three launches and 0.98 in a
-  fourth (poll CPU 240 against 205 ns per row), where a single launch before the merge gave
-  0.94. Other launch orders give 0.94. The cause was not found, and it is not known whether
-  it predates the merge. A single-launch ratio for a stitched read can therefore be off by
-  about 0.1.
+- One measurement differed between JVM launches: a stitched read of the wide base came out
+  at 0.88 of B in three launches and 0.98 in a fourth. Result 12 repeats it in six launches.
 - Base append throughput cannot be distinguished between CG and A in either tree (the
   spreads overlap completely).
 - A plain-table reader at the high watermark is now woken about 6 ms after an append; before
   the merge it took 380 ms. A group reader is woken 0.6 ms after the enrichment write is
   acknowledged, as before.
+
+**12. On the final tree.** The set was repeated on the tree with the routing bucket count,
+`VARIANT` handling and the writer's resend (`a534a2870`), built from clean, with the same
+harness and parameters as result 11.
+
+- **Nothing moved beyond the run-to-run spread.** Every read and filter ratio is within
+  0.01 to 0.02 of result 11 (wide group at 1 MB 0.79 / 0.92, at 8 MB 0.87 / 1.00; wide base
+  0.94 / 0.93 and 0.98 / 0.95; one filter range 0.94 to 0.96, 60 ranges 0.93 to 0.94, 600
+  ranges 1.04). Rows and bytes shipped, fetch counts, bytes on disk, the gated reader's
+  request rate and the client's held memory are identical.
+- **`appendColumns` shows no cost from the bucket-count lookup, the leader's check or the
+  resend wrapper.** One row per call: 16,735 to 16,793 rows/s in three launches (16,757 in
+  result 11). 1,000 rows per call: 6.46 to 7.07 million rows/s (6.99 million).
+- **Base append.** On the wide base, CG is 0.94 to 1.00 of A in three launches. On small rows
+  the ratio depends on which table the harness writes first (0.79 to 0.88 with A first, 0.93
+  to 1.00 with CG first), so parity is not shown more tightly than about 10% there.
+- **The launch-dependent read is bimodal.** In six fresh launches the stitched read of the
+  wide base cost either 200 to 203 or 242 to 243 ns of poll CPU per row, with nothing in
+  between, giving 0.89 to 0.99 of B projected and 0.87 to 0.99 unprojected. The plain tables
+  vary by launch as well (A's base-only read by 14%), and the two launches where CG is slow
+  are the two where A and B are slowest. The cause was not found. A wide-base stitched read
+  should be quoted as that range, not as one figure.
+- **`VARIANT` in the base, with and without a group** (2 million rows, three launches each).
+
+| CG / plain | Shredding off | Shredding on |
+|---|---|---|
+| Base append | 0.95 to 0.97 | 0.99 |
+| Read, base columns only | 0.95 to 1.01 | 0.99 to 1.00 |
+| Read, all columns (stitched) | 0.94 to 1.01 | 0.96 to 0.98 |
+
+  The shredded base log is byte for byte the same size on both tables, so shredding is
+  applied on a column-group table. CG append is 1% to 5% below plain in all six launches;
+  the sign is consistent but single chunks vary by 15%.
+- Not exercised: the resend itself (the harness never changes a bucket count) and
+  replication factor 3.
 
 **Not measured.** Filter pushdown at other fetch sizes, with more than one bucket or on other schemas; remote and tiered reads; revision 1 for comparison; response size and
 client memory with many groups projected; more than two groups projected together; follower
