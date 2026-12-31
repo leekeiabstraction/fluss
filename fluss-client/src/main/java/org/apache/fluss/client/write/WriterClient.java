@@ -43,6 +43,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
@@ -50,6 +51,7 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -105,6 +107,9 @@ public class WriterClient {
     private final DynamicPartitionCreator dynamicPartitionCreator;
     // FIP-45: column-group writers per table, created on first appendColumns
     private final Map<TablePath, ColumnGroupWriter> columnGroupWriters = new CopyOnWriteMap<>();
+
+    @GuardedBy("columnGroupWriters")
+    private boolean columnGroupWritersClosed;
 
     public WriterClient(
             Configuration conf,
@@ -175,12 +180,51 @@ public class WriterClient {
         return idempotenceManager.idempotenceEnabled();
     }
 
-    /** The column-group writer of {@code tablePath} (FIP-45), created on first use. */
+    /**
+     * The column-group writer of {@code tablePath} (FIP-45), created on first use.
+     *
+     * <p>A writer is bound to the table id and schema id it was created with. When {@code
+     * tableInfo} has a newer one (the table was dropped and created again, or its schema changed),
+     * the writer of the path is flushed, closed and replaced; whoever still holds the old one finds
+     * it closed. A {@code tableInfo} older than the writer's is refused, so that two table handles
+     * of different age cannot replace each other's writer in turn.
+     *
+     * @throws IllegalStateException if this client is closed or {@code tableInfo} is outdated
+     */
     public ColumnGroupWriter getOrCreateColumnGroupWriter(
             TablePath tablePath, TableInfo tableInfo) {
         throwIfWriterClosed();
-        return columnGroupWriters.computeIfAbsent(
-                tablePath, tp -> new ColumnGroupWriter(tp, tableInfo, metadataUpdater, conf));
+        ColumnGroupWriter replaced;
+        ColumnGroupWriter writer;
+        synchronized (columnGroupWriters) {
+            if (columnGroupWritersClosed) {
+                // not after close() took the writers: a new one would never be closed
+                throw new IllegalStateException(
+                        "Cannot perform write operation after writer has been closed.");
+            }
+            ColumnGroupWriter existing = columnGroupWriters.get(tablePath);
+            if (existing != null && existing.isFor(tableInfo)) {
+                return existing;
+            }
+            if (existing != null && existing.isNewerThan(tableInfo)) {
+                throw new IllegalStateException(
+                        "Table "
+                                + tablePath
+                                + " was created again or its schema changed after this writer's "
+                                + "table was opened; open the table again to write column groups.");
+            }
+            replaced = existing;
+            writer = new ColumnGroupWriter(tablePath, tableInfo, metadataUpdater, conf);
+            columnGroupWriters.put(tablePath, writer);
+        }
+        if (replaced != null) {
+            LOG.info(
+                    "Replacing the column group writer of {}: its table id or schema id changed.",
+                    tablePath);
+            // bounded: the rows of a table that is gone are retried until they are given up
+            replaced.close(conf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT));
+        }
+        return writer;
     }
 
     /**
@@ -540,7 +584,7 @@ public class WriterClient {
             // their responses or is the sender thread itself, so waiting could block forever.
             LOG.warn(
                     "Force closing the writer without waiting since it is closed from a write callback.");
-            closeColumnGroupWriters(Duration.ZERO);
+            finishCloseColumnGroupWriters(initiateCloseColumnGroupWriters(), 0L);
             if (sender != null) {
                 sender.forceClose();
             }
@@ -550,19 +594,31 @@ public class WriterClient {
             return;
         }
 
-        // they send through the metadata updater and RPC client, which outlive this writer
-        closeColumnGroupWriters(timeout);
+        // One deadline for the column-group writers and the base sender: all of them start to
+        // send what they hold, then each is waited for with what is left of the timeout.
+        long startNanos = System.nanoTime();
+        Map<ColumnGroupWriter, CompletableFuture<Void>> columnGroupFlushes =
+                initiateCloseColumnGroupWriters();
 
         if (sender != null) {
             sender.initiateClose();
         }
-
         if (ioThreadPool != null) {
             ioThreadPool.shutdown();
+        }
 
-            if (timeoutMs > 0) {
+        // they send through the metadata updater and RPC client, which outlive this writer
+        finishCloseColumnGroupWriters(columnGroupFlushes, timeoutMs);
+
+        if (ioThreadPool != null) {
+            long remainingMs =
+                    timeoutMs
+                            - Math.min(
+                                    timeoutMs,
+                                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+            if (remainingMs > 0) {
                 try {
-                    if (!ioThreadPool.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) {
+                    if (!ioThreadPool.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)) {
                         LOG.warn("Writer graceful close timed out after {} ms.", timeoutMs);
                     }
                 } catch (InterruptedException e) {
@@ -593,15 +649,49 @@ public class WriterClient {
         LOG.info("Writer closed.");
     }
 
-    private void closeColumnGroupWriters(Duration timeout) {
-        for (ColumnGroupWriter columnGroupWriter : columnGroupWriters.values()) {
+    /**
+     * Takes the column-group writers, so that none is created or handed out any more, and starts
+     * the close of each.
+     */
+    private Map<ColumnGroupWriter, CompletableFuture<Void>> initiateCloseColumnGroupWriters() {
+        List<ColumnGroupWriter> writers;
+        synchronized (columnGroupWriters) {
+            columnGroupWritersClosed = true;
+            writers = new ArrayList<>(columnGroupWriters.values());
+            columnGroupWriters.clear();
+        }
+        Map<ColumnGroupWriter, CompletableFuture<Void>> flushes = new HashMap<>();
+        for (ColumnGroupWriter writer : writers) {
             try {
-                columnGroupWriter.close(timeout);
+                flushes.put(writer, writer.initiateClose());
+            } catch (Throwable t) {
+                LOG.warn("Failed to close a column group writer.", t);
+                flushes.put(writer, CompletableFuture.completedFuture(null));
+            }
+        }
+        return flushes;
+    }
+
+    /** Waits up to {@code timeoutMs} for all of {@code flushes} together, then closes them. */
+    private void finishCloseColumnGroupWriters(
+            Map<ColumnGroupWriter, CompletableFuture<Void>> flushes, long timeoutMs) {
+        if (timeoutMs > 0 && !flushes.isEmpty()) {
+            try {
+                CompletableFuture.allOf(flushes.values().toArray(new CompletableFuture<?>[0]))
+                        .get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                LOG.warn("Column group rows were not acknowledged within {} ms.", timeoutMs);
+            }
+        }
+        for (ColumnGroupWriter writer : flushes.keySet()) {
+            try {
+                writer.finishClose();
             } catch (Throwable t) {
                 LOG.warn("Failed to close a column group writer.", t);
             }
         }
-        columnGroupWriters.clear();
     }
 
     private ExecutorService createThreadPool() {

@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.writer.AppendColumnsResult;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BufferExhaustedException;
@@ -31,6 +32,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownColumnGroupException;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.ColumnGroupSchemaGetter;
@@ -82,9 +84,12 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -100,24 +105,38 @@ import java.util.concurrent.TimeUnit;
  * acknowledged, which under {@code acks=all} means that the committed enrichment watermark has
  * passed it.
  *
+ * <p><b>What a result means.</b> The first write of an offset wins. A successful result says that
+ * the rows at the offsets of the call are committed; it does not say that they hold the values of
+ * this call. Rows the leader already holds are never overwritten and never compared with what is
+ * sent: a batch that lies entirely below the end of the group's log is acknowledged without being
+ * written, and of a batch that straddles the end only the rows beyond it are written. A job that
+ * replays from the committed watermark after a restart depends on this. A call that fails has an
+ * unknown outcome: none, some or all of its rows may have been written.
+ *
  * <p>A stream names the offset each row fills, so its rows are contiguous: a call has to start at
  * the offset after the last buffered row. At most one request per stream is in flight and batches
  * are sent strictly in offset order. Requests are always sent with {@code acks=all}, whatever
  * {@code client.writer.acks} says: without the response the writer could neither keep the order nor
- * resynchronise, and a row acknowledged by the leader alone can be lost and leave a gap.
+ * resynchronise, and a row acknowledged by the leader alone can be lost and leave a gap. A request
+ * that gets no response within {@code client.request-timeout} is treated as failed with a retriable
+ * timeout; the RPC client itself never gives up on a request. When rows of a stream fail while a
+ * request of it is on the wire, later rows of that stream are held back until the outcome of that
+ * request, or its timeout, is known.
  *
- * <p>All requests, their responses and the blocking metadata refreshes are handled on one sender
- * thread owned by this writer; the futures of the calls are completed on it too, so their callbacks
- * must not block. The bytes buffered and in flight are bounded by {@code
- * client.writer.buffer.memory-size} (for this writer alone, in addition to the base writer's pool):
- * a call that finds the bound reached blocks, for at most {@code
+ * <p>The writer owns two daemon threads. The sender thread sends the requests, handles their
+ * responses and runs the timers; the futures of the calls are completed on it, so their callbacks
+ * must not block. The metadata thread runs the blocking metadata refreshes: the stream that needs
+ * one is parked until it returns, the other streams go on. The bytes buffered and in flight are
+ * bounded by {@code client.writer.buffer.memory-size} (for this writer alone, in addition to the
+ * base writer's pool): a call that finds the bound reached blocks, for at most {@code
  * client.writer.buffer.wait-timeout}, before any of its rows is buffered, so the bound can be
  * exceeded by the rows of one call.
  *
  * <p>TODO (WP7): one request carries one batch of one stream; batches of several buckets of the
  * same leader are not coalesced into one request. A failing batch is retried at most {@code
  * client.writer.retries} times and for {@code client.request-timeout} after its first failure, for
- * want of a delivery timeout. All streams of the table share one lock and one sender thread.
+ * want of a delivery timeout. All streams of the table share one lock, and rows are encoded and
+ * batches sealed by size under it on the caller's thread.
  */
 @Internal
 @ThreadSafe
@@ -130,6 +149,9 @@ public final class ColumnGroupWriter implements AutoCloseable {
 
     /** The position of a stream that has no rows buffered and none acknowledged. */
     private static final long NO_OFFSET = -1L;
+
+    /** How long close waits for the sender thread before it leaves the Arrow buffers to it. */
+    private static final long SENDER_TERMINATION_TIMEOUT_MS = 10_000L;
 
     private final TablePath tablePath;
     private final TableInfo tableInfo;
@@ -151,6 +173,8 @@ public final class ColumnGroupWriter implements AutoCloseable {
 
     private final ScheduledExecutorService sender;
     private volatile Thread senderThread;
+    // runs the blocking metadata refreshes, so that the sender thread never waits for one
+    private final ExecutorService refresher;
 
     private final Object lock = new Object();
 
@@ -166,6 +190,17 @@ public final class ColumnGroupWriter implements AutoCloseable {
 
     @GuardedBy("lock")
     private boolean closed;
+
+    @GuardedBy("lock")
+    private boolean released;
+
+    private volatile boolean buffersReleased;
+    private volatile long senderTerminationTimeoutMs = SENDER_TERMINATION_TIMEOUT_MS;
+
+    /** What {@link #initiateClose()} waits for; set once. */
+    @GuardedBy("lock")
+    @Nullable
+    private CompletableFuture<Void> closeFlush;
 
     public ColumnGroupWriter(
             TablePath tablePath,
@@ -196,8 +231,9 @@ public final class ColumnGroupWriter implements AutoCloseable {
                         retryBackoffMs,
                         conf.get(ConfigOptions.CLIENT_WRITER_RETRY_BACKOFF_MAX).toMillis());
         this.allocator = BufferAllocatorUtil.createBufferAllocator(null);
-        this.sender =
-                Executors.newSingleThreadScheduledExecutor(
+        ScheduledThreadPoolExecutor senderExecutor =
+                new ScheduledThreadPoolExecutor(
+                        1,
                         runnable -> {
                             Thread thread =
                                     new Thread(runnable, "fluss-column-group-writer-" + tablePath);
@@ -205,6 +241,25 @@ public final class ColumnGroupWriter implements AutoCloseable {
                             senderThread = thread;
                             return thread;
                         });
+        // a cancelled request deadline must not keep its batch until it would have fired
+        senderExecutor.setRemoveOnCancelPolicy(true);
+        this.sender = senderExecutor;
+        this.refresher =
+                Executors.newSingleThreadExecutor(
+                        runnable -> {
+                            Thread thread =
+                                    new Thread(
+                                            runnable,
+                                            "fluss-column-group-writer-metadata-" + tablePath);
+                            thread.setDaemon(true);
+                            return thread;
+                        });
+    }
+
+    /** Whether this writer was created for the table and schema of {@code other}. */
+    public boolean isFor(TableInfo other) {
+        return tableInfo.getTableId() == other.getTableId()
+                && tableInfo.getSchemaId() == other.getSchemaId();
     }
 
     // ------------------------------------------------------------------------------------------
@@ -219,6 +274,13 @@ public final class ColumnGroupWriter implements AutoCloseable {
      * rows are buffered or in flight, it fails with {@link InvalidColumnGroupOffsetException}
      * carrying the offset the writer expects, and the buffered rows are not disturbed. If nothing
      * is pending, it starts a new sequence at its offset, which the server validates.
+     *
+     * <p>Thrown from the call: {@link UnknownColumnGroupException}, {@link
+     * IllegalArgumentException} (no rows, a negative offset, a row with the wrong number of
+     * fields), {@link IllegalStateException} (the writer is closed), {@link
+     * BufferExhaustedException} (the buffer stayed full). Everything else, including a call that
+     * does not continue the buffered rows and a row that cannot be encoded, fails the returned
+     * future. See the class comment for what a successful and a failed result mean.
      */
     public CompletableFuture<AppendColumnsResult> appendColumns(
             String columnGroup,
@@ -314,6 +376,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 if (!stream.queue.isEmpty()) {
                     after.add(() -> runOnSender(stream, () -> drain(stream)));
                 }
+                removeIfIdle(stream);
             }
         } finally {
             runAll(after);
@@ -347,6 +410,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
                     runOnSender(stream, () -> drain(stream));
                 }
             }
+            removeIdle();
             long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             if (waitedMs >= maxBlockMs) {
                 throw new BufferExhaustedException(
@@ -448,8 +512,13 @@ public final class ColumnGroupWriter implements AutoCloseable {
 
     /**
      * Fails everything buffered and in flight for {@code stream} and forgets its position, so that
-     * the next call starts a new sequence. A response still to come for the batch in flight is
-     * ignored.
+     * the next call starts a new sequence.
+     *
+     * <p>If a request of the stream is on the wire, it stays so ({@link Stream#wire}): nobody knows
+     * yet whether the leader applied it. The rows of a new sequence are buffered behind it and
+     * nothing is sent before its response, its failure or its deadline has arrived. Only then is
+     * the first batch of the new sequence cut against what the leader holds: acknowledged as a
+     * whole, re-sliced or appended by the usual rules, instead of racing with the old request.
      */
     @GuardedBy("lock")
     private void failStream(Stream stream, Throwable cause, List<Runnable> after) {
@@ -481,6 +550,36 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 });
     }
 
+    /** A stream with nothing open, queued or on the wire holds no state worth keeping. */
+    @GuardedBy("lock")
+    private static boolean isIdle(Stream stream) {
+        return stream.open == null && stream.queue.isEmpty() && stream.wire == null;
+    }
+
+    /**
+     * Forgets {@code stream} if it is idle. A call for its bucket and group then creates a new one,
+     * which starts a new sequence exactly as the idle one would have. Tasks of the sender thread
+     * that still refer to the old object find nothing to do.
+     */
+    @GuardedBy("lock")
+    private void removeIfIdle(Stream stream) {
+        if (isIdle(stream)) {
+            streams.remove(stream.key, stream);
+        }
+    }
+
+    @GuardedBy("lock")
+    private void removeIdle() {
+        streams.values().removeIf(ColumnGroupWriter::isIdle);
+    }
+
+    /** Whether this writer was created for a later table or schema than {@code other}. */
+    public boolean isNewerThan(TableInfo other) {
+        return tableInfo.getTableId() > other.getTableId()
+                || (tableInfo.getTableId() == other.getTableId()
+                        && tableInfo.getSchemaId() > other.getSchemaId());
+    }
+
     // ------------------------------------------------------------------------------------------
     //  Flush and close
     // ------------------------------------------------------------------------------------------
@@ -509,6 +608,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
                     after.add(() -> runOnSender(stream, () -> drain(stream)));
                 }
             }
+            removeIdle();
         }
         runAll(after);
         return CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0]));
@@ -537,21 +637,14 @@ public final class ColumnGroupWriter implements AutoCloseable {
 
     /**
      * Sends what is buffered, waits up to {@code timeout} for the acknowledgements, fails what is
-     * left and stops the sender thread. Called from the callback of a column group write it does
+     * left and stops the writer's threads. Called from the callback of a column group write it does
      * not wait.
      */
     public void close(Duration timeout) {
-        synchronized (lock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            lock.notifyAll();
-        }
-        boolean onSender = Thread.currentThread() == senderThread;
-        if (!onSender && timeout.toMillis() > 0) {
+        CompletableFuture<Void> flushed = initiateClose();
+        if (timeout.toMillis() > 0) {
             try {
-                beginFlush().get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+                flushed.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
@@ -561,8 +654,47 @@ public final class ColumnGroupWriter implements AutoCloseable {
                         timeout.toMillis());
             }
         }
+        finishClose();
+    }
+
+    /**
+     * First half of {@link #close(Duration)}: refuses further calls, wakes the callers waiting for
+     * the buffer (they fail) and sends what is buffered. The returned future completes when that is
+     * acknowledged or failed; it is already complete when called from the callback of a column
+     * group write, which could not wait for it. {@link #finishClose()} has to follow.
+     */
+    public CompletableFuture<Void> initiateClose() {
+        CompletableFuture<Void> result;
+        synchronized (lock) {
+            if (closeFlush != null) {
+                return closeFlush;
+            }
+            closed = true;
+            lock.notifyAll();
+            // set before the flush below is started, for a second caller
+            result = new CompletableFuture<>();
+            closeFlush = result;
+        }
+        if (Thread.currentThread() == senderThread) {
+            result.complete(null);
+        } else {
+            beginFlush().whenComplete((ignored, failure) -> result.complete(null));
+        }
+        return result;
+    }
+
+    /**
+     * Second half of {@link #close(Duration)}: fails what is still pending, stops the threads and
+     * releases the Arrow resources.
+     */
+    public void finishClose() {
+        initiateClose();
         List<Runnable> after = new ArrayList<>();
         synchronized (lock) {
+            if (released) {
+                return;
+            }
+            released = true;
             for (Stream stream : streams.values()) {
                 failStream(
                         stream,
@@ -572,22 +704,41 @@ public final class ColumnGroupWriter implements AutoCloseable {
                                         + " was closed before the rows were acknowledged."),
                         after);
             }
+            streams.clear();
         }
         runAll(after);
+        refresher.shutdownNow();
         sender.shutdownNow();
-        if (!onSender) {
+        // Only the sender thread uses the Arrow resources outside the lock (when it encodes the
+        // rest of a batch again). On that thread itself nothing of the kind is running.
+        boolean senderStopped = Thread.currentThread() == senderThread;
+        if (!senderStopped) {
             try {
-                // a task that is running may still use the Arrow resources released below
-                sender.awaitTermination(10, TimeUnit.SECONDS);
+                senderStopped =
+                        sender.awaitTermination(senderTerminationTimeoutMs, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        for (ArrowWriterPool pool : writerPools.values()) {
-            pool.close();
+        if (!senderStopped) {
+            // freeing the buffers under a running task would corrupt memory: leak them instead
+            LOG.warn(
+                    "The sender thread of the column group writer of {} did not stop within {} ms; "
+                            + "its Arrow buffers are not released.",
+                    tablePath,
+                    senderTerminationTimeoutMs);
+            return;
         }
-        writerPools.clear();
-        allocator.close();
+        try {
+            for (ArrowWriterPool pool : writerPools.values()) {
+                pool.close();
+            }
+            writerPools.clear();
+            allocator.close();
+            buffersReleased = true;
+        } catch (Throwable t) {
+            LOG.warn("Failed to release the Arrow buffers of the column group writer.", t);
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -605,11 +756,14 @@ public final class ColumnGroupWriter implements AutoCloseable {
         drain(stream);
     }
 
-    /** Sends the first sealed batch of {@code stream} unless one is in flight. */
+    /**
+     * Sends the first sealed batch of {@code stream} unless one is in flight or a request of an
+     * earlier, failed sequence is still on the wire.
+     */
     private void drain(Stream stream) {
         Batch head;
         synchronized (lock) {
-            if (stream.sending || stream.queue.isEmpty()) {
+            if (stream.sending || stream.wire != null || stream.queue.isEmpty()) {
                 return;
             }
             head = stream.queue.peek();
@@ -624,51 +778,146 @@ public final class ColumnGroupWriter implements AutoCloseable {
         }
     }
 
+    /**
+     * Sends {@code batch}, the head of its stream. Only the cached metadata is read here: if it
+     * lacks the leader or the bucket count, or the count was rejected, the batch is handed to the
+     * metadata thread first and comes back when the refresh has returned.
+     */
     private void send(Stream stream, Batch batch) {
         if (!isHead(stream, batch)) {
             // failed meanwhile, e.g. by close()
             return;
         }
         TableBucket bucket = stream.key.bucket;
+        TableOrPartition tableOrPartition =
+                TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId());
+        Cluster cluster = metadataUpdater.getCluster();
+        Integer leader = cluster.leaderFor(bucket);
+        // The count of the bucket layout the caller's bucket id belongs to, as for a base append,
+        // which the server checks against its own (INVALID_BUCKET_ROUTING). A count of an existing
+        // table or partition never changes, so a rejected one was missing or belongs to something
+        // that was replaced: the metadata is fetched again, once. If it has no count even then,
+        // the request goes without; the server accepts that for a table that was never rescaled.
+        Optional<Integer> routingBucketCount = cluster.getBucketCount(tableOrPartition);
+        boolean refresh =
+                leader == null
+                        || !routingBucketCount.isPresent()
+                        || staleRouting.contains(tableOrPartition);
+        if (refresh && !batch.refreshed) {
+            refreshThenSend(stream, batch, 0);
+            return;
+        }
+        batch.refreshed = false;
         batch.attempts++;
+
+        Request request = new Request();
         CompletableFuture<ProduceLogColumnsResponse> response;
         try {
-            TabletServerGateway gateway = leaderGateway(bucket);
-            Optional<Integer> routingBucketCount = routingBucketCount(bucket);
-            ProduceLogColumnsRequest request =
+            TabletServerGateway gateway =
+                    leader == null ? null : metadataUpdater.newTabletServerClientForNode(leader);
+            if (gateway == null) {
+                throw new LeaderNotAvailableException(
+                        "No tablet server gateway for leader " + leader + " of bucket " + bucket);
+            }
+            ProduceLogColumnsRequest produceRequest =
                     new ProduceLogColumnsRequest()
                             .setAcks(ACKS_ALL)
                             .setTableId(tableInfo.getTableId())
                             .setTimeoutMs(requestTimeoutMs)
                             .setColumnGroup(stream.key.columnGroup);
             PbProduceLogColumnsReqForBucket bucketReq =
-                    request.addBucketsReq()
+                    produceRequest
+                            .addBucketsReq()
                             .setBucketId(bucket.getBucket())
                             .setFirstSourceOffset(batch.firstOffset);
             if (bucket.getPartitionId() != null) {
                 bucketReq.setPartitionId(bucket.getPartitionId());
             }
-            // The count of the bucket layout the caller's bucket id belongs to, as for a base
-            // append. The bucket is part of the position of the rows and is never recomputed here.
+            // The bucket is part of the position of the rows and is never recomputed here.
             routingBucketCount.ifPresent(bucketReq::setRoutingBucketCount);
             bucketReq.setRecordsBytesView(batch.records);
-            response = gateway.produceLogColumns(request);
+            synchronized (lock) {
+                if (stream.queue.peek() != batch) {
+                    return;
+                }
+                stream.wire = request;
+            }
+            response = gateway.produceLogColumns(produceRequest);
         } catch (Throwable t) {
+            arrived(stream, request);
             onFailure(stream, batch, t);
             return;
         }
-        // The response is completed on a network thread, which must not run a metadata refresh.
+        // The RPC client never fails a request for want of a response (it does when the connection
+        // closes), so the request gets a deadline here. A response after it is ignored.
+        try {
+            request.deadline =
+                    sender.schedule(
+                            guarded(
+                                    stream,
+                                    () ->
+                                            onOutcome(
+                                                    stream,
+                                                    batch,
+                                                    request,
+                                                    null,
+                                                    new TimeoutException(
+                                                            "No response to the column group "
+                                                                    + "write for "
+                                                                    + stream.key
+                                                                    + " within "
+                                                                    + requestTimeoutMs
+                                                                    + " ms."))),
+                            requestTimeoutMs,
+                            TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            // closing: close() fails the batch
+        }
+        // The response is completed on a network thread; it is handled on the sender thread.
         response.whenComplete(
                 (resp, failure) ->
                         runOnSender(
-                                stream,
-                                () -> {
-                                    if (failure != null) {
-                                        onFailure(stream, batch, failure);
-                                    } else {
-                                        onResponse(stream, batch, resp);
-                                    }
-                                }));
+                                stream, () -> onOutcome(stream, batch, request, resp, failure)));
+    }
+
+    /** Takes {@code request} off the wire; false if it is not on it any more (it expired). */
+    private boolean arrived(Stream stream, Request request) {
+        synchronized (lock) {
+            if (stream.wire != request) {
+                return false;
+            }
+            stream.wire = null;
+        }
+        // on the sender thread, as the assignment: the deadline task holds the batch until it is
+        // removed from the timer queue
+        if (request.deadline != null) {
+            request.deadline.cancel(false);
+        }
+        return true;
+    }
+
+    /** The response, failure or expiry of {@code request}, which carried {@code batch}. */
+    private void onOutcome(
+            Stream stream,
+            Batch batch,
+            Request request,
+            @Nullable ProduceLogColumnsResponse response,
+            @Nullable Throwable failure) {
+        if (!arrived(stream, request)) {
+            return;
+        }
+        if (!isHead(stream, batch)) {
+            // The stream failed while the request was on the wire, and its outcome is of no use
+            // to anybody now, except that it is known: a new sequence may start.
+            synchronized (lock) {
+                removeIfIdle(stream);
+            }
+            drain(stream);
+        } else if (failure != null) {
+            onFailure(stream, batch, failure);
+        } else {
+            onResponse(stream, batch, response);
+        }
     }
 
     private void onResponse(Stream stream, Batch batch, ProduceLogColumnsResponse response) {
@@ -701,9 +950,10 @@ public final class ColumnGroupWriter implements AutoCloseable {
             fail(stream, batch, new ColumnGroupSourceOffsetTruncatedException(message, expected));
         } else if (error == Errors.INVALID_BUCKET_ROUTING) {
             // The leader has another bucket count for this table or partition than the request
-            // carried, and applied nothing. The bucket is part of the position the caller read
-            // the rows at, so the same batch is sent once more with the count from refreshed
-            // metadata (see routingBucketCount), and a second rejection goes to the caller.
+            // carried, and applied nothing. A base append that is rejected recomputes the bucket
+            // of its rows; here the bucket is part of the position the caller read the rows at,
+            // so the same batch is sent once more with the count from refreshed metadata (see
+            // send), and a second rejection goes to the caller.
             staleRouting.add(TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId()));
             if (batch.routingResent) {
                 fail(stream, batch, error.exception(message));
@@ -789,16 +1039,39 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 stream.key,
                 batch.attempts,
                 cause);
-        if (!(cause instanceof ColumnGroupSourceNotCommittedException)) {
-            // on this thread, never on the network thread that completed the response
-            try {
-                metadataUpdater.updateTableOrPartitionMetadata(
-                        tablePath, stream.key.bucket.getPartitionId());
-            } catch (Throwable t) {
-                LOG.debug("Failed to refresh the metadata of {}", tablePath, t);
-            }
+        if (cause instanceof ColumnGroupSourceNotCommittedException) {
+            // the leader is the right one
+            retryLater(stream, batch);
+        } else {
+            refreshThenSend(stream, batch, backoffMs(batch));
         }
-        retryLater(stream, batch);
+    }
+
+    /**
+     * Parks {@code batch}, and with it its stream, until the metadata of its table or partition was
+     * fetched again, then sends it after {@code delayMs}. The refresh blocks, so it runs on the
+     * metadata thread: the sender thread goes on with the other streams.
+     */
+    private void refreshThenSend(Stream stream, Batch batch, long delayMs) {
+        batch.refreshed = true;
+        TableBucket bucket = stream.key.bucket;
+        try {
+            refresher.execute(
+                    () -> {
+                        try {
+                            staleRouting.remove(
+                                    TableOrPartition.of(
+                                            bucket.getTableId(), bucket.getPartitionId()));
+                            metadataUpdater.updateTableOrPartitionMetadata(
+                                    tablePath, bucket.getPartitionId());
+                        } catch (Throwable t) {
+                            LOG.debug("Failed to refresh the metadata of {}", tablePath, t);
+                        }
+                        sendLater(stream, batch, delayMs);
+                    });
+        } catch (RejectedExecutionException e) {
+            // closing: close() fails the batch
+        }
     }
 
     /**
@@ -816,14 +1089,19 @@ public final class ColumnGroupWriter implements AutoCloseable {
         return batch.attempts <= retries && now - batch.retryDeadlineNanos < 0;
     }
 
+    private long backoffMs(Batch batch) {
+        return Math.min(
+                retryBackoffMaxMs, retryBackoffMs << Math.min(20, Math.max(0, batch.attempts - 1)));
+    }
+
     private void retryLater(Stream stream, Batch batch) {
-        long backoffMs =
-                Math.min(
-                        retryBackoffMaxMs,
-                        retryBackoffMs << Math.min(20, Math.max(0, batch.attempts - 1)));
+        sendLater(stream, batch, backoffMs(batch));
+    }
+
+    private void sendLater(Stream stream, Batch batch, long delayMs) {
         try {
             sender.schedule(
-                    guarded(stream, () -> send(stream, batch)), backoffMs, TimeUnit.MILLISECONDS);
+                    guarded(stream, () -> send(stream, batch)), delayMs, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             // closing: close() fails the batch
         }
@@ -839,6 +1117,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
             stream.sending = false;
             pendingBytes -= batch.bytes;
             lock.notifyAll();
+            removeIfIdle(stream);
         }
         long lastOffset = batch.lastOffset();
         for (Call call : batch.calls) {
@@ -859,6 +1138,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 return;
             }
             failStream(stream, cause, after);
+            removeIfIdle(stream);
         }
         runAll(after);
     }
@@ -909,47 +1189,6 @@ public final class ColumnGroupWriter implements AutoCloseable {
         }
     }
 
-    /**
-     * The bucket count of the table or partition of {@code bucket} as the client's metadata has it,
-     * which the server checks against its own ({@code INVALID_BUCKET_ROUTING}). The metadata is
-     * fetched first when it has no count for it, or when a request for it was rejected: a count of
-     * an existing table or partition never changes, so a rejected one was missing or belongs to
-     * something that was replaced.
-     *
-     * <p>A base append that is rejected recomputes the bucket of its rows. Here the caller named
-     * the bucket as part of the position of the rows, so a rejected batch is sent once more
-     * unchanged but for the refreshed count, and a second rejection goes to the caller. Empty if
-     * the metadata has no count even after a refresh; the server then accepts the request only for
-     * a table that was never rescaled.
-     */
-    private Optional<Integer> routingBucketCount(TableBucket bucket) {
-        TableOrPartition tableOrPartition =
-                TableOrPartition.of(bucket.getTableId(), bucket.getPartitionId());
-        boolean stale = staleRouting.remove(tableOrPartition);
-        Optional<Integer> count = metadataUpdater.getCluster().getBucketCount(tableOrPartition);
-        if (stale || !count.isPresent()) {
-            metadataUpdater.updateTableOrPartitionMetadata(tablePath, bucket.getPartitionId());
-            count = metadataUpdater.getCluster().getBucketCount(tableOrPartition);
-        }
-        return count;
-    }
-
-    private TabletServerGateway leaderGateway(TableBucket bucket) {
-        int leader;
-        try {
-            leader = metadataUpdater.leaderFor(tablePath, bucket);
-        } catch (Exception e) {
-            metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
-            leader = metadataUpdater.leaderFor(tablePath, bucket);
-        }
-        TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(leader);
-        if (gateway == null) {
-            throw new LeaderNotAvailableException(
-                    "No tablet server gateway for leader " + leader + " of bucket " + bucket);
-        }
-        return gateway;
-    }
-
     // ------------------------------------------------------------------------------------------
     //  Helpers
     // ------------------------------------------------------------------------------------------
@@ -972,6 +1211,7 @@ public final class ColumnGroupWriter implements AutoCloseable {
                 List<Runnable> after = new ArrayList<>();
                 synchronized (lock) {
                     failStream(stream, t, after);
+                    removeIfIdle(stream);
                 }
                 runAll(after);
             }
@@ -991,10 +1231,32 @@ public final class ColumnGroupWriter implements AutoCloseable {
     }
 
     @VisibleForTesting
+    void setSenderTerminationTimeoutMs(long timeoutMs) {
+        this.senderTerminationTimeoutMs = timeoutMs;
+    }
+
+    @VisibleForTesting
+    boolean buffersReleased() {
+        return buffersReleased;
+    }
+
+    @VisibleForTesting
+    int streamCount() {
+        synchronized (lock) {
+            return streams.size();
+        }
+    }
+
+    @VisibleForTesting
     long pendingBytes() {
         synchronized (lock) {
             return pendingBytes;
         }
+    }
+
+    /** One request on the wire, with the timer of its deadline. */
+    private static final class Request {
+        @Nullable private ScheduledFuture<?> deadline;
     }
 
     /** One appendColumns call. */
@@ -1023,6 +1285,8 @@ public final class ColumnGroupWriter implements AutoCloseable {
         @Nullable private MemoryLogRecordsArrowBuilder builder;
         @Nullable private BytesView records;
         private int attempts;
+        // whether the metadata was fetched again for the next send
+        private boolean refreshed;
         @Nullable private Long retryDeadlineNanos;
         private boolean routingResent;
 
@@ -1044,6 +1308,8 @@ public final class ColumnGroupWriter implements AutoCloseable {
         @Nullable private Batch open;
         // whether the first sealed batch is in flight or waits to be sent again
         private boolean sending;
+        // the request that is on the wire, also after the batch it carried was failed
+        @Nullable private Request wire;
         // the offset after the last buffered row, NO_OFFSET before the first call and after a
         // failure
         private long nextOffset = NO_OFFSET;

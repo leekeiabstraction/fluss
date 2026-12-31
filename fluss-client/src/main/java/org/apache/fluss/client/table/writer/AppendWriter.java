@@ -46,12 +46,22 @@ public interface AppendWriter extends TableWriter {
      *
      * <p>{@code rows} carry only the group's columns, in schema order, and fill the contiguous
      * base-log offsets {@code [firstSourceOffset, firstSourceOffset + rows.size())} of {@code
-     * bucket}. The first offset must equal the group's current log end offset (its enrichment
-     * watermark) on the bucket; a batch entirely below it is acknowledged without effect, so
-     * replaying after a restart is safe, while a gap fails with {@link
+     * bucket}. The first offset must not lie beyond the group's current log end offset (its
+     * enrichment watermark) on the bucket: a gap fails with {@link
      * org.apache.fluss.exception.InvalidColumnGroupOffsetException} and rows that stay beyond the
      * base high watermark fail with {@link
      * org.apache.fluss.exception.ColumnGroupSourceNotCommittedException}.
+     *
+     * <p><b>The first write of an offset wins.</b> A successful result means that the rows at the
+     * offsets of the call are committed. It does not mean that they hold the values of this call:
+     * rows the group already holds are never overwritten and never compared with the ones given.
+     * Rows entirely below the group's log end offset are acknowledged without effect, and of rows
+     * that straddle it only those beyond it are written. That makes replaying from the committed
+     * watermark after a restart safe, and it means that a second writer of the same bucket and
+     * group is not told that its rows were not the ones stored. A call that fails has an unknown
+     * outcome: none, some or all of its rows may have been written. A call whose rows span several
+     * batches fails as a whole when a later batch fails, although the rows of its earlier batches
+     * may be committed.
      *
      * <p>The rows are buffered and sent in batches per bucket and column group, in offset order and
      * with one request in flight, when a batch reaches {@code client.writer.batch-size}, after
@@ -62,6 +72,16 @@ public interface AppendWriter extends TableWriter {
      * group. The writes are acknowledged by all in-sync replicas whatever {@code
      * client.writer.acks} is. The returned future is completed on the writer's sender thread; its
      * callbacks must not block.
+     *
+     * <p><b>Errors.</b> Thrown from the call itself: {@link
+     * org.apache.fluss.exception.UnknownColumnGroupException} (the table has no such group), {@link
+     * IllegalArgumentException} (no rows, a negative offset, a row with the wrong number of
+     * fields), {@link IllegalStateException} (the writer is closed, or the table was created again
+     * or its schema changed since this writer's table was opened), and {@link
+     * org.apache.fluss.exception.BufferExhaustedException} (the buffer stayed full for {@code
+     * client.writer.buffer.wait-timeout}). Everything else fails the returned future: a call that
+     * does not continue the pending rows, a row that cannot be encoded, every error of the server,
+     * and a request that was retried in vain.
      *
      * @param columnGroup the column group to fill
      * @param bucket the bucket whose rows are enriched
