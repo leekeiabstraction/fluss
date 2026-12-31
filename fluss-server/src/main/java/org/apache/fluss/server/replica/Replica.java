@@ -97,6 +97,7 @@ import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
 import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot;
 import org.apache.fluss.server.kv.snapshot.SnapshotContext;
 import org.apache.fluss.server.log.ColumnGroupAppendInfo;
+import org.apache.fluss.server.log.ColumnGroupBatchValidator;
 import org.apache.fluss.server.log.ColumnGroupFetchPlan;
 import org.apache.fluss.server.log.ColumnGroupLog;
 import org.apache.fluss.server.log.ColumnGroupReads;
@@ -2516,6 +2517,7 @@ public final class Replica {
     private final FollowerColumnGroupState followerColumnGroups = new FollowerColumnGroupState();
 
     @Nullable private volatile ColumnGroupSchemaGetter baseSchemaGetter;
+    @Nullable private volatile ColumnGroupBatchValidator columnGroupBatchValidator;
 
     /**
      * The smallest committed enrichment watermark among {@code touchedGroups}, as exposed to
@@ -2559,6 +2561,15 @@ public final class Replica {
         }
     }
 
+    private ColumnGroupBatchValidator columnGroupBatchValidator() {
+        ColumnGroupBatchValidator validator = columnGroupBatchValidator;
+        if (validator == null) {
+            validator = new ColumnGroupBatchValidator(tableBucket, schemaGetter);
+            columnGroupBatchValidator = validator;
+        }
+        return validator;
+    }
+
     /** Schema getter answering the base physical schema of this column-group table. */
     private ColumnGroupSchemaGetter baseSchemaGetter() {
         ColumnGroupSchemaGetter getter = baseSchemaGetter;
@@ -2599,6 +2610,8 @@ public final class Replica {
                                         groupName, physicalPath.getTablePath()));
                     }
                     validateInSyncReplicaSize(requiredAcks);
+                    // before anything is written, and not under the tablet lock
+                    columnGroupBatchValidator().validate(groupName, records, firstSourceOffset);
                     ColumnGroupAppendInfo appendInfo;
                     try {
                         appendInfo =

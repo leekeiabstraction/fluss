@@ -390,6 +390,64 @@ public class ArrowUtils {
 
     // ------------------------------------------------------------------------------------------
 
+    /**
+     * The number of field nodes and of buffers of an Arrow record batch of {@code rowType}, in this
+     * order. Nested types count with their children.
+     */
+    public static int[] nodeAndBufferCount(RowType rowType) {
+        List<Field> fields = flattenFields(toArrowSchema(rowType).getFields());
+        int buffers = 0;
+        for (Field field : fields) {
+            buffers += TypeLayout.getTypeBufferCount(field.getType());
+        }
+        return new int[] {fields.size(), buffers};
+    }
+
+    /**
+     * Checks the metadata of an Arrow record batch: that it is one, that its body is exactly the
+     * {@code bodyBytes} that follow it, that it has {@code nodeCount} field nodes and {@code
+     * bufferCount} buffers, that every buffer lies inside the body and that the top-level field
+     * nodes agree on the row count.
+     *
+     * @return the row count the record batch declares
+     * @throws IllegalArgumentException with the reason, if a check fails
+     */
+    public static long checkRecordBatchMetadata(
+            Message metadata, int bodyBytes, int nodeCount, int bufferCount) {
+        RecordBatch batch =
+                validateRecordBatchMetadata(metadata, bodyBytes, nodeCount, bufferCount);
+        checkArgument(
+                metadata.bodyLength() == bodyBytes,
+                "The Arrow body is %s bytes but %s bytes follow the metadata.",
+                metadata.bodyLength(),
+                bodyBytes);
+        long rowCount = batch.length();
+        checkArgument(
+                rowCount >= 0 && rowCount <= Integer.MAX_VALUE,
+                "Invalid Arrow record count: %s.",
+                rowCount);
+        for (int i = 0; i < batch.buffersLength(); i++) {
+            long offset = batch.buffers(i).offset();
+            long length = batch.buffers(i).length();
+            checkArgument(
+                    offset >= 0 && length >= 0 && offset <= bodyBytes - length,
+                    "Arrow buffer %s (offset %s, length %s) lies outside the body of %s bytes.",
+                    i,
+                    offset,
+                    length,
+                    bodyBytes);
+        }
+        if (batch.nodesLength() > 0) {
+            // the first node is always a top-level field: it has as many values as the batch rows
+            checkArgument(
+                    batch.nodes(0).length() == rowCount,
+                    "The first Arrow field holds %s values but the record batch declares %s rows.",
+                    batch.nodes(0).length(),
+                    rowCount);
+        }
+        return rowCount;
+    }
+
     private static RecordBatch validateRecordBatchMetadata(
             Message metadata, int availableBodyBytes, int nodeCount, int bufferCount) {
         checkArgument(

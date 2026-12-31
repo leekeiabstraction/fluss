@@ -675,6 +675,15 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                     tableBucket,
                     e);
             logTablet.resetColumnGroup(group);
+        } catch (CorruptRecordException e) {
+            // As for a corrupt base batch: nothing of it is appended and it is fetched again. The
+            // cursor of the group did not move, and the base rows of this response are kept.
+            LOG.error(
+                    "Corrupt record of column group '{}' while fetching bucket {}. Retrying at "
+                            + "the same offset.",
+                    group,
+                    tableBucket,
+                    e);
         }
     }
 

@@ -707,6 +707,19 @@ public final class LogTablet {
                 if (batch.lastLogOffset() >= baseLogEndOffset) {
                     break;
                 }
+                if (start >= 0 || batch.lastLogOffset() >= groupLogEndOffset) {
+                    // as a base batch is checked when a follower appends it
+                    try {
+                        batch.ensureValid();
+                    } catch (CorruptMessageException | IllegalArgumentException e) {
+                        throw new CorruptRecordException(
+                                String.format(
+                                        "Record of column group '%s' is corrupt in table bucket "
+                                                + "%s: %s",
+                                        groupName, getTableBucket(), e.getMessage()),
+                                e);
+                    }
+                }
                 if (start < 0) {
                     if (batch.lastLogOffset() < groupLogEndOffset) {
                         // already held, e.g. the leader re-sent a batch

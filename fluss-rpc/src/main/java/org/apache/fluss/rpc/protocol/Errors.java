@@ -52,6 +52,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidBulkLoadSnapshotException;
 import org.apache.fluss.exception.InvalidColumnGroupConfigException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
+import org.apache.fluss.exception.InvalidColumnGroupRecordsException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
@@ -392,7 +393,12 @@ public enum Errors {
             97,
             "The appendColumns batch runs past the base log high watermark; the base rows are "
                     + "not committed yet. Retry once the high watermark has advanced.",
-            ColumnGroupSourceNotCommittedException::new);
+            ColumnGroupSourceNotCommittedException::new),
+    INVALID_COLUMN_GROUP_RECORDS(
+            98,
+            "The record batches of the appendColumns request cannot be stored as rows of the "
+                    + "column group.",
+            InvalidColumnGroupRecordsException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

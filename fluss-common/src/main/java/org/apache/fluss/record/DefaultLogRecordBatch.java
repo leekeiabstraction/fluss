@@ -27,6 +27,7 @@ import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.columnar.ColumnarRow;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.MurmurHashUtils;
@@ -628,6 +629,44 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             return headerSize + statsLength;
         }
         return headerSize;
+    }
+
+    /**
+     * Checks the body of an ARROW batch against what its header and its schema promise, from the
+     * metadata of the Arrow record batch alone: no column is decoded and no buffer is read. The
+     * body must be one Arrow record batch that fills the batch to its end, declares {@link
+     * #getRecordCount()} rows and has {@code nodeCount} field nodes and {@code bufferCount} buffers
+     * (see {@link ArrowUtils#nodeAndBufferCount}).
+     *
+     * <p>This cannot tell two row types of the same layout apart (a STRING from a BYTES column): an
+     * Arrow record batch does not carry its types.
+     *
+     * @throws IllegalArgumentException with the reason, if the body does not match
+     */
+    public void ensureArrowBodyMatches(int nodeCount, int bufferCount) {
+        int recordsDataOffset = recordsDataOffset();
+        // a batch that is not append-only carries one change type byte per record first
+        long arrowStart =
+                isAppendOnly() ? recordsDataOffset : (long) recordsDataOffset + getRecordCount();
+        checkArgument(
+                recordsDataOffset >= recordBatchHeaderSize(magic) && arrowStart < sizeInBytes(),
+                "The batch has no Arrow body (it would start at %s of %s bytes).",
+                arrowStart,
+                sizeInBytes());
+        int arrowOffset = position + (int) arrowStart;
+        int arrowLength = sizeInBytes() - (int) arrowStart;
+        ArrowIpcMessage metadata = ArrowIpcMessage.read(segment, arrowOffset, arrowLength);
+        checkArgument(
+                metadata.schema == null,
+                "The Arrow body starts with a schema message; a record batch is expected.");
+        long rowCount =
+                ArrowUtils.checkRecordBatchMetadata(
+                        metadata.message, arrowLength - metadata.length, nodeCount, bufferCount);
+        checkArgument(
+                rowCount == getRecordCount(),
+                "The batch header declares %s records but the Arrow body holds %s rows.",
+                getRecordCount(),
+                rowCount);
     }
 
     // -----------------------------------------------------------------------
