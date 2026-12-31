@@ -32,7 +32,7 @@ merge-joins base and group rows by offset when it materialises `ScanRecord`s, so
 |---|---|
 | Schema | `Schema` (column groups, base/group row types, name validation), `ColumnJsonSerde`, `TableDescriptor`, `TablePath`, `ColumnGroupSchemaGetter` |
 | Protocol | `FlussApi.proto`: `ProduceLogColumns*`, `PbColumnGroupRecords` on fetch responses (records, group high watermark, and for followers the leader's group `log_start_offset` and `log_end_offset`), `PbColumnGroupFetch` on fetch requests (`column_group_fetches = 6`: a follower's cursor per group, followers only), `base_held_end_offset = 7` and `PbColumnGroupHeld` (`column_groups_held = 8`: the end of the rows of a group a reader holds) on a client's per-bucket fetch request (per-stream cursor, see Reads), `column_group = 8` on `ListOffsetsRequest`, `column_groups = 13` on `PbFetchLogRespForBucket`; `ApiKeys.PRODUCE_LOG_COLUMNS` (1086); `Errors` 93 to 97 (97 = retriable `COLUMN_GROUP_SOURCE_NOT_COMMITTED`); `TabletServerGateway.produceLogColumns`; `ColumnGroupFetchResult`, `ProduceLogColumnsResultForBucket`, `CommonRpcMessageUtils` |
-| Server storage | `ColumnGroupLog` (leader and follower append, truncation, watermark seeding), `ColumnGroupAppendInfo`, `ColumnGroupReads` (the common offset range of a reader's response, group payload for readers and followers), `LogTablet` (load, append validation, follower append, ranged read, truncation rules, `readWithUpperBound`, flush and drop of group logs; the log storage start offset is upstream's `logStartOffsetExcludingLake`), `LocalLog.convertToBatchEndOffsetMetadata`, `FlussPaths.columnGroupLogDir`, `ColumnGroupOffsetCheckpointFile` |
+| Server storage | `ColumnGroupLog` (leader and follower append, truncation, watermark seeding), `ColumnGroupAppendInfo`, `ColumnGroupBatchValidator` (what a leader checks of the batches of an append before it writes), `ColumnGroupReads` (the common offset range of a reader's response, group payload for readers and followers), `LogTablet` (load, append validation, follower append, ranged read, truncation rules, `readWithUpperBound`, flush and drop of group logs; the log storage start offset is upstream's `logStartOffsetExcludingLake`), `LocalLog.convertToBatchEndOffsetMetadata`, `FlussPaths.columnGroupLogDir`, `ColumnGroupOffsetCheckpointFile` |
 | Server replication | `Replica` (group high watermark over the ISR, follower cursors, group-aware ISR expand and shrink, promotion rules, `acks=all` check), `FollowerColumnGroupState`, `ReplicaManager` with `ColumnGroupReplicaSupport` (group watermark checkpoint and seeding, delayed `ProduceLogColumns`, truncation on becoming follower, mixed-sourcing fetch), `DelayedWrite`, `DelayedFetchLog`, `LeaderEndpoint`, `RemoteLeaderEndpoint`, `ReplicaFetcherThread`, `FetchReqInfo`, `FetchParams`, `ColumnGroupRpcMessageUtils` (called from `ServerRpcMessageUtils`) |
 | Server read/write | `Replica` (gate, group payload, group high watermark, `appendColumnsAsLeader`, group `listOffsets`), `ReplicaManager.appendColumnsToLog`, `ColumnGroupFetchPlan`, `FetchParams`, `LogReadInfo`, `ColumnGroupRpcMessageUtils`, `TabletService.produceLogColumns`, `FileLogProjection.lastProjectedOffset` |
 | Client write | `AppendWriter.appendColumns`, `AppendWriterImpl` (base-only physical row), `ColumnGroupWriter` (batching per bucket and group, own sender thread), `WriterClient` (creates, flushes and closes the column-group writers), `RecordAccumulator` (base row type) |
@@ -53,6 +53,29 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
   (4) a batch that starts at EWM_g but whose last row is at or beyond the base high watermark
   fails with the retriable `ColumnGroupSourceNotCommittedException` (error 97). Errors (2) and (3)
   carry the offset the group expects next.
+- Before that, and before anything is written, the leader checks every batch of the request
+  (`ColumnGroupBatchValidator`, called from `Replica.appendColumnsAsLeader`): the size and the
+  CRC, as a base append is checked; a magic value the log format knows; a schema id that is a
+  schema of the table and has the group; at least one record; a first source offset plus row
+  count that does not overflow; no bytes after the last whole batch; and the Arrow body is one
+  record batch that ends where the batch ends, has the number of field nodes and buffers of the
+  group's row type under that schema id, keeps every buffer inside the body, and holds as many
+  rows as the header declares (the header count is what decides which base offsets are filled).
+  Only the batch header and the Arrow record batch metadata are read, plus the CRC pass: no
+  column is decoded. A request that fails any of it is answered with the non-retriable
+  `INVALID_COLUMN_GROUP_RECORDS` (error 98, `InvalidColumnGroupRecordsException`) naming the
+  batch and the reason; nothing of the request is written for that bucket and EWM_g does not
+  move. The writer fails the call and what is buffered behind it, without sending it again.
+  Not detected: a batch whose columns have the same Arrow layout as the group's but other types
+  (an Arrow record batch does not carry types: a one-STRING group accepts a one-BYTES batch),
+  and buffers that are intact but hold invalid values. Measured cost per batch on the append
+  path: about 0.3 microseconds plus the CRC pass, about 85 nanoseconds per KiB (18 microseconds
+  for a 212 KB batch, 70 for 843 KB), on the request thread before the tablet lock is taken.
+- A follower checks the size and the CRC of every group batch it is about to append, as it does
+  for base batches (`LogTablet.appendColumnsAsFollower`): a corrupt batch throws
+  `CorruptRecordException`, nothing of that group's part of the response is appended, the
+  fetcher logs it and fetches from the same cursor again; the base rows of the response are
+  kept. A follower does not repeat the leader's schema and shape checks.
 - The "log storage start offset" is the minimum of the local and the remote log start offsets
   (upstream's `LogTablet.logStartOffsetExcludingLake()`, which answers the remote start when
   the local log is empty). The lake start offset is not part of it: a lake-enabled
@@ -408,7 +431,7 @@ called a stream below.
 ```
 
 The first build of a module set after the merge needs its dependencies built too (version
-1.1-SNAPSHOT): drop `-o` and add `-am` once. The test commands run 83 (server) and 113 (client)
+1.1-SNAPSHOT): drop `-o` and add `-am` once. The test commands run 93 (server) and 114 (client)
 tests. When a dependency changed but a module's own tests did not, delete that module's
 `target/test-classes` first: the incremental compiler does not notice, and stale test classes
 fail at run time with `NoSuchMethodError`.
