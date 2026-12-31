@@ -131,7 +131,12 @@ class ColumnGroupBatchingITCase extends ClientToServerITCaseBase {
         TableBucket bucket;
         int oldLeader;
         List<CompletableFuture<AppendColumnsResult>> calls = new ArrayList<>();
-        try (Table table = conn.getTable(tablePath)) {
+        // A batch is retried for client.request-timeout after its first failure. The election
+        // must not outlast that on a loaded machine, so this client waits longer than the default.
+        Configuration patientConf = new Configuration(clientConf);
+        patientConf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ofMinutes(3));
+        try (Connection patientConn = ConnectionFactory.createConnection(patientConf);
+                Table table = patientConn.getTable(tablePath)) {
             bucket = new TableBucket(table.getTableInfo().getTableId(), 0);
             FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
             writeBaseRows(table, total);
@@ -254,7 +259,61 @@ class ColumnGroupBatchingITCase extends ClientToServerITCaseBase {
         }
     }
 
+    @Test
+    void testWriterFollowsATableCreatedAgainUnderItsPath() throws Exception {
+        // one path for both tables: that is what is tested
+        TablePath tablePath = tableNames.tablePath("test_db_cg_batching", "created_again");
+        createTable(tablePath, descriptor(), true);
+        long firstTableId;
+        try (Table table = conn.getTable(tablePath)) {
+            firstTableId = table.getTableInfo().getTableId();
+            TableBucket bucket = new TableBucket(firstTableId, 0);
+            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
+            writeBaseRows(table, 10);
+            AppendWriter writer = table.newAppend().createWriter();
+            assertThat(
+                            writer.appendColumns(GROUP, bucket, 0, geoRows(10))
+                                    .get(1, TimeUnit.MINUTES)
+                                    .getLogEndOffset())
+                    .isEqualTo(10);
+        }
+
+        admin.dropTable(tablePath, false).get();
+        admin.createTable(tablePath, descriptor(), false).get();
+        // the base rows through another connection: only the column-group writer of the first
+        // one, which was created for the table that is gone, is of interest here
+        try (Connection other = ConnectionFactory.createConnection(clientConf);
+                Table table = other.getTable(tablePath)) {
+            TableBucket bucket = new TableBucket(table.getTableInfo().getTableId(), 0);
+            FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
+            writeBaseRows(table, 6);
+        }
+        try (Table table = conn.getTable(tablePath)) {
+            long tableId = table.getTableInfo().getTableId();
+            assertThat(tableId).isNotEqualTo(firstTableId);
+            TableBucket bucket = new TableBucket(tableId, 0);
+            AppendWriter writer = table.newAppend().createWriter();
+            AppendColumnsResult result =
+                    writer.appendColumns(GROUP, bucket, 0, geoRows(6)).get(1, TimeUnit.MINUTES);
+            assertThat(result.getLogEndOffset()).isEqualTo(6);
+            assertThat(result.getHighWatermark()).isEqualTo(6);
+            assertThat(leaderGroupLog(bucket).logEndOffset()).isEqualTo(6);
+            try (LogScanner scanner = createLogScanner(table, new int[] {0, 2})) {
+                scanner.subscribe(0, 0L);
+                assertGeoRows(pollUpTo(scanner, 6, Duration.ofMinutes(1)), 6);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
+
+    private static List<InternalRow> geoRows(int count) {
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            rows.add(row("geo" + i));
+        }
+        return rows;
+    }
 
     private static TableDescriptor descriptor() {
         // the cluster default replication factor is 3

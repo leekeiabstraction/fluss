@@ -19,7 +19,10 @@
 package org.apache.fluss.client.write;
 
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
+import org.apache.fluss.client.metrics.TestingWriterMetricGroup;
 import org.apache.fluss.client.table.writer.AppendColumnsResult;
+import org.apache.fluss.cluster.BucketLocation;
+import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
@@ -29,10 +32,12 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
@@ -40,7 +45,6 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.PbProduceLogColumnsReqForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogColumnsRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogColumnsRequest;
@@ -53,6 +57,8 @@ import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -65,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -109,6 +116,7 @@ class ColumnGroupWriterTest {
 
     private final TestingColumnsGateway gateway = new TestingColumnsGateway();
     private final TestingColumnsGateway otherGateway = new TestingColumnsGateway();
+    private final TestingColumnsGateway thirdGateway = new TestingColumnsGateway();
     private LeaderMovingMetadataUpdater metadataUpdater;
     private ColumnGroupWriter writer;
 
@@ -433,9 +441,10 @@ class ColumnGroupWriterTest {
         assertThat(otherGateway.sent).hasSize(2);
         assertThat(otherGateway.sent.get(0).firstOffset()).isZero();
         assertThat(otherGateway.log(BUCKET)).isEqualTo(geoValues(0, 5));
-        // the refresh blocks, so it must not run on the thread that completed the response
+        // the refresh blocks: neither on the thread that completed the response nor on the sender
         assertThat(metadataUpdater.refreshThreads)
-                .allMatch(name -> name.startsWith("fluss-column-group-writer"));
+                .isNotEmpty()
+                .allMatch(name -> name.startsWith("fluss-column-group-writer-metadata-"));
     }
 
     @Test
@@ -590,14 +599,512 @@ class ColumnGroupWriterTest {
     }
 
     // ------------------------------------------------------------------------------------------
+    //  A request on the wire when its stream fails
+    // ------------------------------------------------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(strings = {"acknowledged", "applied-but-failed", "failed"})
+    void testNewSequenceWaitsForTheRequestOfTheFailedOne(String outcome) throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> first =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "first batch not sent");
+        // an INT where the group has a STRING: the row cannot be encoded
+        CompletableFuture<AppendColumnsResult> bad =
+                writer.appendColumns(GROUP, BUCKET, 3, Collections.singletonList(row(1)));
+        for (CompletableFuture<AppendColumnsResult> call : Arrays.asList(first, bad)) {
+            assertThatThrownBy(() -> await(call))
+                    .hasCauseInstanceOf(FlussRuntimeException.class)
+                    .hasMessageContaining("Failed to encode");
+        }
+
+        // the caller starts again from the first offset that failed
+        CompletableFuture<AppendColumnsResult> again =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 5));
+        CompletableFuture<AppendColumnsResult> behind =
+                writer.appendColumns(GROUP, BUCKET, 5, geoRows(5, 7));
+        writer.awaitSenderIdle();
+        // nothing of it is sent while nobody knows what became of the first request
+        assertThat(gateway.sent).hasSize(1);
+        assertThat(again).isNotDone();
+        assertThat(writer.streamCount()).isOne();
+
+        gateway.hold = false;
+        Sent stale = gateway.sent.get(0);
+        if (outcome.equals("acknowledged")) {
+            gateway.respond(stale);
+        } else {
+            if (outcome.equals("applied-but-failed")) {
+                gateway.apply(stale);
+            }
+            stale.response.completeExceptionally(new NetworkException("disconnected"));
+        }
+
+        assertThat(await(behind).getLogEndOffset()).isEqualTo(7);
+        assertThat(again).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 5);
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 7));
+        // the outcome of the old request changes nothing for the call it belonged to
+        assertThat(first).isCompletedExceptionally();
+        if (outcome.equals("failed")) {
+            // the leader held nothing: [0, 5) is appended as it is
+            assertThat(gateway.sent).hasSize(3);
+            assertThat(gateway.sent.get(1).values()).isEqualTo(geoValues(0, 5));
+        } else {
+            // the leader held [0, 3): [0, 5) is refused and [3, 5) sent instead
+            assertThat(gateway.sent).hasSize(4);
+            assertThat(gateway.sent.get(1).firstOffset()).isZero();
+            assertThat(gateway.sent.get(2).values()).isEqualTo(geoValues(3, 5));
+        }
+        writer.awaitSenderIdle();
+        assertThat(writer.pendingBytes()).isZero();
+        assertThat(writer.streamCount()).isZero();
+    }
+
+    @Test
+    void testRequestWithoutResponseTimesOutAndIsRetried() throws Exception {
+        Configuration conf = conf(Duration.ZERO, MemorySize.parse("2mb"));
+        conf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ofMillis(300));
+        writer = createWriter(conf);
+        // the gateway never answers
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> first =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        CompletableFuture<AppendColumnsResult> second =
+                writer.appendColumns(GROUP, BUCKET, 3, geoRows(3, 5));
+        for (CompletableFuture<AppendColumnsResult> call : Arrays.asList(first, second)) {
+            assertThatThrownBy(() -> await(call))
+                    .hasCauseInstanceOf(org.apache.fluss.exception.TimeoutException.class)
+                    .hasMessageContaining("No response");
+        }
+        // retriable: the batch was sent again, after a metadata refresh, before it was given up
+        assertThat(gateway.sent.size()).isGreaterThan(1);
+        assertThat(gateway.sent).allMatch(sent -> sent.firstOffset() == 0);
+        assertThat(metadataUpdater.refreshes.get()).isGreaterThan(0);
+        // a response after the deadline is ignored
+        gateway.sent.get(0).acknowledge(3, 3);
+        writer.awaitSenderIdle();
+        assertThat(first).isCompletedExceptionally();
+        assertThat(writer.pendingBytes()).isZero();
+        assertThat(writer.streamCount()).isZero();
+    }
+
+    @Test
+    void testRequestTimeoutLetsTheNextBatchThroughOnRetry() throws Exception {
+        Configuration conf = conf(Duration.ZERO, MemorySize.parse("2mb"));
+        conf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ofMillis(300));
+        writer = createWriter(conf);
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> first =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "first batch not sent");
+        // the leader applied the request, but its response never arrives
+        gateway.apply(gateway.sent.get(0));
+        gateway.hold = false;
+        assertThat(await(first).getLogEndOffset()).isEqualTo(3);
+        assertThat(gateway.sent).hasSize(2);
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 3));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    //  Metadata refresh
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void testBlockedMetadataRefreshDoesNotStallOtherStreams() throws Exception {
+        writer = createWriter(conf(Duration.ofMillis(100), MemorySize.parse("2mb")));
+        TableBucket flushed = new TableBucket(TABLE_ID, 1);
+        TableBucket timed = new TableBucket(TABLE_ID, 2);
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> parked =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "first batch not sent");
+        CountDownLatch gate = new CountDownLatch(1);
+        metadataUpdater.refreshGate = gate;
+        metadataUpdater.leaderAfterRefresh = 2;
+        gateway.sent.get(0).fail(Errors.NOT_LEADER_OR_FOLLOWER, "moved", null);
+        assertThat(metadataUpdater.refreshBlocked.await(WAIT.getSeconds(), TimeUnit.SECONDS))
+                .isTrue();
+        try {
+            // while the refresh for bucket 0 hangs: rows of bucket 1 are sent and acknowledged,
+            CompletableFuture<AppendColumnsResult> sent =
+                    writer.appendColumns(GROUP, flushed, 0, geoRows(0, 4));
+            writer.beginFlush();
+            assertThat(sent.get(10, TimeUnit.SECONDS).getLogEndOffset()).isEqualTo(4);
+            // and a batch of bucket 2 is sealed by its timeout, sent and acknowledged
+            CompletableFuture<AppendColumnsResult> byTimeout =
+                    writer.appendColumns(GROUP, timed, 0, geoRows(0, 2));
+            assertThat(byTimeout.get(10, TimeUnit.SECONDS).getLogEndOffset()).isEqualTo(2);
+            assertThat(otherGateway.log(flushed)).isEqualTo(geoValues(0, 4));
+            assertThat(thirdGateway.log(timed)).isEqualTo(geoValues(0, 2));
+            assertThat(parked).isNotDone();
+            assertThat(otherGateway.log(BUCKET)).isEmpty();
+        } finally {
+            gate.countDown();
+        }
+        // the parked batch goes to the new leader once the refresh has returned
+        assertThat(await(parked).getLogEndOffset()).isEqualTo(3);
+        assertThat(otherGateway.log(BUCKET)).isEqualTo(geoValues(0, 3));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    //  First write wins
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void testFirstOfTwoWritersOfAStreamWins() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        ColumnGroupWriter second =
+                new ColumnGroupWriter(
+                        TABLE_PATH,
+                        TABLE_INFO,
+                        metadataUpdater,
+                        conf(Duration.ZERO, MemorySize.parse("2mb")));
+        try {
+            assertThat(await(writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 4))))
+                    .satisfies(r -> assertThat(r.getLogEndOffset()).isEqualTo(4));
+            List<InternalRow> others = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                others.add(row("other" + i));
+            }
+            // the same offsets with other values: a success, and nothing is written
+            AppendColumnsResult covered =
+                    await(second.appendColumns(GROUP, BUCKET, 0, others.subList(0, 4)));
+            assertThat(covered.getLogEndOffset()).isEqualTo(4);
+            assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 4));
+            // offsets on both sides of the end: a success, and only the rows beyond it are written
+            AppendColumnsResult straddling =
+                    await(second.appendColumns(GROUP, BUCKET, 2, others.subList(2, 6)));
+            assertThat(straddling.getLogEndOffset()).isEqualTo(6);
+            assertThat(gateway.log(BUCKET))
+                    .containsExactly("geo0", "geo1", "geo2", "geo3", "other4", "other5");
+            // and the first writer, told nothing, succeeds with rows that are not stored either
+            AppendColumnsResult late = await(writer.appendColumns(GROUP, BUCKET, 4, geoRows(4, 6)));
+            assertThat(late.getLogEndOffset()).isEqualTo(6);
+            assertThat(gateway.log(BUCKET))
+                    .containsExactly("geo0", "geo1", "geo2", "geo3", "other4", "other5");
+        } finally {
+            second.close(Duration.ZERO);
+        }
+    }
+
+    @Test
+    void testReplayFromTheCommittedWatermarkAfterARestart() throws Exception {
+        // before the restart the job wrote [0, 7); its checkpoint has the watermark 4
+        gateway.fill(BUCKET, geoValues(0, 7));
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        List<CompletableFuture<AppendColumnsResult>> calls = new ArrayList<>();
+        for (int offset = 4; offset < 10; offset += 2) {
+            calls.add(writer.appendColumns(GROUP, BUCKET, offset, geoRows(offset, offset + 2)));
+        }
+        writer.flush();
+        // [4, 6) is acknowledged unwritten, of [6, 8) only row 7 is written, [8, 10) entirely
+        assertThat(calls.get(0)).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 7);
+        assertThat(calls.get(1)).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 8);
+        assertThat(calls.get(2)).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 10);
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 10));
+        assertThat(gateway.sent).hasSize(4);
+        assertThat(gateway.sent.get(2).values()).isEqualTo(geoValues(7, 8));
+    }
+
+    @Test
+    void testBatchIsCutAgainWhenTheLeaderMovedOnTwice() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> call =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 6));
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "batch not sent");
+        // another writer is ahead by two rows, and by two more when the rest arrives
+        gateway.fill(BUCKET, Arrays.asList("other0", "other1"));
+        gateway.respond(gateway.sent.get(0));
+        waitUntil(() -> gateway.sent.size() == 2, WAIT, "rest not sent");
+        assertThat(gateway.sent.get(1).values()).isEqualTo(geoValues(2, 6));
+        gateway.fill(BUCKET, Arrays.asList("other2", "other3"));
+        gateway.hold = false;
+        gateway.respond(gateway.sent.get(1));
+
+        assertThat(await(call).getLogEndOffset()).isEqualTo(6);
+        assertThat(gateway.sent).hasSize(3);
+        assertThat(gateway.sent.get(2).values()).isEqualTo(geoValues(4, 6));
+        assertThat(gateway.log(BUCKET))
+                .containsExactly("other0", "other1", "other2", "other3", "geo4", "geo5");
+        writer.awaitSenderIdle();
+        assertThat(writer.pendingBytes()).isZero();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    //  Idle streams
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void testIdleStreamIsForgotten() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        TableBucket other = new TableBucket(TABLE_ID, 1);
+        await(writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3)));
+        await(writer.appendColumns(GROUP, other, 0, geoRows(0, 3)));
+        writer.awaitSenderIdle();
+        assertThat(writer.streamCount()).isZero();
+
+        // a failed stream too
+        assertThatThrownBy(() -> await(writer.appendColumns(GROUP, BUCKET, 9, geoRows(9, 10))))
+                .hasCauseInstanceOf(InvalidColumnGroupOffsetException.class);
+        writer.awaitSenderIdle();
+        assertThat(writer.streamCount()).isZero();
+
+        // calls that arrive while the stream comes and goes are neither lost nor reordered
+        int total = 2_000;
+        List<CompletableFuture<AppendColumnsResult>> calls = new ArrayList<>();
+        for (int i = 3; i < total; i++) {
+            calls.add(writer.appendColumns(GROUP, BUCKET, i, geoRows(i, i + 1)));
+        }
+        writer.flush();
+        assertThat(calls).allMatch(call -> call.isDone() && !call.isCompletedExceptionally());
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, total));
+        writer.awaitSenderIdle();
+        assertThat(writer.streamCount()).isZero();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    //  Callbacks and close
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void testAppendFromACompletionCallback() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        gateway.hold = true;
+        AtomicReference<String> callbackThread = new AtomicReference<>();
+        CompletableFuture<AppendColumnsResult> chained =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3))
+                        .thenCompose(
+                                result -> {
+                                    callbackThread.set(Thread.currentThread().getName());
+                                    return writer.appendColumns(GROUP, BUCKET, 3, geoRows(3, 5));
+                                });
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "first batch not sent");
+        gateway.hold = false;
+        gateway.respond(gateway.sent.get(0));
+        assertThat(await(chained).getLogEndOffset()).isEqualTo(5);
+        assertThat(callbackThread.get()).startsWith("fluss-column-group-writer-");
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 5));
+    }
+
+    @Test
+    void testCloseFromACompletionCallback() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> first =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        CompletableFuture<AppendColumnsResult> queued =
+                writer.appendColumns(GROUP, BUCKET, 3, geoRows(3, 5));
+        // would wait for ever for the queued rows, which only this thread can send
+        CompletableFuture<Void> closed = first.thenRun(() -> writer.close());
+        waitUntil(() -> gateway.sent.size() == 1, WAIT, "first batch not sent");
+        gateway.respond(gateway.sent.get(0));
+        await(closed);
+        assertThat(first).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 3);
+        assertThatThrownBy(() -> await(queued))
+                .hasCauseInstanceOf(FlussRuntimeException.class)
+                .hasMessageContaining("closed before the rows were acknowledged");
+        assertThatThrownBy(() -> writer.appendColumns(GROUP, BUCKET, 5, geoRows(5, 6)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(writer.buffersReleased()).isTrue();
+    }
+
+    @Test
+    void testCloseFailsACallerWaitingForTheBuffer() throws Exception {
+        Configuration conf = conf(Duration.ZERO, MemorySize.parse("2mb"));
+        conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("1kb"));
+        writer = createWriter(conf);
+        gateway.hold = true;
+        CompletableFuture<AppendColumnsResult> first =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 500));
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread caller =
+                new Thread(
+                        () -> {
+                            try {
+                                writer.appendColumns(GROUP, BUCKET, 500, geoRows(500, 501));
+                            } catch (Throwable t) {
+                                failure.set(t);
+                            }
+                        },
+                        "blocked-caller");
+        caller.start();
+        waitUntil(
+                () -> caller.getState() == Thread.State.TIMED_WAITING,
+                WAIT,
+                "second call does not wait for memory");
+        writer.close(Duration.ZERO);
+        caller.join(WAIT.toMillis());
+        assertThat(caller.isAlive()).isFalse();
+        assertThat(failure.get())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("closed");
+        assertThat(first).isCompletedExceptionally();
+        assertThat(writer.buffersReleased()).isTrue();
+    }
+
+    @Test
+    void testCloseLeavesTheBuffersToASenderThatDoesNotStop() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        writer.setSenderTerminationTimeoutMs(200);
+        CountDownLatch inCallback = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<Void> callback =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3))
+                        .thenRun(
+                                () -> {
+                                    inCallback.countDown();
+                                    // deaf to the interrupt of close(), as a task that is busy
+                                    // encoding would be
+                                    boolean released = false;
+                                    while (!released) {
+                                        try {
+                                            released = release.await(1, TimeUnit.MINUTES);
+                                        } catch (InterruptedException ignored) {
+                                            // goes on
+                                        }
+                                    }
+                                });
+        assertThat(inCallback.await(WAIT.getSeconds(), TimeUnit.SECONDS)).isTrue();
+        try {
+            writer.close(Duration.ZERO);
+            // the sender thread is still running: nothing was freed under it
+            assertThat(writer.buffersReleased()).isFalse();
+        } finally {
+            release.countDown();
+        }
+        await(callback);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    //  The writers of a WriterClient
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void testWriterIsReplacedWhenTheTableOrItsSchemaIsNewer() throws Exception {
+        TableInfo recreated = tableInfo(TABLE_PATH, TABLE_ID + 1, SCHEMA_ID);
+        TableInfo evolved = tableInfo(TABLE_PATH, TABLE_ID + 1, SCHEMA_ID + 1);
+        metadataUpdater = createMetadataUpdater(Arrays.asList(TABLE_INFO, recreated));
+        WriterClient client =
+                new WriterClient(
+                        conf(NEVER, MemorySize.parse("256kb")),
+                        metadataUpdater,
+                        TestingWriterMetricGroup.newInstance(),
+                        null);
+        try {
+            ColumnGroupWriter old = client.getOrCreateColumnGroupWriter(TABLE_PATH, TABLE_INFO);
+            assertThat(client.getOrCreateColumnGroupWriter(TABLE_PATH, TABLE_INFO)).isSameAs(old);
+            CompletableFuture<AppendColumnsResult> pending =
+                    old.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+            assertThat(pending).isNotDone();
+
+            // the table was dropped and created again under the same path
+            ColumnGroupWriter next = client.getOrCreateColumnGroupWriter(TABLE_PATH, recreated);
+            assertThat(next).isNotSameAs(old);
+            // the old writer was flushed and closed
+            assertThat(pending).isCompletedWithValueMatching(r -> r.getLogEndOffset() == 3);
+            assertThatThrownBy(() -> old.appendColumns(GROUP, BUCKET, 3, geoRows(3, 4)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(old.buffersReleased()).isTrue();
+            assertThat(client.getOrCreateColumnGroupWriter(TABLE_PATH, recreated)).isSameAs(next);
+            // the new one writes with the new table id
+            TableBucket bucket = new TableBucket(TABLE_ID + 1, 0);
+            next.appendColumns(GROUP, bucket, 0, geoRows(0, 2));
+            next.flush();
+            assertThat(gateway.log(bucket)).isEqualTo(geoValues(0, 2));
+            assertThat(gateway.sent.get(gateway.sent.size() - 1).request.getTableId())
+                    .isEqualTo(TABLE_ID + 1);
+
+            // a newer schema of the same table replaces the writer as well
+            ColumnGroupWriter latest = client.getOrCreateColumnGroupWriter(TABLE_PATH, evolved);
+            assertThat(latest).isNotSameAs(next);
+            assertThatThrownBy(() -> next.appendColumns(GROUP, bucket, 2, geoRows(2, 3)))
+                    .isInstanceOf(IllegalStateException.class);
+            // a handle of the table as it was cannot take the writer back
+            assertThatThrownBy(() -> client.getOrCreateColumnGroupWriter(TABLE_PATH, recreated))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("open the table again");
+            assertThat(client.getOrCreateColumnGroupWriter(TABLE_PATH, evolved)).isSameAs(latest);
+        } finally {
+            client.close(Duration.ZERO);
+        }
+    }
+
+    @Test
+    void testClientCloseSharesOneDeadlineAmongItsWriters() throws Exception {
+        List<TableInfo> tables = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            tables.add(tableInfo(TablePath.of("db", "cg_writer_" + i), 20L + i, SCHEMA_ID));
+        }
+        metadataUpdater = createMetadataUpdater(tables);
+        WriterClient client =
+                new WriterClient(
+                        conf(NEVER, MemorySize.parse("256kb")),
+                        metadataUpdater,
+                        TestingWriterMetricGroup.newInstance(),
+                        null);
+        // no request is ever answered
+        gateway.hold = true;
+        List<CompletableFuture<AppendColumnsResult>> calls = new ArrayList<>();
+        List<ColumnGroupWriter> writers = new ArrayList<>();
+        for (TableInfo table : tables) {
+            ColumnGroupWriter tableWriter =
+                    client.getOrCreateColumnGroupWriter(table.getTablePath(), table);
+            writers.add(tableWriter);
+            calls.add(
+                    tableWriter.appendColumns(
+                            GROUP, new TableBucket(table.getTableId(), 0), 0, geoRows(0, 3)));
+        }
+        long start = System.nanoTime();
+        client.close(Duration.ofSeconds(2));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        // every writer sent its rows before any of them was given up: they waited together
+        assertThat(gateway.sent).hasSize(3);
+        // a timeout for each in turn would take six seconds
+        assertThat(elapsedMs).isBetween(1_900L, 5_000L);
+        for (CompletableFuture<AppendColumnsResult> call : calls) {
+            assertThat(call).isCompletedExceptionally();
+        }
+        for (ColumnGroupWriter tableWriter : writers) {
+            assertThat(tableWriter.buffersReleased()).isTrue();
+        }
+        // and no writer is handed out, or created, after the close
+        assertThatThrownBy(
+                        () ->
+                                client.getOrCreateColumnGroupWriter(
+                                        tables.get(0).getTablePath(), tables.get(0)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    // ------------------------------------------------------------------------------------------
 
     private ColumnGroupWriter createWriter(Configuration conf) {
+        metadataUpdater = createMetadataUpdater(Collections.singletonList(TABLE_INFO));
+        return new ColumnGroupWriter(TABLE_PATH, TABLE_INFO, metadataUpdater, conf);
+    }
+
+    private LeaderMovingMetadataUpdater createMetadataUpdater(List<TableInfo> tables) {
         Map<Integer, TestTabletServerGateway> gateways = new HashMap<>();
         gateways.put(1, gateway);
         gateways.put(2, otherGateway);
-        gateways.put(3, new TestingColumnsGateway());
-        metadataUpdater = new LeaderMovingMetadataUpdater(gateways);
-        return new ColumnGroupWriter(TABLE_PATH, TABLE_INFO, metadataUpdater, conf);
+        gateways.put(3, thirdGateway);
+        return new LeaderMovingMetadataUpdater(gateways, tables);
+    }
+
+    private static TableInfo tableInfo(TablePath path, long tableId, int schemaId) {
+        return TableInfo.of(
+                path,
+                tableId,
+                schemaId,
+                TableDescriptor.builder().schema(SCHEMA).distributedBy(3).build(),
+                "",
+                0,
+                0);
+    }
+
+    private static <T> T await(CompletableFuture<T> future) throws Exception {
+        return future.get(WAIT.getSeconds(), TimeUnit.SECONDS);
     }
 
     private static Configuration conf(Duration batchTimeout, MemorySize batchSize) {
@@ -761,22 +1268,64 @@ class ColumnGroupWriterTest {
     }
 
     /**
-     * Metadata in which the leader of {@link #BUCKET} moves to {@link #leaderAfterRefresh} when the
-     * client refreshes it.
+     * Metadata in which the leader of bucket 0 of every table moves to {@link #leaderAfterRefresh}
+     * when the client refreshes it, and in which a refresh can be made to block.
      */
     private static final class LeaderMovingMetadataUpdater extends TestingMetadataUpdater {
         private final AtomicInteger refreshes = new AtomicInteger();
         private final List<String> refreshThreads = new CopyOnWriteArrayList<>();
-        private volatile int leader = 1;
+        private final List<TableInfo> tables;
         private volatile int leaderAfterRefresh = 1;
+        // a refresh waits for this, if set
+        @Nullable private volatile CountDownLatch refreshGate;
+        private final CountDownLatch refreshBlocked = new CountDownLatch(1);
 
-        private LeaderMovingMetadataUpdater(Map<Integer, TestTabletServerGateway> gateways) {
+        private LeaderMovingMetadataUpdater(
+                Map<Integer, TestTabletServerGateway> gateways, List<TableInfo> tables) {
             super(
                     COORDINATOR,
                     Arrays.asList(NODE1, NODE2, NODE3),
-                    Collections.singletonMap(TABLE_PATH, TABLE_INFO),
+                    byPath(tables),
                     gateways,
                     new Configuration());
+            this.tables = tables;
+            cluster = withLeader(1);
+        }
+
+        private static Map<TablePath, TableInfo> byPath(List<TableInfo> tables) {
+            Map<TablePath, TableInfo> byPath = new HashMap<>();
+            for (TableInfo table : tables) {
+                byPath.put(table.getTablePath(), table);
+            }
+            return byPath;
+        }
+
+        /** The cluster with the bucket counts of the tables and {@code leader} for bucket 0. */
+        private Cluster withLeader(int leader) {
+            Map<PhysicalTablePath, List<BucketLocation>> locations = new HashMap<>();
+            Map<TableOrPartition, Integer> counts = new HashMap<>();
+            int[] replicas = {1, 2, 3};
+            for (TableInfo table : tables) {
+                PhysicalTablePath path = PhysicalTablePath.of(table.getTablePath());
+                long id = table.getTableId();
+                // a table that was created again shares its path with the one it replaced
+                locations
+                        .computeIfAbsent(path, p -> new ArrayList<>())
+                        .addAll(
+                                Arrays.asList(
+                                        new BucketLocation(path, id, 0, leader, replicas),
+                                        new BucketLocation(path, id, 1, 2, replicas),
+                                        new BucketLocation(path, id, 2, 3, replicas)));
+                counts.put(TableOrPartition.of(id, null), 3);
+            }
+            return new Cluster(
+                    cluster.getAliveTabletServers(),
+                    cluster.getCoordinatorServer(),
+                    locations,
+                    cluster.getTableIdByPath(),
+                    cluster.getPartitionIdByPath(),
+                    counts,
+                    cluster.getBucketCountEpochByTableId());
         }
 
         @Override
@@ -784,17 +1333,17 @@ class ColumnGroupWriterTest {
                 TablePath tablePath, @Nullable Long partitionId) {
             refreshes.incrementAndGet();
             refreshThreads.add(Thread.currentThread().getName());
-            leader = leaderAfterRefresh;
-        }
-
-        @Override
-        public int leaderFor(TablePath tablePath, TableBucket tableBucket) {
-            return tableBucket.equals(BUCKET) ? leader : super.leaderFor(tablePath, tableBucket);
-        }
-
-        @Override
-        public TabletServerGateway newTabletServerClientForNode(int serverId) {
-            return super.newTabletServerClientForNode(serverId);
+            CountDownLatch gate = refreshGate;
+            if (gate != null) {
+                refreshBlocked.countDown();
+                try {
+                    gate.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            cluster = withLeader(leaderAfterRefresh);
         }
     }
 }
