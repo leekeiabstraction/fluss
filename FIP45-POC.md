@@ -37,7 +37,7 @@ merge-joins base and group rows by offset when it materialises `ScanRecord`s, so
 | Server read/write | `Replica` (gate, group payload, group high watermark, `appendColumnsAsLeader`, group `listOffsets`), `ReplicaManager.appendColumnsToLog`, `ColumnGroupFetchPlan`, `FetchParams`, `LogReadInfo`, `ColumnGroupRpcMessageUtils`, `TabletService.produceLogColumns`, `FileLogProjection.lastProjectedOffset` |
 | Client write | `AppendWriter.appendColumns`, `AppendWriterImpl` (base-only physical row), `ColumnGroupWriter` (batching per bucket and group, own sender thread), `WriterClient` (creates, flushes and closes the column-group writers), `RecordAccumulator` (base row type) |
 | Client read | `RetainedRows`, `HeldBatches` and `LogScannerStatus` (rows of the base log and of column groups kept between fetches), `ColumnGroupReadStats` (counters for tests and measurements), `ColumnGroupReadPlan`, `ColumnGroupStitcher`, `CompletedFetch`, `DefaultCompletedFetch`, `RemoteCompletedFetch` and `RemotePendingFetch` (stitching onto remote base segments), `LogFetcher`, `LogRecordReadContext` (physical row type factory) |
-| Tests | Server: `ColumnGroupLogTest` (storage, validation, follower append, truncation, unclean recovery, index-based ranged read, lake start offset, reset rule, drop), `ColumnGroupOffsetCheckpointFileTest`, `ColumnGroupReplicaTest` (leader side: watermark over the ISR and under concurrency, ISR rules, `acks`, checkpoint, common-range responses, base and group batches shipped once to a reader that holds them, base-only, group-only and mixed responses, the plausibility rule for held rows, parked readers, a table without groups), `ColumnGroupRemoteFetchTest` (gated reader on the remote path wakes, one common range across groups, retention passing a parked reader that holds base rows or group rows, a reader below the log storage start of a lake table), `ColumnGroupReplicationTest` (three replicas with real fetcher threads: propagation, failover, failover with a trailing follower watermark, reset through the fetcher, bootstrap; its `TestingReplicaManager` re-implements `becomeLeaderOrFollower`, see the note on the class). `ColumnGroupFilterSegmentsTest` (a simulated reader over eleven combinations of group batch and fetch size gets exactly the matching rows, every batch once, no group batch that is not needed, and holds only base rows that follow one another; several segments with a lagging group: a filtered read stops at the end of the range, the filtered end offset stays in it, a reader moved beyond the watermark by a filtered batch waits and is woken), `ColumnGroupFilterFetchTest` (a record batch filter is decided on the base row, a response that only moves past filtered rows is answered at once, the request fields of readers and followers are kept apart). Client: `RetainedRowsTest` (run for append-only batches and batches with change types, compressed and not: nothing held reads a released response buffer, an open batch is not copied or decoded again when its records are decoded, random batch boundaries against a stand-in server, every drop forgets the rows once, group rows that do not start at the position are not announced, filtered runs with rows of either stream held), `ColumnGroupFilterSegmentsITCase` (own cluster with small segments and no remote log storage: no matching row is skipped while the group lags by segments, sparse matches across segments), `ColumnGroupFilterITCase` (filter with group projections by value, a run of base batches dropped while group rows or base rows are held, base-only projection on the unchanged path), `ColumnGroupITCase` (contract, two groups, partitioned table, a wide group read across many fetches with seeks and a mid-batch start), `ColumnGroupHeldRowsITCase` (50,000-row shadow batches against 64 KB base fetches with every row checked and every batch shipped once, seeks, a wide and a narrow group together, three buckets of a partitioned table with per-bucket contexts and their closing), `ColumnGroupReplicationITCase` (replication factor 3, leader failover, a reader holding group rows across a leader change), `ColumnGroupRemoteLogITCase` (tiering, late enrichment, mixed sourcing), `ColumnGroupRescaleITCase` (a partitioned table whose bucket count was changed between two partitions: appends and stitched reads on every bucket of either layout, wrong and missing routing bucket counts rejected for `ProduceLogColumns` and for `listOffsets` with a group), `ColumnGroupVariantITCase` (a VARIANT column in the default group and one in a column group, unshredded and with the base one shredded: physical layout of the base batches, stitched reads with column projections and with Variant field projections of both), `ColumnGroupFetchPlanTest` (server: field hints moved to base-row positions), a case in `VariantShreddingManagerTest`, `ColumnGroupWriterTest` (the writer against a simulated leader: sealing by size, timeout and flush, a call spanning batches, one request in flight and offset order, calls that do not continue the buffered rows, rows the leader already holds, a lost acknowledgement, a gap, a leader change, the bound on retries, a fatal error, close, back-pressure, acks), `ColumnGroupBatchingITCase` (replication factor 3: 4,000 rows handed over one per call are stored in few batches and read back stitched, writes that continue while the leader's tablet server is stopped, `acks=0` refused by the RPC and never sent by the writer). Plus the schema tests from the first POC |
+| Tests | Server: `ColumnGroupLogTest` (storage, validation, follower append, truncation, unclean recovery, index-based ranged read, lake start offset, reset rule, drop), `ColumnGroupOffsetCheckpointFileTest`, `ColumnGroupReplicaTest` (leader side: watermark over the ISR and under concurrency, ISR rules, `acks`, checkpoint, common-range responses, base and group batches shipped once to a reader that holds them, base-only, group-only and mixed responses, the plausibility rule for held rows, parked readers, a table without groups), `ColumnGroupRemoteFetchTest` (gated reader on the remote path wakes, one common range across groups, retention passing a parked reader that holds base rows or group rows, a reader below the log storage start of a lake table), `ColumnGroupReplicationTest` (three replicas with real fetcher threads: propagation, failover, failover with a trailing follower watermark, reset through the fetcher, bootstrap; its `TestingReplicaManager` re-implements `becomeLeaderOrFollower`, see the note on the class). `ColumnGroupFilterSegmentsTest` (a simulated reader over eleven combinations of group batch and fetch size gets exactly the matching rows, every batch once, no group batch that is not needed, and holds only base rows that follow one another; several segments with a lagging group: a filtered read stops at the end of the range, the filtered end offset stays in it, a reader moved beyond the watermark by a filtered batch waits and is woken), `ColumnGroupFilterFetchTest` (a record batch filter is decided on the base row, a response that only moves past filtered rows is answered at once, the request fields of readers and followers are kept apart). Client: `RetainedRowsTest` (run for append-only batches and batches with change types, compressed and not: nothing held reads a released response buffer, an open batch is not copied or decoded again when its records are decoded, random batch boundaries against a stand-in server, every drop forgets the rows once, group rows that do not start at the position are not announced, filtered runs with rows of either stream held), `ColumnGroupFilterSegmentsITCase` (own cluster with small segments and no remote log storage: no matching row is skipped while the group lags by segments, sparse matches across segments), `ColumnGroupFilterITCase` (filter with group projections by value, a run of base batches dropped while group rows or base rows are held, base-only projection on the unchanged path), `ColumnGroupITCase` (contract, two groups, partitioned table, a wide group read across many fetches with seeks and a mid-batch start), `ColumnGroupHeldRowsITCase` (50,000-row shadow batches against 64 KB base fetches with every row checked and every batch shipped once, seeks, a wide and a narrow group together, three buckets of a partitioned table with per-bucket contexts and their closing), `ColumnGroupReplicationITCase` (replication factor 3, leader failover, a reader holding group rows across a leader change), `ColumnGroupRemoteLogITCase` (tiering, late enrichment, mixed sourcing), `ColumnGroupRescaleITCase` (a partitioned table whose bucket count was changed between two partitions: appends and stitched reads on every bucket of either layout, wrong and missing routing bucket counts rejected for `ProduceLogColumns` and for `listOffsets` with a group), `ColumnGroupVariantITCase` (a VARIANT column in the default group and one in a column group, unshredded and with the base one shredded: physical layout of the base batches, stitched reads with column projections and with Variant field projections of both), `ColumnGroupFetchPlanTest` (server: field hints moved to base-row positions), a case in `VariantShreddingManagerTest`, `ColumnGroupWriterTest` (the writer against a simulated leader: sealing by size, timeout and flush, a call spanning batches, one request in flight and offset order, calls that do not continue the buffered rows, rows the leader already holds, a lost acknowledgement, a gap, a leader change, the bound on retries, a fatal error, close, back-pressure, acks; a request on the wire when its stream fails, a request that is never answered, a metadata refresh that hangs, two writers of one stream, a replay from the committed watermark, a batch cut twice, idle streams, append and close from a completion callback, close with a blocked caller or a sender that does not stop, replacement of a writer in `WriterClient` and its one close deadline), `ColumnGroupBatchingITCase` (replication factor 3: 4,000 rows handed over one per call are stored in few batches and read back stitched, writes that continue while the leader's tablet server is stopped, `acks=0` refused by the RPC and never sent by the writer, a table dropped and created again under its path). Plus the schema tests from the first POC |
 
 ## Contract implemented
 
@@ -94,6 +94,14 @@ watermark) and CEW_g is the group high watermark (committed enrichment watermark
 `ColumnGroupWriter` (one per table and `WriterClient`) batches rows per (bucket, column group),
 called a stream below.
 
+- **What a result means: the first write of an offset wins.** A successful result says that
+  the rows at the offsets of the call are committed, not that they hold the values of the call.
+  Rows the leader already holds are never overwritten and never compared with what is sent: a
+  batch wholly below the group log end is acknowledged unwritten, and a straddling batch is cut
+  by the writer whoever wrote the rows below the end. Replay after a restart depends on both (a
+  restored job resends from the committed watermark, which is below the leader's log end), so a
+  second writer of the same bucket and group is not told that its rows were not the ones
+  stored. A failed call has an unknown outcome: none, some or all of its rows may be written.
 - **Batches.** A call appends its rows, in order, to the open batch of its stream: an Arrow log
   record batch of the group's row type, encoded as the rows arrive (the caller may reuse its row
   objects). A batch is sealed when the Arrow writer reports `client.writer.batch-size` reached
@@ -109,6 +117,20 @@ called a stream below.
   acknowledged rows is still acknowledged by the leader as a duplicate.
 - **Order.** One request per stream is in flight; the next batch is sent when the response of
   the one before was handled. One request carries one batch of one stream.
+- **A request on the wire when its stream fails.** When a stream fails for another reason than
+  the response of its request (a row that cannot be encoded, a sender task that throws), the
+  request stays on the wire and nobody knows whether the leader applied it. Calls that arrive
+  afterwards are accepted and buffered as a new sequence, in order, but nothing of the stream
+  is sent until the response, the failure or the deadline of that request has arrived. The
+  first batch of the new sequence is then judged by the leader against what it holds:
+  acknowledged, cut or appended by the normal rules.
+- **Request deadline.** The RPC client does not fail a request that gets no response
+  (`ServerConnection` keeps it in `inflightRequests` without a timer and fails it only when
+  the connection closes, which an idle connection does after `netty.connection.max-idle-time`,
+  10 minutes by default), so each request gets a deadline of `client.request-timeout` on the sender's timer.
+  Expiry is a retriable `TimeoutException`: metadata refresh, backoff, resend, within the bound
+  of retries. A response that arrives after the deadline is ignored. The server is given the
+  same value as the `acks=all` wait, so the two can fire together; both are retriable.
 - **Outcomes.**
   - `INVALID_COLUMN_GROUP_OFFSET` with an expected offset inside the batch: the leader already
     holds the first rows. The writer reads back its own batch, encodes the rows from the
@@ -132,14 +154,43 @@ called a stream below.
   - Anything else, including `COLUMN_GROUP_SOURCE_OFFSET_TRUNCATED` and a failure to encode:
     the batch and everything behind it in the stream fail, and the next call starts a new
     sequence.
-- **Threads.** One daemon thread per `ColumnGroupWriter` sends the batches, handles the
-  responses (handed over from the network thread), runs the blocking metadata refreshes and the
-  timers. Encoding and sealing by size happen on the caller's thread under the writer's one
-  lock.
+- **Threads.** Two daemon threads per `ColumnGroupWriter`. The sender thread sends the
+  batches, handles the responses (handed over from the network thread) and runs the timers; it
+  reads only cached metadata. The metadata thread runs the blocking metadata refreshes: the
+  batch that needs one (no leader or no bucket count in the cache, a retriable failure, a
+  rejected bucket count) is parked with its stream until the refresh returns, while the other
+  streams go on sending, sealing and completing. Refreshes of one writer run one after another,
+  so a second stream that needs one waits behind a refresh that hangs. Known limit: encoding
+  and sealing by size happen on the caller's thread under the writer's one, table-wide lock.
+- **Streams.** The entry of a stream is removed when nothing of it is open, queued or on the
+  wire; the next call for it starts a new sequence, as it would have on the idle entry.
 - **Flush and close.** `TableWriter.flush()` reaches `WriterClient.flush()`, which seals and
   sends the column-group batches of all its tables, flushes the base accumulator and then waits
-  for both. `WriterClient.close(timeout)` first closes the column-group writers: they send what
-  is buffered, wait up to the timeout, fail what is left and stop their threads.
+  for both. `WriterClient.close(timeout)` has one deadline for everything: all column-group
+  writers and the base sender start sending what they hold, the column-group writers are
+  waited for together, the base sender gets what is left of the timeout. Then the writers fail
+  what is still pending and stop their threads. After close has taken the writers none is
+  created or handed out. A writer releases its Arrow pools and allocator only when its sender
+  thread has stopped; if that takes more than 10 s it logs and leaks them instead of freeing
+  them under a running task. Callers blocked for buffer memory fail with
+  `IllegalStateException` when the writer closes.
+- **Table created again, schema changed.** A writer is bound to the table id and schema id it
+  was created with. `WriterClient.getOrCreateColumnGroupWriter` replaces the writer of a path
+  when the `TableInfo` passed in has a newer table id or schema id: the old writer is flushed
+  (bounded by `client.request-timeout`) and closed, a new one is created. An `AppendWriter`
+  that still holds the old writer gets `IllegalStateException` from `appendColumns`; one opened
+  from an older table handle after the replacement is refused with `IllegalStateException`, so
+  that two handles cannot replace each other's writer in turn. So any schema change of the
+  table (not only one that touches a column group) closes the column-group writer of running
+  `AppendWriter`s as soon as a writer of a newly opened handle appends columns; they have to
+  be created again from a newly opened table. Without a new handle nothing changes: the old
+  writer goes on with the schema id it has.
+- **Errors of `appendColumns`.** Thrown from the call: `UnknownColumnGroupException`,
+  `IllegalArgumentException` (no rows, negative offset, wrong number of fields),
+  `IllegalStateException` (closed, or outdated table handle), `BufferExhaustedException`.
+  Through the future: everything else, including a call that does not continue the pending
+  rows, a row that cannot be encoded and every server error. A call that spans batches fails
+  as a whole when a later batch fails, although rows of its earlier batches may be committed.
 - **Memory.** The bytes of open, queued and in-flight batches of one `ColumnGroupWriter` are
   bounded by `client.writer.buffer.memory-size` (a separate budget of that size per table, not
   the base writer's pool). A call that finds the bound reached seals and sends the open batches
@@ -357,7 +408,7 @@ called a stream below.
 ```
 
 The first build of a module set after the merge needs its dependencies built too (version
-1.1-SNAPSHOT): drop `-o` and add `-am` once. The test commands run 83 (server) and 96 (client)
+1.1-SNAPSHOT): drop `-o` and add `-am` once. The test commands run 83 (server) and 113 (client)
 tests. When a dependency changed but a module's own tests did not, delete that module's
 `target/test-classes` first: the incremental compiler does not notice, and stale test classes
 fail at run time with `NoSuchMethodError`.
@@ -383,7 +434,9 @@ not fail with `DiskWriteLockedException` on a disk that is more than 85% full.
 - Lake tiering changes (WP5) and the Flink connector (WP6).
 - **Rest of the client writer (WP7).** Batches of several buckets of one leader are not
   coalesced into one request: one request carries one batch of one bucket and group. There is
-  one lock and one sender thread per table. No delivery timeout (see Client writer for the bound
+  one lock per table, and rows are encoded under it on the caller's thread (known limit); one
+  sender thread and one metadata thread per table. The timers run on the wall clock (no
+  injectable clock). No delivery timeout (see Client writer for the bound
   used instead) and no metrics. A stream whose batch failed is reset; the writer does not
   re-read anything, the caller (in Flink: the job, by restarting) has to supply the rows again.
   A call whose rows were partly acknowledged before a later batch of it failed is reported as
