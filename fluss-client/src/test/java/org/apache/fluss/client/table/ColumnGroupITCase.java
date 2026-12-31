@@ -669,20 +669,24 @@ class ColumnGroupITCase extends ClientToServerITCaseBase {
                                     .getLogEndOffset())
                     .isEqualTo(5L);
 
-            // a batch straddling the log end offset is rejected with the expected offset so the
-            // client can re-slice
-            assertThatThrownBy(
-                            () ->
-                                    writer.appendColumns("geo_group", bucket, 3L, geoRows(3, 8))
-                                            .get())
-                    .hasCauseInstanceOf(InvalidColumnGroupOffsetException.class)
-                    .satisfies(
-                            e ->
-                                    assertThat(
-                                                    ((InvalidColumnGroupOffsetException)
-                                                                    e.getCause())
-                                                            .getExpectedSourceOffset())
-                                            .isEqualTo(5L));
+            // a batch straddling the log end offset is rejected by the leader with the offset it
+            // expects (see ColumnGroupLogTest); the writer drops the rows the leader holds and
+            // sends the rest, so the caller only sees the rows acknowledged
+            assertThat(
+                            writer.appendColumns("geo_group", bucket, 3L, geoRows(3, 8))
+                                    .get()
+                                    .getLogEndOffset())
+                    .isEqualTo(8L);
+            try (LogScanner scanner = createLogScanner(table, new int[] {0, 2})) {
+                scanner.subscribe(0, 0L);
+                List<ScanRecord> records = pollUpTo(scanner, 8, Duration.ofSeconds(10));
+                assertThat(records).hasSize(8);
+                for (int i = 0; i < 8; i++) {
+                    assertThat(records.get(i).logOffset()).isEqualTo(i);
+                    assertThat(records.get(i).getRow().getString(1).toString())
+                            .isEqualTo("geo" + i);
+                }
+            }
 
             // wrong arity is rejected on the client
             assertThatThrownBy(

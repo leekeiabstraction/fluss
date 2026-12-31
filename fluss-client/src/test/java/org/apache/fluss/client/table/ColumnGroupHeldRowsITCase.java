@@ -98,8 +98,17 @@ class ColumnGroupHeldRowsITCase extends ClientToServerITCaseBase {
         scanConf.set(
                 ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES_FOR_BUCKET,
                 MemorySize.parse("64kb"));
+        // The column-group writer seals a batch at client.writer.batch-size (256 KB in the test
+        // client configuration, some 21,000 of these rows): raised, for the column-group rows
+        // only, so that one call of 50,000 rows is one shadow batch.
+        Configuration writeConf = new Configuration(clientConf);
+        writeConf.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, MemorySize.parse("8mb"));
+        // the writer buffer has to hold two batches
+        writeConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("32mb"));
         try (Connection scanConn = ConnectionFactory.createConnection(scanConf);
+                Connection groupConn = ConnectionFactory.createConnection(writeConf);
                 Table writeTable = conn.getTable(tablePath);
+                Table groupTable = groupConn.getTable(tablePath);
                 Table table = scanConn.getTable(tablePath)) {
             TableBucket bucket = new TableBucket(table.getTableInfo().getTableId(), 0);
             AppendWriter writer = writeTable.newAppend().createWriter();
@@ -110,8 +119,9 @@ class ColumnGroupHeldRowsITCase extends ClientToServerITCaseBase {
                 }
             }
             writer.flush();
+            AppendWriter groupWriter = groupTable.newAppend().createWriter();
             for (int i = 0; i < total; i += groupBatchRows) {
-                writer.appendColumns(GEO, bucket, i, geoRows(i, i + groupBatchRows)).get();
+                groupWriter.appendColumns(GEO, bucket, i, geoRows(i, i + groupBatchRows)).get();
             }
             long largestGroupBatch = largestBatch(bucket, GEO, total);
             // what the reader really holds: decoded batches, at most one of each stream

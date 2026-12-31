@@ -48,8 +48,12 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -101,7 +105,6 @@ public class WriterClient {
     private final DynamicPartitionCreator dynamicPartitionCreator;
     // FIP-45: column-group writers per table, created on first appendColumns
     private final Map<TablePath, ColumnGroupWriter> columnGroupWriters = new CopyOnWriteMap<>();
-    private short acks = -1;
 
     public WriterClient(
             Configuration conf,
@@ -129,7 +132,6 @@ public class WriterClient {
             this.idempotenceManager = idempotenceManagerLocal;
 
             short acks = configureAcks(idempotenceManager.idempotenceEnabled());
-            this.acks = acks;
             int retries = configureRetries(idempotenceManager.idempotenceEnabled());
             this.accumulator =
                     new RecordAccumulator(
@@ -173,6 +175,14 @@ public class WriterClient {
         return idempotenceManager.idempotenceEnabled();
     }
 
+    /** The column-group writer of {@code tablePath} (FIP-45), created on first use. */
+    public ColumnGroupWriter getOrCreateColumnGroupWriter(
+            TablePath tablePath, TableInfo tableInfo) {
+        throwIfWriterClosed();
+        return columnGroupWriters.computeIfAbsent(
+                tablePath, tp -> new ColumnGroupWriter(tp, tableInfo, metadataUpdater, conf));
+    }
+
     /**
      * Invoking this method makes all buffered records immediately available to send (even if <code>
      * linger.ms</code> is greater than 0) and blocks on the completion of the requests associated
@@ -184,22 +194,27 @@ public class WriterClient {
      * <p>Other threads can continue sending records while one thread is blocked waiting for a flush
      * call to complete, however no guarantee is made about the completion of records sent after the
      * flush call begins.
+     *
+     * <p>Column-group rows buffered by {@code appendColumns} (FIP-45) are flushed too.
      */
-    /** The column-group writer of {@code tablePath} (FIP-45), created on first use. */
-    public ColumnGroupWriter getOrCreateColumnGroupWriter(
-            TablePath tablePath, TableInfo tableInfo) {
-        throwIfWriterClosed();
-        return columnGroupWriters.computeIfAbsent(
-                tablePath, tp -> new ColumnGroupWriter(tp, tableInfo, metadataUpdater, conf, acks));
-    }
-
     public void flush() {
         LOG.trace("Flushing accumulated records in writer.");
         long start = System.currentTimeMillis();
+        // column-group batches are sent by their own writers while the base flush is awaited
+        List<CompletableFuture<Void>> columnGroupFlushes = new ArrayList<>();
+        for (ColumnGroupWriter columnGroupWriter : columnGroupWriters.values()) {
+            columnGroupFlushes.add(columnGroupWriter.beginFlush());
+        }
         accumulator.beginFlush();
         sender.wakeup();
         try {
             accumulator.awaitFlushCompletion();
+            for (CompletableFuture<Void> columnGroupFlush : columnGroupFlushes) {
+                // completes normally also when rows failed, as the base flush does
+                columnGroupFlush.get();
+            }
+        } catch (ExecutionException e) {
+            throw new FlussRuntimeException("Failed to flush column group rows.", e.getCause());
         } catch (InterruptedException e) {
             throw new FlussRuntimeException(
                     String.format(
@@ -525,6 +540,7 @@ public class WriterClient {
             // their responses or is the sender thread itself, so waiting could block forever.
             LOG.warn(
                     "Force closing the writer without waiting since it is closed from a write callback.");
+            closeColumnGroupWriters(Duration.ZERO);
             if (sender != null) {
                 sender.forceClose();
             }
@@ -533,6 +549,9 @@ public class WriterClient {
             }
             return;
         }
+
+        // they send through the metadata updater and RPC client, which outlive this writer
+        closeColumnGroupWriters(timeout);
 
         if (sender != null) {
             sender.initiateClose();
@@ -572,6 +591,17 @@ public class WriterClient {
         }
 
         LOG.info("Writer closed.");
+    }
+
+    private void closeColumnGroupWriters(Duration timeout) {
+        for (ColumnGroupWriter columnGroupWriter : columnGroupWriters.values()) {
+            try {
+                columnGroupWriter.close(timeout);
+            } catch (Throwable t) {
+                LOG.warn("Failed to close a column group writer.", t);
+            }
+        }
+        columnGroupWriters.clear();
     }
 
     private ExecutorService createThreadPool() {

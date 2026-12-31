@@ -48,14 +48,27 @@ public interface AppendWriter extends TableWriter {
      * base-log offsets {@code [firstSourceOffset, firstSourceOffset + rows.size())} of {@code
      * bucket}. The first offset must equal the group's current log end offset (its enrichment
      * watermark) on the bucket; a batch entirely below it is acknowledged without effect, so
-     * replaying after a restart is safe, while a gap or a batch running past the base high
-     * watermark fails with {@link org.apache.fluss.exception.InvalidColumnGroupOffsetException}.
+     * replaying after a restart is safe, while a gap fails with {@link
+     * org.apache.fluss.exception.InvalidColumnGroupOffsetException} and rows that stay beyond the
+     * base high watermark fail with {@link
+     * org.apache.fluss.exception.ColumnGroupSourceNotCommittedException}.
+     *
+     * <p>The rows are buffered and sent in batches per bucket and column group, in offset order and
+     * with one request in flight, when a batch reaches {@code client.writer.batch-size}, after
+     * {@code client.writer.batch-timeout}, or on {@link #flush()}. Consecutive calls for a bucket
+     * and group therefore have to continue each other: a call that does not, while earlier rows are
+     * still pending, fails with {@code InvalidColumnGroupOffsetException} carrying the offset the
+     * writer expects. If a batch fails, so do all rows buffered behind it for that bucket and
+     * group. The writes are acknowledged by all in-sync replicas whatever {@code
+     * client.writer.acks} is. The returned future is completed on the writer's sender thread; its
+     * callbacks must not block.
      *
      * @param columnGroup the column group to fill
      * @param bucket the bucket whose rows are enriched
      * @param firstSourceOffset the base-log offset filled by the first row
      * @param rows the group rows, one per consecutive offset
-     * @return the column group's watermarks on the bucket after the append
+     * @return the column group's watermarks on the bucket after the batch holding the last of the
+     *     rows was appended
      */
     CompletableFuture<AppendColumnsResult> appendColumns(
             String columnGroup, TableBucket bucket, long firstSourceOffset, List<InternalRow> rows);

@@ -217,7 +217,7 @@ class ColumnGroupRescaleITCase extends ClientToServerITCaseBase {
             MetadataUpdater stale =
                     new StaleBucketCountMetadataUpdater(real, bucket, refreshes, true);
             try (ColumnGroupWriter writer =
-                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf, -1)) {
+                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf)) {
                 // the first request carries the wrong count and is rejected; the writer fetches
                 // the metadata again and the same request is then applied
                 assertThat(
@@ -246,7 +246,7 @@ class ColumnGroupRescaleITCase extends ClientToServerITCaseBase {
             MetadataUpdater stale =
                     new StaleBucketCountMetadataUpdater(real, bucket, refreshes, false);
             try (ColumnGroupWriter writer =
-                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf, -1)) {
+                    new ColumnGroupWriter(tablePath, table.getTableInfo(), stale, clientConf)) {
                 assertThatThrownBy(
                                 () ->
                                         writer.appendColumns(GROUP, bucket, 0L, geo)
