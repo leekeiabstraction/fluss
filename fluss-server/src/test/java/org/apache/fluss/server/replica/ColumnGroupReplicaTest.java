@@ -74,6 +74,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.log.ColumnGroupTestRecords.stringGroupRecords;
 import static org.apache.fluss.server.replica.ColumnGroupReplicaSupport.COLUMN_GROUP_HIGH_WATERMARK_CHECKPOINT_FILE_NAME;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
@@ -522,7 +523,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
         // stands for a replica elected uncleanly after its base log was cut), so the rows are
         // written straight to the group log.
         ColumnGroupLog group = replica.getLogTablet().getColumnGroupLog(GROUP);
-        group.append(rows(10, 10), 10L, 1L);
+        group.append(groupRows(10, 10), 10L, 1L);
         group.maybeIncrementHighWatermark(20L);
         assertThat(group.logEndOffset()).isEqualTo(20L);
 
@@ -632,7 +633,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             appendBase(10);
         }
         for (int i = 0; i < total; i += 20) {
-            appendColumns(i, wideRows(i, 20, 2048), 1).get();
+            appendColumns(i, wideGroupRows(i, 20, 2048), 1).get();
         }
         int maxBytes = 64 * 1024;
 
@@ -679,7 +680,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             appendBase(200);
         }
         for (int i = 0; i < total; i += 20) {
-            appendColumns(i, wideRows(i, 20, 2048), 1).get();
+            appendColumns(i, wideGroupRows(i, 20, 2048), 1).get();
         }
         int maxBytes = 64 * 1024;
 
@@ -776,7 +777,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             appendBase(wideRows(i, 20, 2048));
         }
         for (int i = 0; i < 400; i += 20) {
-            appendColumns(i, wideRows(i, 20, 2048), 1).get();
+            appendColumns(i, wideGroupRows(i, 20, 2048), 1).get();
         }
         appendColumns(400, 200, 1).get();
         appendColumns(600, 200, 1).get();
@@ -1259,8 +1260,25 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
         return genMemoryLogRecordsByObject(objects);
     }
 
+    private static MemoryLogRecords groupRows(int from, int count) throws Exception {
+        List<Object[]> objects = new ArrayList<>();
+        for (int i = from; i < from + count; i++) {
+            objects.add(new Object[] {"v" + i});
+        }
+        return stringGroupRecords(objects);
+    }
+
     /** Rows whose string column holds {@code width} hard-to-compress characters. */
     private static MemoryLogRecords wideRows(int from, int count, int width) throws Exception {
+        return genMemoryLogRecordsByObject(wideObjects(from, count, width));
+    }
+
+    /** The rows of {@link #wideRows} as rows of the column group. */
+    private static MemoryLogRecords wideGroupRows(int from, int count, int width) throws Exception {
+        return stringGroupRecords(wideObjects(from, count, width));
+    }
+
+    private static List<Object[]> wideObjects(int from, int count, int width) {
         List<Object[]> objects = new ArrayList<>();
         for (int i = from; i < from + count; i++) {
             Random random = new Random(i);
@@ -1270,7 +1288,7 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
             }
             objects.add(new Object[] {i, builder.toString()});
         }
-        return genMemoryLogRecordsByObject(objects);
+        return objects;
     }
 
     private void appendBase(int count) throws Exception {
@@ -1306,7 +1324,8 @@ class ColumnGroupReplicaTest extends ReplicaTestBase {
 
     private CompletableFuture<ProduceLogColumnsResultForBucket> appendColumns(
             int firstSourceOffset, int count, int acks, int timeoutMs) throws Exception {
-        return appendColumns(firstSourceOffset, rows(firstSourceOffset, count), acks, timeoutMs);
+        return appendColumns(
+                firstSourceOffset, groupRows(firstSourceOffset, count), acks, timeoutMs);
     }
 
     private CompletableFuture<ProduceLogColumnsResultForBucket> appendColumns(

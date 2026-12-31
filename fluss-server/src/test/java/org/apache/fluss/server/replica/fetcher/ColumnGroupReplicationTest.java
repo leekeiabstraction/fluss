@@ -100,6 +100,7 @@ import java.util.function.Consumer;
 
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.log.ColumnGroupTestRecords.stringGroupRecords;
 import static org.apache.fluss.server.metrics.group.TestingMetricGroups.USER_METRICS;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
@@ -440,7 +441,7 @@ class ColumnGroupReplicationTest {
 
         // Follower 3 holds a tail the leader does not have: a batch [10, 14] above its group
         // high watermark, where the leader has [10, 19] (what an unclean leader change leaves).
-        groupLog(3).append(rows(10, 5, 7), 10L, 1L);
+        groupLog(3).append(groupRows(10, 5, 7), 10L, 1L);
         assertThat(groupLog(3).logEndOffset()).isEqualTo(15L);
         ReplicaFetcherThread fetcher3 = manualFetcher(3);
         // its cursor (15) lies inside the leader's batch: the fetcher drops only the rows above
@@ -460,8 +461,8 @@ class ColumnGroupReplicationTest {
         // where the leader has [0, 9]. Nothing above its high watermark can be dropped, so the
         // whole group log is dropped and replicated again.
         groupLog(2).truncateFullyAndStartAt(0L);
-        groupLog(2).append(rows(0, 5, 7), 0L, 1L);
-        groupLog(2).append(rows(5, 2, 7), 5L, 1L);
+        groupLog(2).append(groupRows(0, 5, 7), 0L, 1L);
+        groupLog(2).append(groupRows(5, 2, 7), 5L, 1L);
         groupLog(2).maybeIncrementHighWatermark(7L);
         ReplicaFetcherThread fetcher2 = manualFetcher(2);
         fetcher2.doWork();
@@ -611,6 +612,14 @@ class ColumnGroupReplicationTest {
         fetchers.clear();
     }
 
+    private static MemoryLogRecords groupRows(int from, int count, int salt) throws Exception {
+        List<Object[]> objects = new ArrayList<>();
+        for (int i = from; i < from + count; i++) {
+            objects.add(new Object[] {"v" + (i + salt)});
+        }
+        return stringGroupRecords(objects);
+    }
+
     private static MemoryLogRecords rows(int from, int count, int salt) throws Exception {
         List<Object[]> objects = new ArrayList<>();
         for (int i = from; i < from + count; i++) {
@@ -655,7 +664,8 @@ class ColumnGroupReplicationTest {
                         Collections.singletonMap(
                                 tb,
                                 new ColumnGroupWriteData(
-                                        firstSourceOffset, rows(firstSourceOffset, count, salt))),
+                                        firstSourceOffset,
+                                        groupRows(firstSourceOffset, count, salt))),
                         results -> future.complete(results.get(0)));
         return future;
     }

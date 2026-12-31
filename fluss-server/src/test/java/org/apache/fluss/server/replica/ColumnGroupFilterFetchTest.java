@@ -65,9 +65,9 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.log.ColumnGroupTestRecords.stringGroupRecords;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
-import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -135,8 +135,7 @@ class ColumnGroupFilterFetchTest extends ReplicaTestBase {
                 20000,
                 1,
                 GROUP,
-                Collections.singletonMap(
-                        tb, new ColumnGroupWriteData(0, genMemoryLogRecordsByObject(geo))),
+                Collections.singletonMap(tb, new ColumnGroupWriteData(0, stringGroupRecords(geo))),
                 results -> appended.complete(results.get(0)));
         assertThat(appended.get().succeeded()).isTrue();
     }

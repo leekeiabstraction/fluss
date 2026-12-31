@@ -30,6 +30,7 @@ import org.apache.fluss.exception.BufferExhaustedException;
 import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
+import org.apache.fluss.exception.InvalidColumnGroupRecordsException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -464,6 +465,28 @@ class ColumnGroupWriterTest {
         // sent again and again, but only the first batch
         assertThat(gateway.sent.size()).isGreaterThan(1);
         assertThat(gateway.sent).allMatch(sent -> sent.firstOffset() == 0);
+    }
+
+    @Test
+    void testInvalidRecordsAreNotRetried() throws Exception {
+        writer = createWriter(conf(Duration.ZERO, MemorySize.parse("2mb")));
+        gateway.alwaysFail = Errors.INVALID_COLUMN_GROUP_RECORDS;
+        CompletableFuture<AppendColumnsResult> rejected =
+                writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3));
+        // the leader wrote nothing and would reject the same bytes again: the caller is told,
+        // with the leader's reason, after one request
+        assertThatThrownBy(() -> rejected.get(WAIT.getSeconds(), TimeUnit.SECONDS))
+                .hasCauseInstanceOf(InvalidColumnGroupRecordsException.class)
+                .hasMessageContaining("always");
+        writer.awaitSenderIdle();
+        assertThat(gateway.sent).hasSize(1);
+        assertThat(gateway.log(BUCKET)).isEmpty();
+
+        // the stream is usable again, from the offset the leader still expects
+        gateway.alwaysFail = null;
+        await(writer.appendColumns(GROUP, BUCKET, 0, geoRows(0, 3)));
+        assertThat(gateway.sent).hasSize(2);
+        assertThat(gateway.log(BUCKET)).isEqualTo(geoValues(0, 3));
     }
 
     @Test

@@ -22,6 +22,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.exception.ColumnGroupSourceOffsetTruncatedException;
+import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.InvalidColumnGroupOffsetException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.metadata.LogFormat;
@@ -331,6 +332,25 @@ class ColumnGroupLogTest extends LogTestBase {
         } finally {
             leader.close();
         }
+    }
+
+    @Test
+    void testFollowerRejectsACorruptGroupBatchAndAppendsNothing() throws Exception {
+        logTablet.appendAsFollower(genMemoryLogRecordsWithBaseOffset(0L, objects(0, 25)));
+        MemoryLogRecords shipped = leaderGroupBatches(new int[] {0, 10}, new int[] {10, 20});
+        // one byte of the second batch changed on the way: as for a base batch, the follower
+        // appends nothing of the response and fetches from the same cursor again
+        MemoryLogRecords damaged = ColumnGroupTestRecords.withFlippedBodyByte(shipped);
+        assertThatThrownBy(() -> logTablet.appendColumnsAsFollower(GROUP, damaged, 0L, -1L, 20L))
+                .isInstanceOf(CorruptRecordException.class)
+                .hasMessageContaining("column group '" + GROUP + "'")
+                .hasMessageContaining("stored crc");
+        assertThat(logTablet.getColumnGroupLocalLogEndOffset(GROUP)).isEqualTo(0L);
+        assertThat(logTablet.getColumnGroupHighWatermark(GROUP)).isEqualTo(0L);
+
+        assertThat(logTablet.appendColumnsAsFollower(GROUP, shipped, 0L, -1L, 20L))
+                .isEqualTo(shipped.sizeInBytes());
+        assertThat(logTablet.getColumnGroupLocalLogEndOffset(GROUP)).isEqualTo(20L);
     }
 
     @Test

@@ -53,9 +53,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.log.ColumnGroupTestRecords.stringGroupRecords;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_BUCKET_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
-import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -376,7 +376,7 @@ class ColumnGroupRemoteFetchTest extends RemoteLogTestBase {
         for (int i = firstSourceOffset; i < firstSourceOffset + count; i++) {
             objects.add(new Object[] {i, group + i});
         }
-        MemoryLogRecords records = genMemoryLogRecordsByObject(objects);
+        MemoryLogRecords records = stringGroupRecords(objects);
         CompletableFuture<ProduceLogColumnsResultForBucket> future = new CompletableFuture<>();
         replicaManager.appendColumnsToLog(
                 20000,
