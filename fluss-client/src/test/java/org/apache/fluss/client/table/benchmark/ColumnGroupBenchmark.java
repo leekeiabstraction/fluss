@@ -29,6 +29,7 @@ import org.apache.fluss.client.table.writer.AppendColumnsResult;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.ColumnGroupSourceNotCommittedException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
@@ -68,7 +69,9 @@ import java.util.concurrent.ExecutionException;
  * <ul>
  *   <li>{@code read <wide1|narrow|wide2> <rows> <rowsPerAppendColumns>}
  *   <li>{@code batch <wide1|narrow> <rows>}
- *   <li>{@code write <replicationFactor> <wide1|narrow>}
+ *   <li>{@code write <replicationFactor> <wide1|narrow>}: base appends; appendColumns with one
+ *       request per call ("sync", "16-calls-per-flush"); and appendColumns through the batching
+ *       writer ("batched": no call awaited, one flush per repetition), each with the bytes on disk
  *   <li>{@code gate}
  *   <li>{@code wire <wide1|narrow|wide2> <rows> <rowsPerAppendColumns>}
  *   <li>{@code filter <wide1|narrow|wide2> <rows> <rowsPerAppendColumns>}
@@ -87,6 +90,8 @@ public class ColumnGroupBenchmark {
 
     private static FlussClusterExtension cluster;
     private static Connection conn;
+    // for enrich(): its writer seals a batch at the request size, so that a call is one batch
+    private static Connection callConn;
     private static Admin admin;
     private static int replicationFactor = 1;
 
@@ -400,12 +405,19 @@ public class ColumnGroupBenchmark {
             }
         }
         conn = ConnectionFactory.createConnection(clientConf);
+        Configuration callConf = new Configuration(clientConf);
+        callConf.set(
+                ConfigOptions.CLIENT_WRITER_BATCH_SIZE,
+                clientConf.get(ConfigOptions.CLIENT_WRITER_REQUEST_MAX_SIZE));
+        callConf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("64mb"));
+        callConn = ConnectionFactory.createConnection(callConf);
         admin = conn.getAdmin();
         admin.createDatabase(DB, DatabaseDescriptor.EMPTY, true).get();
     }
 
     private static void stopCluster() throws Exception {
         admin.close();
+        callConn.close();
         conn.close();
         cluster.close();
     }
@@ -478,12 +490,20 @@ public class ColumnGroupBenchmark {
                 rows / seconds);
     }
 
+    /**
+     * One appendColumns call sent as one request and awaited: the flush seals the batch of the call
+     * at once, so that the writer's batching (batch-timeout) neither delays the call nor merges it
+     * with the next one. The shadow batches are therefore the calls, as before the writer batched.
+     */
     private static AppendColumnsResult appendColumnsSync(
             AppendWriter writer, String group, TableBucket tb, long first, List<InternalRow> rows)
             throws Exception {
         while (true) {
             try {
-                return writer.appendColumns(group, tb, first, rows).get();
+                CompletableFuture<AppendColumnsResult> result =
+                        writer.appendColumns(group, tb, first, rows);
+                writer.flush();
+                return result.get();
             } catch (ExecutionException e) {
                 if (e.getCause() instanceof ColumnGroupSourceNotCommittedException) {
                     Thread.sleep(5);
@@ -504,7 +524,9 @@ public class ColumnGroupBenchmark {
             throws Exception {
         int[] idx = spec.groupIndices(group);
         TableBucket tb = bucket(table);
-        AppendWriter writer = table.newAppend().createWriter();
+        // not closed: the writer belongs to the connection
+        AppendWriter writer =
+                callConn.getTable(table.getTableInfo().getTablePath()).newAppend().createWriter();
         double seconds = 0;
         long slab = Math.max(perCall, 50_000);
         for (long s = from; s < to; s += slab) {
@@ -1185,8 +1207,8 @@ public class ColumnGroupBenchmark {
             cg.close();
             admin.dropTable(TablePath.of(DB, specName + "_cg_" + perCall), false).get();
 
-            // the same with up to 16 requests in flight (not supported by the POC contract:
-            // reported as a finding whether it works)
+            // the same with 16 calls handed to the writer before it is flushed and awaited: the
+            // writer sends them as one batch (before it batched, they were 16 requests in flight)
             Table cgp = createTable(specName + "_cgp_" + perCall, spec.schema(true, true));
             load(cgp, spec, 2, need);
             try {
@@ -1207,7 +1229,7 @@ public class ColumnGroupBenchmark {
                 }
                 printWrite(
                         scenario,
-                        "appendColumns 16-in-flight rowsPerCall=" + perCall,
+                        "appendColumns 16-calls-per-flush rowsPerCall=" + perCall,
                         rowsPerRep,
                         psecs);
             } catch (Exception e) {
@@ -1215,7 +1237,7 @@ public class ColumnGroupBenchmark {
                 System.out.println(
                         "RESULT\twrite\t"
                                 + scenario
-                                + "\tappendColumns 16-in-flight rowsPerCall="
+                                + "\tappendColumns 16-calls-per-flush rowsPerCall="
                                 + perCall
                                 + "\tFAILED\t"
                                 + cause);
@@ -1223,6 +1245,25 @@ public class ColumnGroupBenchmark {
             cgp.close();
             admin.dropTable(TablePath.of(DB, specName + "_cgp_" + perCall), false).get();
             Thread.sleep(3000);
+        }
+        // the batching writer as an enrichment job uses it: rows handed over one call at a time,
+        // nothing awaited per call, one flush per repetition
+        for (int perCall : new int[] {1, 1000}) {
+            long need = chunk * (warm + reps);
+            String name = specName + "_cgb_" + perCall;
+            Table cgb = createTable(name, spec.schema(true, true));
+            load(cgb, spec, 2, need);
+            double[] secs = new double[reps];
+            for (int r = 0; r < warm + reps; r++) {
+                double s = enrichBatched(cgb, spec, group, r * chunk, (r + 1) * chunk, perCall);
+                if (r >= warm) {
+                    secs[r - warm] = s;
+                }
+            }
+            printWrite(scenario, "appendColumns batched rowsPerCall=" + perCall, chunk, secs);
+            reportDisk(scenario + "/CG.batched.rowsPerCall=" + perCall, cgb, need);
+            cgb.close();
+            admin.dropTable(TablePath.of(DB, name), false).get();
         }
         a.close();
         b.close();
@@ -1251,16 +1292,59 @@ public class ColumnGroupBenchmark {
             inFlight.add(writer.appendColumns(group, tb, o, rows));
             o += rows.size();
             if (inFlight.size() == window) {
+                writer.flush();
                 for (CompletableFuture<AppendColumnsResult> f : inFlight) {
                     f.get();
                 }
                 inFlight.clear();
             }
         }
+        writer.flush();
         for (CompletableFuture<AppendColumnsResult> f : inFlight) {
             f.get();
         }
         return (System.nanoTime() - start) / 1e9;
+    }
+
+    /**
+     * Enriches offsets [from, to) of one group through the batching writer: {@code perCall} rows
+     * per appendColumns call, no call awaited, one flush at the end. The writer decides the shadow
+     * batches (client.writer.batch-size and batch-timeout). Returns the seconds from the first call
+     * to the acknowledgement of the last row.
+     */
+    private static double enrichBatched(
+            Table table, Spec spec, String group, long from, long to, int perCall)
+            throws Exception {
+        int[] idx = spec.groupIndices(group);
+        TableBucket tb = bucket(table);
+        AppendWriter writer = table.newAppend().createWriter();
+        double seconds = 0;
+        long slab = Math.max(perCall, 50_000);
+        for (long s = from; s < to; s += slab) {
+            long slabEnd = Math.min(to, s + slab);
+            List<List<InternalRow>> calls = new ArrayList<>();
+            for (long o = s; o < slabEnd; o += perCall) {
+                List<InternalRow> rows = new ArrayList<>(perCall);
+                for (long r = o; r < Math.min(slabEnd, o + perCall); r++) {
+                    rows.add(groupRow(spec, idx, r));
+                }
+                calls.add(rows);
+            }
+            List<CompletableFuture<AppendColumnsResult>> results = new ArrayList<>(calls.size());
+            long start = System.nanoTime();
+            long o = s;
+            for (List<InternalRow> rows : calls) {
+                results.add(writer.appendColumns(group, tb, o, rows));
+                o += rows.size();
+            }
+            writer.flush();
+            seconds += (System.nanoTime() - start) / 1e9;
+            for (CompletableFuture<AppendColumnsResult> result : results) {
+                // fails the run if a row was not acknowledged
+                result.get();
+            }
+        }
+        return seconds;
     }
 
     // ------------------------------------------------------------------------------------------
