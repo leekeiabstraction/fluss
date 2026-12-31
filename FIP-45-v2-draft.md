@@ -1689,6 +1689,45 @@ harness and parameters as result 11.
 - Not exercised: the resend itself (the harness never changes a bucket count) and
   replication factor 3.
 
+**13. The batching writer.** Measured on `e2a95e2ba` (client changes only), three launches
+per write figure. "Awaited" means the caller waits for each call, which forces one request
+and one column group batch per call, as every earlier result did.
+
+| Narrow group, rows/s | Result |
+|---|---|
+| One row per call, not awaited (batching writer) | 2.5 to 2.8 million |
+| One row per call, awaited | 14,000 to 14,500 |
+| 1,000 rows per call, awaited | 6.2 to 6.6 million |
+| 1,000 rows per call, not awaited | 13.2 to 15.0 million |
+| Plain append of table B, for scale | 4.6 to 5.5 million |
+
+- **A caller that passes one row at a time no longer produces small batches.** Its column
+  group log takes 12.7 bytes per row, in batches of thousands of rows, the same as a caller
+  passing 1,000 rows per call; one row per call awaited takes 368. For the wide group the
+  figures are 1.1 to 1.4 million rows/s and 771 bytes per row (1,040 awaited).
+- **The read that small batches made slow is gone for such a caller.** A table enriched one
+  row per call through the batching writer reads at 0.97 to 0.98 of B projected and 0.94 to
+  0.95 unprojected, against 0.24 and 0.59 when every call is awaited. A caller that flushes
+  or awaits every row still gets the slow table.
+- **Latency.** With the default `client.writer.batch-timeout` of 100 ms, a producer of one
+  row every 2 ms sees its calls acknowledged after a median of 52 ms and 105 ms at the 99th
+  percentile: the wait for the batch to seal, plus about 5 ms.
+- **Back-pressure.** With a 256 KB buffer and 64 KB batches throughput fell smoothly (2.55
+  million rows/s on the narrow group, 0.77 million on the wide one) and no call failed.
+- **Caller threads.** Two threads writing to two buckets of a table give 1.3 to 1.5 times
+  one thread; four give no more than two. Rows are encoded under one lock per table.
+- **Costs.** The awaited paths are slower than before the rewrite: one row per call by 13%
+  to 15% (16,700 to about 14,300 rows/s), 1,000 rows per call by 5% to 7%. And with a small
+  batch size a large call is cut into several batches that go out one at a time: 1,000 wide
+  rows per call at a 256 KB batch size reach 1.4 million rows/s not awaited against 1.8
+  million awaited; at the 2 MB default it is 2.1 to 2.4 million.
+- **A caveat on every read ratio in this section.** All of them were taken with base tables
+  written in 256 KB batches, the test cluster's client setting. In one launch with base
+  tables written at the 2 MB default, table B read 38% faster and the stitched read of the
+  narrow group on the wide base was 0.84 to 0.87 of B instead of 0.95 to 0.97. This has not
+  been repeated, and that read is known to vary between launches (result 12).
+- Reads, storage and client memory elsewhere are unchanged. Not run: replication factor 3.
+
 **Not measured.** Filter pushdown at other fetch sizes, with more than one bucket or on other schemas; remote and tiered reads; revision 1 for comparison; response size and
 client memory with many groups projected; more than two groups projected together; follower
 fetch cost under enrichment load; concurrent base writes during reads; more than one
